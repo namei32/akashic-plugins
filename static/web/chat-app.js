@@ -1,0 +1,1 @@
+import"react";import{K as s,L as n,N as d}from"./chat-app-mount.js";import"react/jsx-runtime";import"react-dom/client";import"react-dom";import"@akashic/chat-ui-v1/loader";import"@akashic/web-ui-v1";export{s as defaultFactories,n as mountChat,d as provideComponents};
