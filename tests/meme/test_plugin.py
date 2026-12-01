@@ -58,7 +58,6 @@ async def test_real_manager_meme_protocol_artifacts_and_skill(tmp_path: Path) ->
     physical = ChannelAttachmentArtifactStore(workspace=workspace, metadata_store=records)
     manager = PluginManager(plugin_dirs=[plugin_home], workspace=workspace)
     await manager.load_all()
-    await manager.start_runtime()
     root = manager.live_root
     assert root is not None
     generation = manager.generation("meme")
