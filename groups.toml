@@ -23,7 +23,7 @@ members = ["standard_web", "web_fetch_http", "web_search_exa", "web_search_searx
 [groups.delegate]
 title = "子任务"
 description = "把任务委派给子智能体、Codex 或 Claude Code"
-members = ["subagent", "subagent_codex", "subagent_claude_code"]
+members = ["subagent", "subagent_codex", "subagent_claude_code", "codex_control"]
 
 [groups.schedule]
 title = "定时与提醒"
@@ -68,12 +68,12 @@ members = ["telegram_sender", "telegram_channel"]
 [groups.mobile]
 title = "手机端侧"
 description = "后台虚拟屏操控手机、事件订阅与看屏唤起"
-members = ["phone-use", "phone-assist"]
+members = ["phone-use", "phone-assist", "mobile_pwa"]
 
 [groups.advanced]
 title = "开发者"
 description = "设计画布、可视化、稳定视图"
-members = ["design", "visuals", "stable_view"]
+members = ["design", "visuals", "stable_view", "code_review"]
 
 [packages.computer]
 needs = ["docker"]

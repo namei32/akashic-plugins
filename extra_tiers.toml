@@ -1,1 +1,1 @@
-extra = ["feed", "history_lookup", "meme", "phone_assist", "phone_use"]
+extra = ["code_review", "codex_control", "feed", "history_lookup", "meme", "mobile_pwa", "phone_assist", "phone_use"]
