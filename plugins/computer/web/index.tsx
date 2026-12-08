@@ -5,7 +5,7 @@ import { ClipboardPopover } from "./clipboard";
 import { ComputerEvents, type ComputerState } from "./computer-events";
 import { canInputDirectly, present, type ActionId, type LinkState, type PanelFacts, type RuntimeState } from "./panel-state";
 import { PanelSurface, type NavAction, type Target, type ToolId } from "./panel-view";
-import { keysymForKey } from "./remote-input.js";
+import { isLocalImeSwitchKey, isMacPlatform, isModifierOnlyKey, keysymForKey, macShortcutAction, shouldDeferToTextSurface } from "./remote-input.js";
 import "./style.css";
 
 // 这三种连接结果需要用户明确处理，轮询不自动重连。
@@ -33,6 +33,17 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
   }, id => void tool(id), (action, value) => void navigate(action, value));
   const screen = surface.screen;
   const clipboard = new ClipboardPopover(surface.clipboardToggle, { paste: text => paste(text) });
+  surface.keyboardToggle.addEventListener("click", () => {
+    if (!display || link !== "connected") {
+      surface.notify("画面还没连上");
+      return;
+    }
+    if (!inputOn) {
+      surface.nudge();
+      return;
+    }
+    if (!display.openVirtualKeyboard()) surface.notify("无法唤起软键盘");
+  });
   surface.stage.append(clipboard.element);
   host.replaceChildren(surface.root);
 
@@ -70,6 +81,7 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
   let attempt = 0;
   const events = new ComputerEvents(ctx);
   const held = new Map<string, number>();
+  const isMac = isMacPlatform(navigator.platform, navigator.userAgent);
 
   function facts(): PanelFacts {
     const target = targets.find(item => item.id === selected);
@@ -118,11 +130,40 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
       void navigate("open");
       return;
     }
-    event.preventDefault();
+    // 本机中英文/输入源切换键（Mac CapsLock、Ctrl+Space、Cmd+Space、Lang1/Lang2 等）：
+    // 绝不 preventDefault 也不发往远端，确保 Mac/Windows 本机输入法随时可自由切换中英文。
+    if (isLocalImeSwitchKey(event, isMac)) {
+      releaseKeys();
+      return;
+    }
+    // 输入法组合态与手机软键盘输入框走统一文本轨道，不额外转发物理 keysym，杜绝双字和乱码。
+    const target = event.target as HTMLElement | null;
+    if (shouldDeferToTextSurface(event, target?.id ?? "", held.has(event.code))) return;
+    // 纯修饰键（Shift/Ctrl/Alt/Meta）不调用 preventDefault，保留搜狗/微信/系统输入法单按 Shift 或 Ctrl+Shift 切中英。
+    if (!isModifierOnlyKey(event)) event.preventDefault();
     if (event.type === "keydown" && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "v") {
       releaseKeys();
-      void navigator.clipboard.readText().then(paste).catch(error => clipboard.report(String(error)));
+      void navigator.clipboard.readText().then(paste).catch(error => {
+        const msg = error instanceof Error && (error.name === "NotAllowedError" || error.name === "SecurityError")
+          ? "浏览器禁止直接读取本机剪贴板，请在这里粘贴后点“粘贴到浏览器”"
+          : String(error);
+        clipboard.report(msg);
+      });
       return;
+    }
+    // macOS：把 Cmd / Option 常用编辑与浏览快捷键翻译为远端 Linux 语义，并屏蔽单独 Meta 防粘连。
+    if (isMac) {
+      const mapped = macShortcutAction(event);
+      if (mapped) {
+        if (mapped.kind === "nav") {
+          releaseKeys();
+          void navigate(mapped.action, mapped.action === "close" ? selected : "");
+        } else if (mapped.kind === "keys") {
+          releaseKeys();
+          for (const item of mapped.events) display?.sendKey(item.keysym, item.code, item.down);
+        }
+        return;
+      }
     }
     const keysym = keysymForKey(event.key, event.code);
     if (keysym == null) return;
@@ -133,6 +174,8 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
 
   async function paste(value: string) {
     if (!inputOn || !display) throw new Error("Agent 正在执行一步，稍后再粘贴");
+    if (!value) throw new Error("剪贴板内容为空");
+    releaseKeys();
     await display.clipboardPasteFrom(value);
     display.sendKey(0xffe3, "ControlLeft", true);
     display.sendKey(0x76, "KeyV", true);
