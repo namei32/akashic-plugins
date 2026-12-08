@@ -168,7 +168,7 @@ workspace_files = ()
 # 静态声明供安装侧不执行插件就能预拉镜像；运行时注册的镜像必须与它一致。
 images = (
     "ghcr.io/namei32/akashic-computer@"
-    "sha256:2c10937c9ce8aadef8509aae84f2bbb4d34276b374f6ef589e02ac605d444073",
+    "sha256:67130a8ff368514ab7b266ad4b27b8202f40dcbe9c86a7645d09595b1066d702",
 )
 _IMAGE = images[0]
 

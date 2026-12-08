@@ -171,6 +171,25 @@ export class ComputerDisplay extends EventTarget {
           event.stopImmediatePropagation();
         }, true);
       }
+      // 手机软键盘在 #keyboard-input-assist 为空时按退格，不会触发 input 差分，这里用 beforeinput 兜底发 Backspace。
+      window.addEventListener("beforeinput", event => {
+        const target = event.target;
+        if (!target || target.id !== "keyboard-input-assist") return;
+        if (event.inputType === "deleteContentBackward" && !(target.value || "")) {
+          const input = window.webrtcInput;
+          if (input && typeof input._sendKeyEvent === "function") {
+            input._sendKeyEvent(0xff08, "Backspace", true);
+            input._sendKeyEvent(0xff08, "Backspace", false);
+          }
+        }
+      }, true);
+      // selkies-core.js 把远端剪贴板更新发给了 iframe 自身（window.postMessage），这里转发给父面板。
+      window.addEventListener("message", event => {
+        if (event.source === window && event.data && event.data.type === "clipboardContentUpdate"
+          && typeof event.data.text === "string") {
+          window.parent.postMessage(event.data, window.origin);
+        }
+      });
       </script><script type="module" src="${moduleUrl}"></script></body></html>`;
     // 3. srcdoc 保持同源，也支持阻止 Blob 页面导航的内置浏览器。
     this.frame.srcdoc = html;
@@ -372,6 +391,18 @@ export class ComputerDisplay extends EventTarget {
     if (this.inputEnabled && this.granted) this.stream?.webrtcInput?._sendKeyEvent(keysym, code, down);
   }
 
+  /** 在点击手势同步栈内聚焦 iframe 里的软键盘输入框，适配 Android / iOS 手机软键盘唤起。 */
+  openVirtualKeyboard(): boolean {
+    if (!this.inputEnabled || !this.granted || !this.connected || this.closed) return false;
+    const doc = this.frame.contentDocument;
+    const assist = doc?.getElementById("keyboard-input-assist") as HTMLInputElement | null;
+    if (!assist) return false;
+    this.stream?.webrtcInput?.attach_context();
+    assist.value = "";
+    assist.focus();
+    return doc?.activeElement === assist;
+  }
+
   // 从流客户端正在显示的 video 或 canvas 取当前帧；两者都在同源 srcdoc 里，可以直接绘制。
   // 元素属于 srcdoc 的 realm，父窗口的 instanceof 不成立，按标签名区分；video 用自然尺寸。
   snapshot(): Promise<Blob> {
@@ -390,19 +421,34 @@ export class ComputerDisplay extends EventTarget {
       canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error("浏览器没有生成图片")), "image/png"));
   }
 
-  /** 回执到达后才允许发送粘贴按键，断线或超时明确失败。 */
-  clipboardPasteFrom(text: string): Promise<void> {
-    if (!this.inputEnabled) return Promise.reject(new Error("Agent 正在执行一步，稍后再粘贴"));
-    if (!this.connected || this.closed) return Promise.reject(new Error("Computer 尚未连接"));
-    const requestId = ++this.clipboardId;
-    return new Promise((resolve, reject) => {
-      const timer = window.setTimeout(() => {
-        this.clipboardRequests.delete(requestId);
-        reject(new Error("Computer 剪贴板发送超时"));
-      }, 5_000);
-      this.clipboardRequests.set(requestId, { resolve, reject, timer });
-      this.stream!.postMessage({ type: "clipboardUpdateFromUI", text, requestId }, location.origin);
-    });
+  /** 直接经当前 Selkies 通道写入远端 X11 剪贴板，绕开 srcdoc 下 Clipboard Worker 挂死超时，并等待远端落盘。 */
+  async clipboardPasteFrom(text: string): Promise<void> {
+    if (!this.inputEnabled || !this.granted) throw new Error("Agent 正在执行一步，稍后再粘贴");
+    if (!this.connected || this.closed || !this.stream) throw new Error("Computer 尚未连接");
+    const link = linkOf(this.stream);
+    if (!link.open()) throw new Error("Computer 画面连接已断开，请稍后重试");
+    const bytes = new TextEncoder().encode(text);
+    const CHUNK = 16383;
+    const toBase64 = (slice: Uint8Array): string => {
+      let bin = "";
+      for (let i = 0; i < slice.length; i += 0x8000) {
+        bin += String.fromCharCode(...slice.subarray(i, i + 0x8000));
+      }
+      return btoa(bin);
+    };
+    if (bytes.byteLength < CHUNK) {
+      link.send(`cw,${toBase64(bytes)}`);
+    } else {
+      const tid = ++this.clipboardId;
+      link.send(`cws,${tid},${bytes.byteLength}`);
+      for (let offset = 0; offset < bytes.byteLength; offset += CHUNK) {
+        if (this.closed || !link.open()) throw new Error("剪贴板传输中断");
+        link.send(`cwd,${tid},${toBase64(bytes.subarray(offset, offset + CHUNK))}`);
+      }
+      link.send(`cwe,${tid}`);
+    }
+    // 给容器内 Selkies / xclip 留出写入 X11 Selection 的时间窗口，避免 Ctrl+V 抢先粘到旧内容。
+    await new Promise(resolve => window.setTimeout(resolve, 120));
   }
 
   sendCtrlAltDel() {

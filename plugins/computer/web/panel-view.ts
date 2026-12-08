@@ -16,7 +16,7 @@ export type ToolId = "shot" | "fullscreen" | "copy-url" | "open-url";
 /** 人工导航：地址栏打开、后退、前进、刷新，以及新开和关闭标签。 */
 export type NavAction = "go" | "back" | "forward" | "reload" | "open" | "close";
 
-const ICONS: Record<Icon | "mask" | "hand" | "clipboard" | "expand" | "camera" | "more" | "copy" | "external"
+const ICONS: Record<Icon | "mask" | "hand" | "clipboard" | "keyboard" | "expand" | "camera" | "more" | "copy" | "external"
   | "back" | "forward" | "plus" | "close", string> = {
   moon: `<path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/>`,
   spinner: `<path d="M12 3a9 9 0 1 0 9 9"/>`,
@@ -26,6 +26,7 @@ const ICONS: Record<Icon | "mask" | "hand" | "clipboard" | "expand" | "camera" |
   mask: `<path d="M3 10c3-1.5 6-1.5 9 0 3-1.5 6-1.5 9 0-.5 4-2.5 6-5 6-2 0-3-1.5-4-3-1 1.5-2 3-4 3-2.5 0-4.5-2-5-6z"/><path d="M7.5 12h1.5M15 12h1.5"/>`,
   hand: `<path d="M8 13V6a1.5 1.5 0 0 1 3 0v5M11 11V4.5a1.5 1.5 0 0 1 3 0V11M14 11V6a1.5 1.5 0 0 1 3 0v7a7 7 0 0 1-7 7h-.5A6.5 6.5 0 0 1 4 15.5V12a1.5 1.5 0 0 1 3 0v1"/>`,
   clipboard: `<rect x="6" y="4" width="12" height="17" rx="2"/><path d="M9 4h6v3H9z"/>`,
+  keyboard: `<rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h.01M10 10h.01M13 10h.01M16 10h.01M7 14h10"/>`,
   expand: `<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>`,
   camera: `<path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/>`,
   more: `<path d="M12 5v.01M12 12v.01M12 19v.01"/>`,
@@ -68,6 +69,7 @@ export class PanelSurface {
   readonly screen = element("div", "computer-screen");
   readonly stage = element("div", "computer-stage");
   readonly clipboardToggle = iconButton("剪贴板", "clipboard");
+  readonly keyboardToggle = iconButton("软键盘输入", "keyboard");
   private readonly tabs = element("div", "computer-tabs");
   private readonly newTab = iconButton("新建标签页", "plus", "computer-new-tab");
   private readonly back = iconButton("后退（Alt+←）", "back");
@@ -106,7 +108,7 @@ export class PanelSurface {
     this.newTab.addEventListener("click", () => this.onNav("open"));
     const fullscreen = this.tool("fullscreen", "全屏", "expand", "computer-wide computer-fullscreen");
     const tools = element("div", "computer-actions");
-    tools.append(this.tool("shot", "保存截图", "camera", "computer-wide"), this.clipboardToggle, this.moreToggle);
+    tools.append(this.tool("shot", "保存截图", "camera", "computer-wide"), this.keyboardToggle, this.clipboardToggle, this.moreToggle);
     const bar = element("div", "computer-bar");
     this.back.addEventListener("click", () => this.onNav("back"));
     this.forward.addEventListener("click", () => this.onNav("forward"));
@@ -182,9 +184,19 @@ export class PanelSurface {
     return this.address;
   }
 
+  private isLocalHome(url: string): boolean {
+    return url.startsWith("file:///data/pages/home/index.html")
+      || url.startsWith("file:///opt/computer/default-home.html");
+  }
+
+  private isRawBlank(): boolean {
+    const url = this.current?.url ?? "";
+    return !url || url === "about:blank";
+  }
+
   private addressValue(): string {
     const url = this.current?.url ?? "";
-    return url === "about:blank" ? "" : url;
+    return !url || url === "about:blank" || this.isLocalHome(url) ? "" : url;
   }
 
   focusAddress() {
@@ -348,7 +360,7 @@ export class PanelSurface {
       tab.tabIndex = target.id === selected ? 0 : -1;
       tab.toggleAttribute("data-anonymous", target.anonymous);
       tab.toggleAttribute("data-agent", target.agent);
-      const name = target.url === "about:blank" || !target.url ? "新标签页" : target.title || shortUrl(target.url);
+      const name = target.url === "about:blank" || !target.url ? "新标签页" : this.isLocalHome(target.url) ? (target.title || "起始页") : target.title || shortUrl(target.url);
       tab.title = `${target.anonymous ? "匿名 · 不带你的登录\n" : target.agent ? "Agent 打开的标签\n" : ""}${name}`;
       if (target.anonymous) tab.insertAdjacentHTML("afterbegin", icon("mask"));
       else if (target.agent) tab.append(element("span", "computer-tab-agent"));
@@ -369,7 +381,7 @@ export class PanelSurface {
     this.tabs.querySelector<HTMLElement>("[aria-selected=true]")?.scrollIntoView({ block: "nearest", inline: "nearest" });
     this.current = targets.find(target => target.id === selected);
     const blank = !this.addressValue();
-    this.blank.hidden = !this.current || !blank;
+    this.blank.hidden = !this.current || !this.isRawBlank();
     this.address.toggleAttribute("data-anonymous", Boolean(this.current?.anonymous));
     if (document.activeElement !== this.addressInput) this.addressInput.value = this.addressValue();
     this.renderShownAddress();
