@@ -456,7 +456,7 @@ async def apply(ctx: Context) -> None:
                 is_state = rule.actions.watch_state
             else:
                 source = f"phone.{ev.adapter}"
-                is_state = ev.adapter in ("media", "device")
+                is_state = ev.adapter in ("media", "device", "location")
             title = ev.title or f"{ev.adapter}: {ev.package_name or ev.event_type}"
             text = ev.summary or ev.package_name or ev.event_type
             at = datetime.fromtimestamp(ev.ts_ms / 1000.0, event_store.tz)
@@ -534,7 +534,7 @@ async def apply(ctx: Context) -> None:
         name="phone_events",
         description=(
             "按需只读查询手机端侧收集到的事件流（通知、前台应用会话与时长、AppOps 定位/相机/麦克风使用、"
-            "媒体播放状态、Wi-Fi/亮屏/充电设备上下文）以及最近一次已知状态。"
+            "媒体播放状态、Wi-Fi/亮屏/充电设备上下文与位置变化）以及最近一次已知状态。"
         ),
         parameters=PhoneEventsInput.model_json_schema(),
         open=_open_events,
@@ -547,7 +547,7 @@ async def apply(ctx: Context) -> None:
         name="device_subscribe",
         description=(
             "动态查看、新增、修改、启停或删除手机端侧声明式事件订阅规则（支持 notification / foreground / "
-            "appops / media / device 五类适配器，变更后立即持久化并实时推送到在线手机）。"
+            "appops / media / device / location 六类适配器，变更后立即持久化并实时推送到在线手机）。"
         ),
         parameters=DeviceSubscribeInput.model_json_schema(),
         open=_open_subscribe,
