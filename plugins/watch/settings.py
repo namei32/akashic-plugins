@@ -20,9 +20,9 @@ class Config(BaseModel):
     # 值班员用的模型 ID，按顺序退避；留空用默认模型。
     watch_models: tuple[str, ...] = ()
     # 高优快车道来源：收到新事件时经防抖提前唤醒分拣，不必苦等整个轮询间隔。
-    fast_sources: tuple[str, ...] = ("phone.wechat", "phone.gmail", "phone.delivery")
+    fast_sources: tuple[str, ...] = ("phone.wechat", "phone.gmail", "phone.delivery", "phone.shopping")
     model: ModelChoice = ModelChoice(follow="default")
-    daily_wakes: int = Field(default=8, ge=0, le=100)
+    daily_wakes: int = Field(default=16, ge=0, le=100)
     # 待看列表有新条目、而主 Agent 已经这么久没醒过时，叫它过一眼；0 表示不这样做。
     digest_hours: int = Field(default=4, ge=0, le=72)
     review_at: str = "05:00"
