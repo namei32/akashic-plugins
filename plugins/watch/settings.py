@@ -19,6 +19,8 @@ class Config(BaseModel):
     interval_minutes: int = Field(default=10, ge=1, le=240)
     # 值班员用的模型 ID，按顺序退避；留空用默认模型。
     watch_models: tuple[str, ...] = ()
+    # 高优快车道来源：收到新事件时经防抖提前唤醒分拣，不必苦等整个轮询间隔。
+    fast_sources: tuple[str, ...] = ("phone.wechat", "phone.gmail", "phone.delivery")
     model: ModelChoice = ModelChoice(follow="default")
     daily_wakes: int = Field(default=8, ge=0, le=100)
     # 待看列表有新条目、而主 Agent 已经这么久没醒过时，叫它过一眼；0 表示不这样做。
@@ -54,7 +56,7 @@ class Config(BaseModel):
     def _model(cls, value: ModelChoice) -> ModelChoice:
         return WAKE_MODEL.check(value)
 
-    @field_validator("watch_models")
+    @field_validator("watch_models", "fast_sources")
     @classmethod
     def _lines(cls, value: tuple[str, ...]) -> tuple[str, ...]:
         return tuple(item.strip() for item in value if item.strip())
@@ -67,6 +69,7 @@ FORM = SettingsForm(
         SettingsField("target", "主对话", hint="主 Agent 想说话时发到的会话 ID，例如 akashic:1234abcd。留空则值班不运行。"),
         SettingsField("interval_minutes", "值班间隔（分钟）", kind="number", hint="每隔这么久把新事件攒成一批看一次。"),
         SettingsField("watch_models", "值班模型", kind="lines", hint="每行一个模型 ID，按顺序退避：前一个失败或输出不合格就换下一个。留空用默认模型。"),
+        SettingsField("fast_sources", "快车道来源", kind="lines", hint="每行一个来源名；收到新事件后约 20 秒防抖提前分拣，不等待整轮间隔。"),
         SettingsField("model", "主 Agent 模型", kind="model", use=WAKE_MODEL),
         SettingsField("daily_wakes", "每天最多叫醒几次", kind="number", hint="超出的不丢，放进待看列表。"),
         SettingsField("digest_hours", "待看列表多久看一次（小时）", kind="number",
