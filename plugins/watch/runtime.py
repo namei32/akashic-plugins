@@ -282,14 +282,16 @@ class Runtime:
         if wakes:
             await self._wake(now, wakes)
 
-    # 值班员每次看到的现场，分成两段各占一条消息：前一段是很少变的（长期记忆、嘱托、判例），后一段每次都变（最近对话、用户状态、时间）。
+    # 值班员每次看到的现场，分成两段各占一条消息：前一段是很少变的（长期记忆、近况画像、嘱托、判例），后一段每次都变（最近对话、用户状态、时间）。
     # 有的模型只在"最后一条消息之前的内容和上次完全一样"时才命中缓存，会变的东西混进前一段，整段就白算了。
     async def _context(self, now: datetime, order_text: str) -> tuple[str, str]:
         turns = await self._turns(now)
         memory = self.files.text(self.config.memory_file) or ""
+        portrait = _strip_frontmatter(self.files.text(self.config.portrait_file) or "")
         cases = _tail(self.root / "cases.md", 20)
         standing = "\n\n".join(part for part in (
             "用户的长期记忆：\n" + memory if memory else "",
+            "你对他近期处境、真实作息节律与在等之事的认识：\n" + portrait if portrait else "",
             "嘱托（主 Agent 写给你的）。\n" + order_text,
             "主 Agent 对你过去判断的纠正：\n" + cases if cases else "",
         ) if part)
@@ -362,9 +364,11 @@ class Runtime:
     async def _scene(self, now: datetime) -> wake.Scene:
         turns = await self._turns(now)
         channel, _, chat_id = self.config.target.partition(":")
+        portrait = _strip_frontmatter(self.files.text(self.config.portrait_file) or "")
         return wake.Scene(now, await self._user_state(now), recent.render(turns, now, 4000), recent.stats(turns, now),
                           count_items(self.root / "inbox.md"), count_notes(self.root / "notes.md"), channel, chat_id,
-                          str(self.root.parent), await run_file_io(lambda: trail.render(self.root)))
+                          str(self.root.parent), await run_file_io(lambda: trail.render(self.root)),
+                          portrait=portrait, portrait_file=self.config.portrait_file)
 
     async def _wake(self, now: datetime, verdicts: list[Verdict]) -> None:
         recent_wakes = [stamp for stamp in self.state.wakes if datetime.fromisoformat(stamp) > now - timedelta(hours=24)]
@@ -529,6 +533,14 @@ def _fresh(path: Path, since: datetime | None) -> int:
         return 0
     floor = f"- [{since:%Y-%m-%d %H:%M}]" if since else ""
     return sum(1 for line in path.read_text(encoding="utf-8").splitlines() if line.startswith("- [20") and line[:20] > floor)
+
+
+def _strip_frontmatter(text: str) -> str:
+    stripped = text.lstrip()
+    if not stripped.startswith("---\n"):
+        return text.strip()
+    end = stripped.find("\n---\n", 4)
+    return stripped[end + 5:].strip() if end != -1 else text.strip()
 
 
 def _tail(path: Path, count: int) -> str:
