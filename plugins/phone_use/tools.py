@@ -352,9 +352,9 @@ class PhoneEventsInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=False)
     action: Literal["recent_events", "app_sessions", "current_state"] = Field(
         default="recent_events",
-        description="recent_events（查询最近事件）、app_sessions（前台应用会话时长）、current_state（最近一次前台/媒体/设备状态）",
+        description="recent_events（查询最近事件）、app_sessions（前台应用会话时长）、current_state（最近一次前台/媒体/设备/位置状态）",
     )
-    adapter: AdapterKind | None = Field(default=None, description="按适配器过滤：notification / foreground / appops / media / device")
+    adapter: AdapterKind | None = Field(default=None, description="按适配器过滤：notification / foreground / appops / media / device / location")
     package_name: str | None = Field(default=None, min_length=1, max_length=256)
     device_id: str | None = Field(default=None, min_length=1, max_length=128)
     since_hours: float = Field(default=24.0, gt=0, le=720.0)

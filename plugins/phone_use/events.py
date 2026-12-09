@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-AdapterKind = Literal["notification", "foreground", "appops", "media", "device"]
+AdapterKind = Literal["notification", "foreground", "appops", "media", "device", "location"]
 DeliveryKind = Literal["realtime", "batch"]
 RedactKind = Literal["full", "summary", "metadata_only"]
 
@@ -29,6 +29,8 @@ class RuleMatchConfig(BaseModel):
     ignore_ongoing: bool = True
     ops: list[str] | None = None
     min_duration_s: int = Field(default=0, ge=0, le=86_400)
+    min_distance_m: int = Field(default=200, ge=0, le=50_000)
+    max_accuracy_m: int = Field(default=150, ge=0, le=5_000)
 
 
 class RuleActionsConfig(BaseModel):
@@ -182,6 +184,21 @@ def default_rules() -> list[PhoneSubscriptionRule]:
                 watch_source="phone.device",
                 watch_state=True,
                 cooldown_s=5,
+                delivery="batch",
+            ),
+        ),
+        PhoneSubscriptionRule(
+            id="location-context",
+            enabled=True,
+            adapter="location",
+            package=None,
+            match=RuleMatchConfig(min_distance_m=200, max_accuracy_m=150),
+            actions=RuleActionsConfig(
+                redact="full",
+                emit_watch=True,
+                watch_source="phone.location",
+                watch_state=True,
+                cooldown_s=120,
                 delivery="batch",
             ),
         ),
@@ -460,7 +477,7 @@ class PhoneEventStore:
                             payload=payload_dict,
                         )
                     )
-                if adapter in ("foreground", "media", "device"):
+                if adapter in ("foreground", "media", "device", "location"):
                     slot = adapter
                     existing = conn.execute(
                         "SELECT ts_ms FROM device_state WHERE device_id = ? AND slot = ?",
@@ -606,7 +623,7 @@ class PhoneInformationProvider:
         return {
             "queries": {
                 "recent_events": {
-                    "description": "按适配器、包名或时间窗查询手机端侧采集到的事件（通知、前台会话、AppOps 传感器、媒体播放、网络/亮屏等）。",
+                    "description": "按适配器、包名或时间窗查询手机端侧采集到的事件（通知、前台会话、AppOps 传感器、媒体播放、网络/亮屏与位置变化）。",
                     "parameters": RecentEventsParams.model_json_schema(),
                 },
                 "app_sessions": {
@@ -614,7 +631,7 @@ class PhoneInformationProvider:
                     "parameters": AppSessionsParams.model_json_schema(),
                 },
                 "current_state": {
-                    "description": "读取手机最近一次上报的 foreground / media / device 状态；附 age_seconds 与 observed/stale 状态标记。",
+                    "description": "读取手机最近一次上报的 foreground / media / device / location 状态；附 age_seconds 与 observed/stale 状态标记。",
                     "parameters": CurrentStateParams.model_json_schema(),
                 },
                 "rules": {
