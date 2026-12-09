@@ -28,6 +28,7 @@ class Config(BaseModel):
     review_at: str = "05:00"
     timezone: str = "Asia/Shanghai"
     memory_file: str = "memory/MEMORY.md"
+    portrait_file: str = "memory/topics/user-current.md"
 
     @field_validator("target")
     @classmethod
