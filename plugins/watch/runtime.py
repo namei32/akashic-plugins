@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
@@ -24,6 +25,7 @@ from .watcher import Call, Files, ModelFailure, ModelStats, Outcome, Reply, Verd
 
 logger = logging.getLogger(__name__)
 CHUNK, MAX_CHUNKS, WAKE_EVENTS = 40, 5, 6
+FAST_DEBOUNCE_S, FAST_COOLDOWN_S = 20.0, 60.0
 
 
 @dataclass(slots=True)
@@ -62,6 +64,8 @@ class Runtime:
         self._keys: dict[tuple[str, str], str] = {}
         self._sync_keys(self.log.keys(), self.log.live_ids())
         self._skip_noted = ""
+        self._nudge = asyncio.Event()
+        self._last_fast_mono = 0.0
 
     def _sync_keys(self, log_keys: dict[tuple[str, str], str], live_ids: set[str]) -> None:
         cleaned_aliases: dict[str, dict[str, str]] = {}
@@ -78,15 +82,34 @@ class Runtime:
         self._keys = keys
 
     async def follow(self) -> None:
+        interval_s = float(self.config.interval_minutes * 60)
+        next_full = time.monotonic()
+        fast_only = False
         while True:
             try:
                 async with self.ctx.runtime_scope():
-                    await self.tick(datetime.now(self.zone))
+                    await self.tick(datetime.now(self.zone), run_scripts=not fast_only)
             except Exception as error:
                 # 一次轻唤醒失败不终止值班；事件留在原处，下一次再判。
                 logger.exception("值班轻唤醒失败")
                 _ = self.ctx.report_incident("watch_tick_failed", f"{type(error).__name__}: {error}"[:500])
-            await asyncio.sleep(self.config.interval_minutes * 60)
+            now_mono = time.monotonic()
+            if not fast_only or now_mono >= next_full:
+                next_full = now_mono + interval_s
+            wait_s = max(1.0, next_full - now_mono)
+            try:
+                _ = await asyncio.wait_for(self._nudge.wait(), timeout=wait_s)
+            except TimeoutError:
+                fast_only = False
+                continue
+            self._nudge.clear()
+            cooldown_left = max(0.0, self._last_fast_mono + FAST_COOLDOWN_S - time.monotonic())
+            settle_s = min(max(FAST_DEBOUNCE_S, cooldown_left), max(0.0, next_full - time.monotonic()))
+            if settle_s > 0:
+                await asyncio.sleep(settle_s)
+            self._nudge.clear()
+            self._last_fast_mono = time.monotonic()
+            fast_only = time.monotonic() < next_full
 
     # 事件入口：其他插件经 WATCH_EVENTS 交事件，和文件来源落在同一处。
     async def emit(self, source: str, *, title: str = "", text: str = "", url: str = "", at: datetime | None = None,
@@ -98,6 +121,8 @@ class Runtime:
         added = await self._append([(source.strip(), raw, state)], now)
         # 交过的 key、和当前状态一模一样的重复上报都不产生新事件，返回原来那条的编号
         name = source.strip()[:80]
+        if added and name in self.config.fast_sources:
+            self._nudge.set()
         return added[0].id if added else self._keys.get((name, key[:300])) or self.state.current[name]
 
     # 事件落盘和读取游标在同一次保存里前进：中途崩溃最多重读一批，不会丢。
@@ -156,9 +181,9 @@ class Runtime:
         data = asdict(self.state)
         await run_file_io(lambda: atomic_save_json(self._state_path, data, domain="watch"))
 
-    async def tick(self, now: datetime) -> None:
+    async def tick(self, now: datetime, *, run_scripts: bool = True) -> None:
         # 1. 收进新事件，整理嘱托文件
-        await self._ingest(now)
+        await self._ingest(now, run_scripts=run_scripts)
         try:
             await self._timeline(now)
         except Exception:
@@ -209,14 +234,15 @@ class Runtime:
         _prune_logs(self.root, now, 14)
         return self.log.keys(), self.log.live_ids()
 
-    async def _ingest(self, now: datetime) -> None:
+    async def _ingest(self, now: datetime, *, run_scripts: bool = True) -> None:
         offsets = dict(self.state.offsets)
         rows = [(source, raw, False) for source, raw in await run_file_io(lambda: read_sources(self.root, offsets))]
-        for path in await run_file_io(lambda: scripts.find(self.root)):
-            lines, failure = await scripts.run(self.ctx, path)
-            # 脚本坏了也是一条事件，同一天只记一次，写它的主 Agent 会在待看里看到
-            failed: list[Mapping[str, object] | str] = [{"title": "来源脚本运行失败", "text": failure, "key": f"failed:{now:%Y-%m-%d}"}] if failure else []
-            rows += [(path.stem, raw, False) for raw in failed + [parse_line(line) for line in lines]]
+        if run_scripts:
+            for path in await run_file_io(lambda: scripts.find(self.root)):
+                lines, failure = await scripts.run(self.ctx, path)
+                # 脚本坏了也是一条事件，同一天只记一次，写它的主 Agent 会在待看里看到
+                failed: list[Mapping[str, object] | str] = [{"title": "来源脚本运行失败", "text": failure, "key": f"failed:{now:%Y-%m-%d}"}] if failure else []
+                rows += [(path.stem, raw, False) for raw in failed + [parse_line(line) for line in lines]]
         _ = await self._append(rows, now, offsets=offsets)
 
     async def _judge(self, now: datetime, orders: list[watch_orders.Order], timed: list[watch_orders.Order], pending: list[Event]) -> None:
@@ -431,6 +457,8 @@ class Runtime:
                 # 记忆会被之后每一轮值班读到：它这一轮改了哪几行，留一行让人能翻到
                 for mark, line in _changed(memory_before, self.files.text(self.config.memory_file) or ""):
                     file.write(f"- {now:%H:%M} 记忆改动：{mark} {clip(line, 300)}\n")
+            if status != "complete":
+                _note_inbox(self.root, now, f"后台回合未完成：{label}（{status}，会话 {session_id}）")
         await run_file_io(write)
         await self._leave_trail(now, label, status, session_id)
         return status
@@ -485,6 +513,14 @@ def _inbox(root: Path, now: datetime, verdicts: Sequence[Verdict], note: str = "
         if not replaced:
             lines.append(rendered)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+# 后台回合超时或启动失败时显式留一条到待看列表，避免只在 trail 里静默淹没。
+def _note_inbox(root: Path, now: datetime, message: str) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / "inbox.md"
+    with path.open("a", encoding="utf-8") as file:
+        file.write(f"- [{now:%Y-%m-%d %H:%M}] [watch.health] {clip(message, 220)}\n")
 
 
 # 上次主 Agent 醒来之后新进待看列表的条数。

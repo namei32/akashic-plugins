@@ -10,19 +10,29 @@ from .events import Event, clip
 from .recent import Turn
 
 LEAD = timedelta(minutes=30)
+MAX_TAGS = 3
 
 
-# 新的状态变化和他新说的话合成几行，按时间排好。他说的每一句后面带上之前半小时内最近的一次状态变化：
-# 单独搜到这一行，也看得出他是在什么情形下说的。known 是用来对情形的状态事件，比 states 往回多带一段。
+# 新的状态变化和他新说的话合成几行，按时间排好。他说的每一句后面带上之前半小时内各来源最近的一次状态变化（按来源去重，最多三条）：
+# 单独搜到这一行，也看得出他是在什么情形下说的，且不同维度（位置、体征等）不会互相顶掉。known 是用来对情形的状态事件，比 states 往回多带一段。
 def rows(states: Sequence[Event], said: Sequence[Turn], known: Sequence[Event], zone: tzinfo) -> list[tuple[datetime, str]]:
-    def change(event: Event) -> tuple[datetime, str]:
-        return datetime.fromisoformat(event.at).astimezone(zone), f"[{event.source}] {clip(' — '.join(part for part in (event.title, event.text) if part), 80)}"
+    def change(event: Event) -> tuple[datetime, str, str]:
+        return (
+            datetime.fromisoformat(event.at).astimezone(zone),
+            event.source,
+            f"[{event.source}] {clip(' — '.join(part for part in (event.title, event.text) if part), 80)}",
+        )
     changes = sorted(change(event) for event in known)
-    found = [(at, f"- [{_stamp(at)}] 状态：{what}") for at, what in map(change, states)]
+    found = [(at, f"- [{_stamp(at)}] 状态：{what}") for at, _source, what in map(change, states)]
     for turn in said:
         at = turn.at.astimezone(zone)
-        near = [(when, what) for when, what in changes if timedelta(0) <= at - when <= LEAD]
-        found.append((at, f"- [{_stamp(at)}] 他说：{clip(turn.text, 300)}" + (f" 〔此前 {near[-1][0]:%H:%M} {near[-1][1]}〕" if near else "")))
+        by_source: dict[str, tuple[datetime, str]] = {}
+        for when, source, what in changes:
+            if timedelta(0) <= at - when <= LEAD:
+                by_source[source] = (when, what)
+        picked = sorted(by_source.values())[-MAX_TAGS:]
+        note = "；".join(f"{when:%H:%M} {what}" for when, what in picked)
+        found.append((at, f"- [{_stamp(at)}] 他说：{clip(turn.text, 300)}" + (f" 〔此前 {note}〕" if note else "")))
     return sorted(found)
 
 
