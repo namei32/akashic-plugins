@@ -202,8 +202,8 @@ class Runtime:
         await self._digest(now)
         await self._review(now, orders)
         await self._dream(now)
-        log_keys, live_ids = await run_file_io(lambda: self._clean(now))
         async with self._lock:
+            log_keys, live_ids = await run_file_io(lambda: self._clean(now))
             self._sync_keys(log_keys, live_ids)
         await self._save()
 
