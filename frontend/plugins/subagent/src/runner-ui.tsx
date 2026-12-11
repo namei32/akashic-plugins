@@ -352,63 +352,124 @@ function LineageHeaderMeta({ context }: { context: PluginUiContext<"header.meta"
   return null;
 }
 
-function readDismissed(sessionId: string | undefined): string {
-  if (!sessionId) return "";
-  try {
-    return window.sessionStorage.getItem(`akashic:subagent-dismissed:${sessionId}`) ?? "";
-  } catch {
-    return "";
-  }
+const MAX_DISMISSED_FAILURES = 200;
+const LEGACY_KEY_PATTERN = /(?:^|\|)((?:subagent|external):[^:|]+:\d+):/g;
+
+function dismissedStorageKey(sessionId: string): string {
+  return `akashic:subagent-dismissed:${sessionId}`;
 }
 
-function saveDismissed(sessionId: string | undefined, signature: string): void {
-  if (!sessionId) return;
+function parseDismissedKeys(raw: string | null): string[] {
+  if (!raw) return [];
   try {
-    window.sessionStorage.setItem(`akashic:subagent-dismissed:${sessionId}`, signature);
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((item): item is string => typeof item === "string" && item.length > 0);
+    }
+  } catch {
+    // 兼容旧版标签页按 `kind:id:failSeq:detail|...` 保存的整串签名
+  }
+  const migrated: string[] = [];
+  for (const match of raw.matchAll(LEGACY_KEY_PATTERN)) {
+    if (match[1]) migrated.push(match[1]);
+  }
+  return migrated;
+}
+
+function readDismissed(sessionId: string | undefined): Set<string> {
+  if (!sessionId) return new Set();
+  const key = dismissedStorageKey(sessionId);
+  const result = new Set<string>();
+  try {
+    for (const item of parseDismissedKeys(window.localStorage.getItem(key))) result.add(item);
+  } catch {
+    // 忽略受限环境下的 localStorage 异常
+  }
+  try {
+    for (const item of parseDismissedKeys(window.sessionStorage.getItem(key))) result.add(item);
   } catch {
     // 忽略受限环境下的 sessionStorage 异常
   }
+  return result;
+}
+
+function saveDismissed(sessionId: string | undefined, keys: Iterable<string>): Set<string> {
+  const merged = readDismissed(sessionId);
+  for (const item of keys) {
+    if (item) {
+      merged.delete(item);
+      merged.add(item);
+    }
+  }
+  const bounded = [...merged].slice(-MAX_DISMISSED_FAILURES);
+  if (sessionId) {
+    const storageKey = dismissedStorageKey(sessionId);
+    try {
+      window.localStorage.setItem(storageKey, JSON.stringify(bounded));
+      try { window.sessionStorage.removeItem(storageKey); } catch {}
+    } catch {
+      try {
+        window.sessionStorage.setItem(storageKey, JSON.stringify(bounded));
+      } catch {
+        // 忽略受限环境下的存储异常
+      }
+    }
+  }
+  return new Set(bounded);
 }
 
 function ChatAttentionBanner({ context }: { context: PluginUiContext<"chat.notice"> }) {
   const [payload, setPayload] = useState<SubagentPayload>({ runs: [], subagents: [] });
-  const [dismissedKey, setDismissedKey] = useState<string>(() => readDismissed(context.sessionId));
+  const [dismissed, setDismissed] = useState<Set<string>>(() => readDismissed(context.sessionId));
   const [canOpen, setCanOpen] = useState(() => context.workbench.accepts("subagent.open.v1"));
 
   useEffect(() => {
     setPayload({ runs: [], subagents: [] });
-    setDismissedKey(readDismissed(context.sessionId));
+    setDismissed(readDismissed(context.sessionId));
     const offSub = context.subscribe((raw) => setPayload(parsePayload(raw)));
     const offInv = context.onInvalidate(() => setCanOpen(context.workbench.accepts("subagent.open.v1")));
+    const expectedKey = context.sessionId ? dismissedStorageKey(context.sessionId) : "";
+    const onStorage = (event: StorageEvent) => {
+      if (expectedKey && (event.key === expectedKey || event.key === null)) {
+        setDismissed(readDismissed(context.sessionId));
+      }
+    };
+    window.addEventListener("storage", onStorage);
     return () => {
       offSub();
       offInv();
+      window.removeEventListener("storage", onStorage);
     };
   }, [context]);
 
   const failures = [
     ...payload.subagents
       .filter((s) => s.status === "failed")
-      .map((s) => ({
-        kind: "subagent" as const,
-        id: s.job_id,
-        label: s.label,
-        detail: s.error || "执行失败",
-        failSeq: typeof s.fail_seq === "number" ? s.fail_seq : 0,
-      })),
+      .map((s) => {
+        const failSeq = typeof s.fail_seq === "number" ? s.fail_seq : 0;
+        return {
+          kind: "subagent" as const,
+          id: s.job_id,
+          key: `subagent:${s.job_id}:${failSeq}`,
+          label: s.label,
+          detail: s.error || "执行失败",
+        };
+      }),
     ...payload.runs
       .filter((r) => r.status === "failed")
-      .map((r) => ({
-        kind: "external" as const,
-        id: r.id,
-        label: r.label,
-        detail: r.result || "外部任务失败",
-        failSeq: r.activities.length,
-      })),
-  ];
+      .map((r) => {
+        const failSeq = r.activities.length;
+        return {
+          kind: "external" as const,
+          id: r.id,
+          key: `external:${r.id}:${failSeq}`,
+          label: r.label,
+          detail: r.result || "外部任务失败",
+        };
+      }),
+  ].filter((f) => !dismissed.has(f.key));
 
-  const signature = failures.map((f) => `${f.kind}:${f.id}:${f.failSeq}:${f.detail}`).join("|");
-  if (!failures.length || dismissedKey === signature) return null;
+  if (!failures.length) return null;
   const first = failures[0];
 
   return (
@@ -432,8 +493,7 @@ function ChatAttentionBanner({ context }: { context: PluginUiContext<"chat.notic
           type="button"
           className="subagent-composer-alert__dismiss"
           onClick={() => {
-            saveDismissed(context.sessionId, signature);
-            setDismissedKey(signature);
+            setDismissed(saveDismissed(context.sessionId, failures.map((f) => f.key)));
           }}
         >
           忽略
