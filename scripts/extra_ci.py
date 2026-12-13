@@ -214,6 +214,11 @@ def _prepare_tsgo_configs(synth: Path) -> tuple[Path, Path]:
     return main_out, design_out
 
 
+def _scenario_probes(root: Path = ROOT) -> list[Path]:
+    scenarios = root / "scripts" / "scenarios"
+    return sorted(scenarios.glob("*_probe.py")) if scenarios.is_dir() else []
+
+
 # 并发执行 CI 检查与 release 分支构建；scope 支持 all / python / web。
 def verify(
     core: Path,
@@ -226,6 +231,7 @@ def verify(
 ) -> None:
     names = plugin_names()
     plugin_paths = [f"plugins/{name}" for name in names]
+    probe_paths = [str(p) for p in _scenario_probes()]
     test_dirs = [f"tests/{p.name}" for p in sorted((ROOT / "tests").iterdir()) if p.is_dir()] if (ROOT / "tests").is_dir() else []
 
     tasks: list[tuple[str, list[list[str]], Path]] = []
@@ -238,11 +244,12 @@ def verify(
         ]], ROOT))
 
     if scope in ("all", "python", "lint"):
-        pyright_cmd = ["pyright", "--threads", "--level", "error", *plugin_paths] if scope == "lint" else [
-            "pyright", "--threads", "2", "--level", "error", *plugin_paths,
+        pyright_targets = [*plugin_paths, *probe_paths]
+        pyright_cmd = ["pyright", "--threads", "--level", "error", *pyright_targets] if scope == "lint" else [
+            "pyright", "--threads", "2", "--level", "error", *pyright_targets,
         ]
         tasks.append(("Lint and type check Python", [
-            ["ruff", "check", *plugin_paths],
+            ["ruff", "check", *plugin_paths, *probe_paths],
             pyright_cmd,
         ], synth))
         tasks.append(("Check in-process dependencies", [[
@@ -253,6 +260,8 @@ def verify(
     if scope in ("all", "python", "test"):
         pytest_cmd = ["pytest", "-q", "-n", "2", *test_dirs] if scope == "test" else ["pytest", "-q", *test_dirs]
         tasks.append(("Run plugin tests", [pytest_cmd] if test_dirs else [], synth))
+        if probe_paths:
+            tasks.append(("Run scenario probes", [[sys.executable, path] for path in probe_paths], synth))
 
     if scope in ("all", "web"):
         assert bare is not None and plan is not None
