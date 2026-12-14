@@ -90,7 +90,8 @@ class SchedulerRuntime:
                     done, pending = await asyncio.wait((timer_task, wake_task), return_when=asyncio.FIRST_COMPLETED)
                     for task in pending:
                         task.cancel()
-                    _ = await asyncio.gather(*pending, return_exceptions=True)
+                    if pending:
+                        _ = await asyncio.wait(pending)
                     if timer_task in done:
                         _ = timer_task.result()
                 finally:
