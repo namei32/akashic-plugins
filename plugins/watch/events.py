@@ -127,13 +127,21 @@ class EventLog:
         return found
 
     def get(self, event_id: str, now: datetime, days: int = 14) -> Event | None:
-        for offset in range(days + 1):
+        return self.get_many({event_id}, now, days).get(event_id)
+
+    def get_many(self, event_ids: set[str], now: datetime, days: int = 14) -> dict[str, Event]:
+        remaining = set(event_ids)
+        found: dict[str, Event] = {}
+        for offset in range(days + 1) if remaining else ():
             path = self._dir / f"{now - timedelta(days=offset):%Y-%m-%d}.jsonl"
             if path.exists():
                 for event in _read(path):
-                    if event.id == event_id:
-                        return event
-        return None
+                    if event.id in remaining:
+                        found[event.id] = event
+                        remaining.remove(event.id)
+                        if not remaining:
+                            return found
+        return found
 
     def prune(self, now: datetime, keep_days: int) -> None:
         if not self._dir.exists():

@@ -6,7 +6,7 @@ import logging
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -63,6 +63,10 @@ class Runtime:
         self.state.next_id = max(self.state.next_id, self.log.last_number() + 1)
         self._keys: dict[tuple[str, str], str] = {}
         self._sync_keys(self.log.keys(), self.log.live_ids())
+        self._current_events: dict[str, Event] = {}
+        self._current_day: date | None = None
+        self._places_sig: tuple[int, int, int] | None = None
+        self._places: list[tuple[str, float, float]] = []
         self._skip_noted = ""
         self._nudge = asyncio.Event()
         self._last_fast_mono = 0.0
@@ -114,51 +118,82 @@ class Runtime:
     # 事件入口：其他插件经 WATCH_EVENTS 交事件，和文件来源落在同一处。
     async def emit(self, source: str, *, title: str = "", text: str = "", url: str = "", at: datetime | None = None,
                    state: bool = False, key: str = "") -> str:
-        if not source.strip() or not (title.strip() or text.strip()):
-            raise ValueError("事件需要来源名，以及标题或正文之一")
-        raw = {"title": title, "text": text, "url": url, "at": at.isoformat() if at else "", "key": key}
-        now = datetime.now(self.zone)
-        added = await self._append([(source.strip(), raw, state)], now)
-        # 交过的 key、和当前状态一模一样的重复上报都不产生新事件，返回原来那条的编号
-        name = source.strip()[:80]
-        if added and name in self.config.fast_sources:
+        return (await self.emit_batch(({"source": source, "title": title, "text": text, "url": url, "at": at, "state": state, "key": key},)))[0]
+
+    async def emit_batch(self, items: Sequence[Mapping[str, object]]) -> list[str]:
+        if not items:
+            return []
+        rows: list[tuple[str, Mapping[str, object] | str, bool]] = []
+        for item in items:
+            source, title, text = str(item.get("source") or ""), str(item.get("title") or ""), str(item.get("text") or "")
+            if not source.strip() or not (title.strip() or text.strip()):
+                raise ValueError("事件需要来源名，以及标题或正文之一")
+            at = item.get("at")
+            raw = {"title": title, "text": text, "url": str(item.get("url") or ""),
+                   "at": at.isoformat() if isinstance(at, datetime) else str(at or ""), "key": str(item.get("key") or "")}
+            rows.append((source.strip(), raw, bool(item.get("state", False))))
+        ids: list[str] = []
+        added = await self._append(rows, datetime.now(self.zone), ids_out=ids)
+        if any(event.source in self.config.fast_sources for event in added):
             self._nudge.set()
-        return added[0].id if added else self._keys.get((name, key[:300])) or self.state.current[name]
+        return ids
+
+    def _load_places(self) -> list[tuple[str, float, float]]:
+        try:
+            st = (self.root / "places.md").stat()
+            sig: tuple[int, int, int] | None = (st.st_ino, st.st_mtime_ns, st.st_size)
+        except FileNotFoundError:
+            sig = None
+        if sig != self._places_sig:
+            self._places, self._places_sig = ([] if sig is None else load_places(self.root)), sig
+        return self._places
+
+    async def _get_current(self, now: datetime) -> dict[str, Event]:
+        if self._current_day != now.date():
+            self._current_events = await run_file_io(lambda: self._current(now))
+            self._current_day = now.date()
+        return dict(self._current_events)
 
     # 事件落盘和读取游标在同一次保存里前进：中途崩溃最多重读一批，不会丢。
     async def _append(self, rows: Sequence[tuple[str, Mapping[str, object] | str, bool]], now: datetime, *,
-                      offsets: dict[str, int] | None = None) -> list[Event]:
+                      offsets: dict[str, int] | None = None, ids_out: list[str] | None = None) -> list[Event]:
         async with self._lock:
             events: list[Event] = []
             merged_keys: dict[tuple[str, str], str] = {}
-            latest = await run_file_io(lambda: self._current(now))
-            places = await run_file_io(lambda: load_places(self.root))
+            batch_keys: dict[tuple[str, str], str] = {}
+            out = ids_out if ids_out is not None else []
+            latest = await self._get_current(now)
+            places = await run_file_io(self._load_places)
             for source, raw, state in rows:
                 event = name_places(normalize(self.state.next_id + len(events), source, raw, now, state), places)
                 previous = latest.get(event.source)
-                if event.key and (
-                    (event.source, event.key) in self._keys
-                    or (event.source, event.key) in merged_keys
-                    or any(other.key == event.key and other.source == event.source for other in events)
-                ):
+                pair = (event.source, event.key)
+                if event.key and (existing := self._keys.get(pair) or merged_keys.get(pair) or batch_keys.get(pair)):
+                    out.append(existing)
                     continue
                 # 状态没变的重复上报不算新事件，但保留期内仍需记住已接纳的 key 以防重试倒流
                 if event.state and previous is not None and (previous.title, previous.text) == (event.title, event.text):
                     if event.key:
-                        merged_keys[(event.source, event.key)] = previous.id
+                        merged_keys[pair] = previous.id
+                    out.append(previous.id)
                     continue
                 events.append(event)
+                if event.key:
+                    batch_keys[pair] = event.id
                 if event.state:
                     latest[event.source] = event
-            written = False
+                out.append(event.id)
+            written = not events
 
             def append_and_mark() -> None:
                 nonlocal written
                 self.log.append(events, now)
                 written = True
 
+            changed = bool(events or merged_keys or (offsets is not None and offsets != self.state.offsets))
             try:
-                await run_file_io(append_and_mark)
+                if events:
+                    await run_file_io(append_and_mark)
             finally:
                 if written:
                     self._keys.update({(event.source, event.key): event.id for event in events if event.key})
@@ -166,16 +201,18 @@ class Runtime:
                         self._keys[(src, k)] = eid
                         self.state.aliases.setdefault(src, {})[k] = eid
                     self.state.next_id += len(events)
+                    self._current_events, self._current_day = latest, now.date()
                     self.state.current = {source: event.id for source, event in latest.items()}
                     if offsets is not None:
                         self.state.offsets = offsets
-            await self._save()
+            if changed:
+                await self._save()
             return events
 
     # 每个来源最近一条状态事件；事件过了保留期就不再算数。
     def _current(self, now: datetime) -> dict[str, Event]:
-        found = {source: self.log.get(event_id, now) for source, event_id in self.state.current.items()}
-        return {source: event for source, event in found.items() if event is not None}
+        by_id = self.log.get_many(set(self.state.current.values()), now)
+        return {source: by_id[event_id] for source, event_id in self.state.current.items() if event_id in by_id}
 
     async def _save(self) -> None:
         data = asdict(self.state)
@@ -205,6 +242,8 @@ class Runtime:
         async with self._lock:
             log_keys, live_ids = await run_file_io(lambda: self._clean(now))
             self._sync_keys(log_keys, live_ids)
+            self._current_events = {s: e for s, e in self._current_events.items() if e.id in live_ids}
+            self.state.current = {s: eid for s, eid in self.state.current.items() if eid in live_ids}
         await self._save()
 
     # 把上次以来他说的话和状态变化追加进时间线。第一次往回补到账本和事件文件够得着的地方。
@@ -238,8 +277,10 @@ class Runtime:
         offsets = dict(self.state.offsets)
         rows = [(source, raw, False) for source, raw in await run_file_io(lambda: read_sources(self.root, offsets))]
         if run_scripts:
-            for path in await run_file_io(lambda: scripts.find(self.root)):
-                lines, failure = await scripts.run(self.ctx, path)
+            async with asyncio.TaskGroup() as group:
+                tasks = [(path, group.create_task(scripts.run(self.ctx, path))) for path in await run_file_io(lambda: scripts.find(self.root))]
+            for path, task in tasks:
+                lines, failure = task.result()
                 # 脚本坏了也是一条事件，同一天只记一次，写它的主 Agent 会在待看里看到
                 failed: list[Mapping[str, object] | str] = [{"title": "来源脚本运行失败", "text": failure, "key": f"failed:{now:%Y-%m-%d}"}] if failure else []
                 rows += [(path.stem, raw, False) for raw in failed + [parse_line(line) for line in lines]]
@@ -286,9 +327,11 @@ class Runtime:
     # 有的模型只在"最后一条消息之前的内容和上次完全一样"时才命中缓存，会变的东西混进前一段，整段就白算了。
     async def _context(self, now: datetime, order_text: str) -> tuple[str, str]:
         turns = await self._turns(now)
-        memory = self.files.text(self.config.memory_file) or ""
-        portrait = _strip_frontmatter(self.files.text(self.config.portrait_file) or "")
-        cases = _tail(self.root / "cases.md", 20)
+        memory, portrait, cases = await run_file_io(lambda: (
+            self.files.text(self.config.memory_file) or "",
+            _strip_frontmatter(self.files.text(self.config.portrait_file) or ""),
+            _tail(self.root / "cases.md", 20),
+        ))
         standing = "\n\n".join(part for part in (
             "用户的长期记忆：\n" + memory if memory else "",
             "你对他近期处境、真实作息节律与在等之事的认识：\n" + portrait if portrait else "",
@@ -312,12 +355,14 @@ class Runtime:
     # 各来源当前的状态事件，给用户信息入口用。
     async def states(self) -> list[Event]:
         now = datetime.now(self.zone)
-        latest = await run_file_io(lambda: self._current(now))
+        async with self._lock:
+            latest = await self._get_current(now)
         return [latest[source] for source in sorted(latest)]
 
     # 当前状态不另外去查：就是各来源交来的最近一条状态事件。
     async def _user_state(self, now: datetime) -> str:
-        latest = await run_file_io(lambda: self._current(now))
+        async with self._lock:
+            latest = await self._get_current(now)
         lines = [f"- [{source}] {event.at[5:16].replace('T', ' ')} 起：{clip(' — '.join(part for part in (event.title, event.text) if part), 400)}"
                  for source, event in sorted(latest.items())]
         return "\n".join(lines) or "（还没有来源报告过状态）"
@@ -364,10 +409,12 @@ class Runtime:
     async def _scene(self, now: datetime) -> wake.Scene:
         turns = await self._turns(now)
         channel, _, chat_id = self.config.target.partition(":")
-        portrait = _strip_frontmatter(self.files.text(self.config.portrait_file) or "")
+        portrait, inbox_n, notes_n, trail_text = await run_file_io(lambda: (
+            _strip_frontmatter(self.files.text(self.config.portrait_file) or ""),
+            count_items(self.root / "inbox.md"), count_notes(self.root / "notes.md"), trail.render(self.root),
+        ))
         return wake.Scene(now, await self._user_state(now), recent.render(turns, now, 4000), recent.stats(turns, now),
-                          count_items(self.root / "inbox.md"), count_notes(self.root / "notes.md"), channel, chat_id,
-                          str(self.root.parent), await run_file_io(lambda: trail.render(self.root)),
+                          inbox_n, notes_n, channel, chat_id, str(self.root.parent), trail_text,
                           portrait=portrait, portrait_file=self.config.portrait_file)
 
     async def _wake(self, now: datetime, verdicts: list[Verdict]) -> None:
@@ -444,7 +491,7 @@ class Runtime:
         session_id = f"programmatic:watch-{datetime.now(self.zone):%Y%m%d-%H%M%S}-{kind}"
         self.state.last_agent = now.isoformat()
         await self._save()
-        memory_before = self.files.text(self.config.memory_file) or ""
+        memory_before = await run_file_io(lambda: self.files.text(self.config.memory_file) or "")
         try:
             status = await wake.run(self.ctx.require(PROGRAMMATIC), session_id, prompt, model_id=selection.model_id,
                                     reasoning_effort=selection.reasoning_effort, timeout=1800)

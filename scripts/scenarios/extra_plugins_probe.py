@@ -165,7 +165,7 @@ async def _run_watch_suite(ws: Path, results: dict[str, bool]) -> None:
         conv_out.append("a1", Output((ContentPart("text", "好的，有消息我叫你"),), "complete"))
 
         tz = ZoneInfo("Asia/Shanghai")
-        now = datetime(2026, 12, 12, 10, 30, tzinfo=tz)
+        now = datetime.now(tz).replace(hour=10, minute=30, second=0, microsecond=0)
         ctx = _ScriptedWatchCtx(ws, MessageCatalog(log))
         cfg = Config(target=target_session, watch_models=("primary-m", "backup-m"), daily_wakes=1, digest_hours=0, review_at="off")
         rt = Runtime(cast(Any, ctx), cfg)

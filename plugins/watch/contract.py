@@ -1,6 +1,7 @@
 """值班的事件入口：任何插件都可以把一件事交进来，之后怎么处理由值班与主 Agent 决定。"""
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Protocol
 
@@ -16,6 +17,8 @@ class WatchEvents(Protocol):
         self, source: str, *, title: str = "", text: str = "", url: str = "", at: datetime | None = None,
         state: bool = False, key: str = "",
     ) -> str: ...
+
+    async def emit_batch(self, items: Sequence[Mapping[str, object]]) -> list[str]: ...
 
 
 WATCH_EVENTS = ServiceKey[WatchEvents]("watch.events.v1")

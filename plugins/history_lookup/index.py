@@ -60,8 +60,18 @@ def row_value(row: Row, *, preview: bool = False) -> dict[str, object]:
     }
 
 
-def search(rows: Sequence[Row], request: Search, *, max_chars: int,
-           timezone: str = "Asia/Shanghai") -> dict[str, object]:
+def parse_ref(ref: str) -> tuple[str, str] | None:
+    if not ref.startswith("["):
+        return None
+    try:
+        v = json.loads(ref)
+    except ValueError:
+        return None
+    return (v[0], v[1]) if (isinstance(v, list) and len(v) == 2 and all(isinstance(x, str) for x in v)
+                            and json.dumps(v, ensure_ascii=False, separators=(",", ":")) == ref) else None
+
+
+def parse_bounds(request: Search, timezone: str = "Asia/Shanghai") -> tuple[datetime | None, datetime | None]:
     def parsed(value: str) -> datetime | None:
         if not value:
             return None
@@ -71,6 +81,12 @@ def search(rows: Sequence[Row], request: Search, *, max_chars: int,
     after, before = parsed(request.after), parsed(request.before)
     if after is not None and before is not None and after >= before:
         raise ValueError("时间范围起点须早于终点")
+    return after, before
+
+
+def search(rows: Sequence[Row], request: Search, *, max_chars: int,
+           timezone: str = "Asia/Shanghai") -> dict[str, object]:
+    after, before = parse_bounds(request, timezone)
     words = extract_terms(request.query)
     if not words:
         return {"items": [], "total": 0, "reason": "查询没有可搜索的词"}
@@ -103,6 +119,10 @@ def search(rows: Sequence[Row], request: Search, *, max_chars: int,
         matches = sum(word in row.text.lower() for word in words)
         if matches:
             candidates.append((row, matches, ranked.get(i, 0.0)))
+    return format_search(candidates, request, max_chars=max_chars)
+
+
+def format_search(candidates: list[tuple[Row, int, float]], request: Search, *, max_chars: int) -> dict[str, object]:
     candidates.sort(key=lambda value: (-value[1], value[2], -value[0].seq, value[0].ref))
     output: list[dict[str, object]] = []
     used = 0
