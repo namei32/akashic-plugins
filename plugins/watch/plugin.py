@@ -78,7 +78,9 @@ async def apply(ctx: Context) -> None:
     async def pointer(snapshot: tuple[Message, ...], _source: str) -> dict[str, object]:
         if not snapshot or snapshot[-1].session_id != config.target:
             return {}
-        notes, inbox = count_notes(runtime.root / "notes.md"), count_items(runtime.root / "inbox.md")
+        notes, inbox = await run_file_io(
+            lambda: (count_notes(runtime.root / "notes.md"), count_items(runtime.root / "inbox.md"))
+        )
         return {"reminders": ({"name": "watch", "priority": 300, "replay": False, "text": POINTER.format(notes=notes, inbox=inbox)},)}
 
     _ = await ctx.inject((MATERIALS_V4,), lambda child: child.require(MATERIALS_V4).register(
@@ -136,7 +138,9 @@ async def apply(ctx: Context) -> None:
             ticks, usage = await run_file_io(lambda: panel.read_day_usage(runtime.root, day, catalog.reader, call_stats))
             ticks = panel.compact_ticks_for_day(ticks)
             lanes = await run_file_io(lambda: panel.read_lanes(runtime.root, day))
-            files = {name: runtime.files.text(f"watch/{name}") or "" for name in ("WATCH.md", "notes.md", "inbox.md")}
+            files = await run_file_io(
+                lambda: {name: runtime.files.text(f"watch/{name}") or "" for name in ("WATCH.md", "notes.md", "inbox.md")}
+            )
             return {"date": day.isoformat(), "today": now.date().isoformat(), "now": f"{now:%H:%M}", "interval": config.interval_minutes,
                     "ticks": ticks, "lanes": lanes, "talk": talk, "files": files, "usage": usage}
 

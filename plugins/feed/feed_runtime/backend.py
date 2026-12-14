@@ -23,7 +23,7 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
@@ -2330,6 +2330,29 @@ def retire_content_backlog(*, data_root: Path, now: datetime | None = None) -> i
         )
         conn.commit()
         return cursor.rowcount
+    finally:
+        conn.close()
+
+
+def settle_content_items(items: Sequence[tuple[str, str]], *, data_root: Path) -> int:
+    """Settle a batch of exported (event_id, revision) pairs in one SQLite transaction."""
+    if not items:
+        return 0
+    cfg, now = load_config(data_root), _now()
+    acked_at, expires_at = now.isoformat(), (now + timedelta(hours=cfg.item_retention_hours)).isoformat()
+    conn, settled = _connect(cfg), 0
+    try:
+        for event_id, revision in items:
+            current = conn.execute("SELECT content_hash FROM items WHERE event_id = ?", (event_id,)).fetchone()
+            if current is not None and str(current["content_hash"]) == revision:
+                conn.execute(
+                    "INSERT INTO acked_items (event_id, acked_at, expires_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(event_id) DO UPDATE SET acked_at=excluded.acked_at, expires_at=excluded.expires_at",
+                    (event_id, acked_at, expires_at),
+                )
+                settled += 1
+        conn.commit()
+        return settled
     finally:
         conn.close()
 

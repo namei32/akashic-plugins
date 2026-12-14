@@ -205,9 +205,10 @@ class FeedContentRuntime:
                 _ = await asyncio.gather(*pending, return_exceptions=True)
         return polled
 
-    # 把每条 Feed 条目作为一次 emit 交给值班，并在成功后立刻结算。
+    # 整批 Feed 条目一次交给值班，全部落盘后再在单个 SQLite 事务内结算；失败则下一轮按原 key 重试。
     async def _emit_items(self, items: tuple[dict[str, object], ...]) -> int:
-        emitted = 0
+        batch: list[dict[str, object]] = []
+        to_settle: list[tuple[str, str]] = []
         for item in items:
             item_id = _string(item["item_id"], "Feed item_id")
             revision = _string(item["revision"], "Feed revision")
@@ -217,22 +218,17 @@ class FeedContentRuntime:
             url = _text(payload, "url")
             # 标题、正文、链接都空的条目没有可交的内容，直接结算掉避免每轮重试。
             if title or text or url:
-                _ = await self._watch.emit(
-                    _text(payload, "source_name") or CONTENT_SOURCE_ID,
-                    title=title or ("" if text else url),
-                    text=text,
-                    url=url,
-                    at=_event_time(payload),
-                    key=f"{item_id}:{revision}",
-                )
-                emitted += 1
-            _ = await asyncio.to_thread(
-                backend.settle_content_item,
-                item_id,
-                revision,
-                data_root=self._data_root,
-            )
-        return emitted
+                batch.append({
+                    "source": _text(payload, "source_name") or CONTENT_SOURCE_ID,
+                    "title": title or ("" if text else url), "text": text, "url": url,
+                    "at": _event_time(payload), "key": f"{item_id}:{revision}",
+                })
+            to_settle.append((item_id, revision))
+        if batch:
+            _ = await self._watch.emit_batch(batch)
+        if to_settle:
+            _ = await asyncio.to_thread(backend.settle_content_items, to_settle, data_root=self._data_root)
+        return len(batch)
 
     def _aware_now(self) -> datetime:
         value = self._now()

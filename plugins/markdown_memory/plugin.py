@@ -6,6 +6,7 @@ import fcntl
 import json
 import logging
 import hashlib
+import time
 from datetime import UTC, datetime
 from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
@@ -294,8 +295,29 @@ def _recover_profile(store: MarkdownProfileStore, scope: str | None) -> Workspac
     return store.workspace(scope)
 
 
+def _stat_sig(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = path.stat()
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    except FileNotFoundError:
+        return None
+
+
+def _memory_sig(root: Path) -> tuple[tuple[int, int, int] | None, ...]:
+    return tuple(_stat_sig(p) for p in (root / TOPICS, root / MEMORY, root / SELF))
+
+
+def _needs_prune(store: MarkdownProfileStore, config: Config) -> bool:
+    return bool(store.pending_source_refs() or _over_budget(Workspace({MEMORY: store.read(MEMORY), SELF: store.read(SELF)}, {}, None), config))
+
+
 # Stop repeated model work on unchanged memory; credentials and file conflicts remain recoverable.
 async def consolidate(store: MarkdownProfileStore, models: ChatModels, lock_path: Path, config: Config) -> str | None:
+    if not await run_file_io(lambda: _needs_prune(store, config) or bool(
+        config.consolidate and store.consolidation_scopes(config.consolidate_hours, config.consolidate_min_drafts)
+    )):
+        return None
+
     def identity() -> str:
         files = {str(path.relative_to(store.root)): path.read_text() for path in sorted(store.root.rglob("*.md"))}
         payload = json.dumps([files, config.model_dump(mode="json")], sort_keys=True)
@@ -478,6 +500,8 @@ MEMORY.md 三个用户章节合计最多 {config.memory_budget} 字；SELF.md �
 
 async def prune_memory(store: MarkdownProfileStore, models: ChatModels, lock_path: Path, config: Config) -> None:
     """每次跟随唤醒先处理容量，不受定期整理的时间和草稿数量门槛限制。"""
+    if not await run_file_io(lambda: _needs_prune(store, config)):
+        return
     # 1. 模型等待只持更新锁；现有 receipt 先恢复，当前文件在提交锁内重新叠加。
     async with profile_lock(lock_path.with_name(_UPDATE_LOCK_NAME)):
         async with profile_lock(lock_path):
@@ -989,6 +1013,8 @@ async def apply(ctx: Context) -> None:
         assert checkpoints is not None
         fingerprint = json.dumps({"version": 1, "sources": sorted(config.sources)}, separators=(",", ":"))
         cursor: dict[str, int] = await run_file_io(lambda: checkpoints.read_cursors(fingerprint))
+        last_sig: tuple[tuple[int, int, int] | None, ...] | None = None
+        last_check = 0.0
         while True:
             retry = False
             # 密钥失效等不可重试的模型失败也只是暂停学习：换好密钥后不用重启就能接上。
@@ -998,6 +1024,7 @@ async def apply(ctx: Context) -> None:
             # 投影按游标读取；只在 Output 或 Control 可能结束 turn 时唤醒。
             async with aclosing(catalog.follow(wake_on=(Output, Control))) as updates:
                 async for heads in updates:
+                    touched_summary = False
                     for session, head in heads.items():
                         if head <= cursor.get(session, -1):
                             continue
@@ -1036,6 +1063,8 @@ async def apply(ctx: Context) -> None:
                                         retry = True
                                         break
                                     cursor[session] = advanced[session] = message.seq
+                                if evaluated:
+                                    touched_summary = True
                         except CompositionError as error:
                             if error.code != "OWNER_UNAVAILABLE" or ctx.fiber.state not in {FiberState.UNLOADING, FiberState.DISPOSED}:
                                 raise
@@ -1048,10 +1077,14 @@ async def apply(ctx: Context) -> None:
                     try:
                         async with ctx.runtime_scope():
                             assert store is not None
+                            current_sig = await run_file_io(lambda: _memory_sig(store.root))
+                            if not touched_summary and current_sig == last_sig and (time.monotonic() - last_check) < 300.0:
+                                continue
                             stopped = await consolidate(store, ctx.require(CHAT_MODELS), lock_path, config)
                             if stopped is not None:
                                 _ = ctx.report_incident("markdown_learning_stopped", stopped)
                                 logger.error("%s", stopped)
+                            last_sig, last_check = await run_file_io(lambda: _memory_sig(store.root)), time.monotonic()
                     except (RuntimeError, TimeoutError) as error:
                         failure = ModelError.read(error)
                         if not isinstance(error, ConcurrentChange) and failure is None:

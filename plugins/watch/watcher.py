@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Protocol
 
+from core.common.file_io import run_file_io
 from plugins.models.contract import ModelUsage
 
 from .events import Event, line
@@ -228,7 +229,11 @@ async def judge(complete: Complete, chain: Sequence[str | None], standing: str, 
                     {"id": call.id, "type": "function", "function": {"name": call.name, "arguments": _encode(call.arguments)}}
                     for call in reply.calls]})
                 for call in reply.calls:
-                    result = _run(call, by_id, files, lookup)
+                    result = (
+                        _run(call, by_id, files, lookup)
+                        if call.name == "decide"
+                        else await run_file_io(lambda c=call: _run(c, by_id, files, lookup))
+                    )
                     if isinstance(result, list):
                         outcome.verdicts, outcome.model = result, used
                         return outcome
