@@ -246,7 +246,8 @@ async def _complete_ops(provider: BoundChatModel, prompt: str,
                 raise ProfileDraftError(str(error)).exception() from error
             logger.warning("Markdown 模型草稿不合格，本批修正一次: %s", error)
             request = ("上次草稿没有提交，校验失败：" + str(error)
-                       + "\n重新生成操作；引用编号、条目原文与 message_id 必须来自本次输入，逐字符复制，不猜测。\n\n" + prompt)
+                       + "\n请按上述失败原因逐项修正后重新生成操作；每条 line 必须以 '- ' 开头、单行且不超过 240 字，"
+                       + "引用编号、条目原文与 message_id 必须来自本次输入，逐字符复制，不猜测。\n\n" + prompt)
             repaired = True
 
 
@@ -1056,10 +1057,16 @@ async def apply(ctx: Context) -> None:
                                         if not isinstance(error, ConcurrentChange) and failure is None:
                                             raise
                                         delay = 30 if failure is None or failure.retryable else 300
-                                        logger.warning(
-                                            "Markdown 模型或文件暂时不可用，将重试原消息: session=%s message=%s error=%s",
-                                            session, message.message_id, type(error).__name__, exc_info=True,
-                                        )
+                                        if ModelError.matches(error, ProfileDraftError):
+                                            logger.warning(
+                                                "Markdown 模型草稿两次不合格，将稍后重试原消息: session=%s message=%s error=%s",
+                                                session, message.message_id, error,
+                                            )
+                                        else:
+                                            logger.warning(
+                                                "Markdown 模型或文件暂时不可用，将重试原消息: session=%s message=%s error=%s",
+                                                session, message.message_id, type(error).__name__, exc_info=True,
+                                            )
                                         retry = True
                                         break
                                     cursor[session] = advanced[session] = message.seq
