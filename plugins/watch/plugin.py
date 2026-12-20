@@ -10,7 +10,7 @@ from core.common.file_io import run_file_io
 from plugins.assets.contract import INSTALLED_ASSETS
 from plugins.context.contract import MATERIALS_V4
 from plugins.host_execution.contract import PROCESSES
-from plugins.ledger.contract import MESSAGE_CATALOG, OWNER_STORES, Message
+from plugins.ledger.contract import MESSAGE_CATALOG, OWNER_STATE, Message
 from plugins.models.contract import CHAT_MODELS, MODEL_CALL_STATS, MODEL_CATALOG
 from plugins.onboarding.contract import ONBOARDING
 from plugins.plugin_settings.contract import SETTINGS_FORMS
@@ -44,7 +44,7 @@ api_version = 3
 name = "watch"
 version = "1.25.0"
 desc = "值班（默认关闭）：便宜的模型看着事件流，只在该叫的时候叫醒主 Agent；找不到低价或免费 token 时不建议开启"
-inject = (PLUGIN_CONFIG, CHAT_MODELS, MODEL_CATALOG, MESSAGE_CATALOG, OWNER_STORES, PROGRAMMATIC, PROCESSES)
+inject = (PLUGIN_CONFIG, CHAT_MODELS, MODEL_CATALOG, MESSAGE_CATALOG, OWNER_STATE, PROGRAMMATIC, PROCESSES)
 workspace_roots = ("watch",)
 
 
@@ -92,7 +92,7 @@ async def apply(ctx: Context) -> None:
 
         concerns = Concerns(
             ctx,
-            ctx.require(OWNER_STORES).open("watch:concerns"),
+            ctx.require(OWNER_STATE).open_scoped(ctx, "concerns"),
             config.target,
             runtime.zone,
             _concern_access,
