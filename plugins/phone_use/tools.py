@@ -32,6 +32,7 @@ from .events import (
     PhoneEventStore,
     PhoneSubscriptionRule,
 )
+from .perception import annotate_state, project
 from .safety import format_screen_snapshot
 
 
@@ -350,9 +351,9 @@ class PhoneDevicesTool:
 
 class PhoneEventsInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=False)
-    action: Literal["recent_events", "app_sessions", "current_state"] = Field(
+    action: Literal["recent_events", "app_sessions", "current_state", "life_segments"] = Field(
         default="recent_events",
-        description="recent_events（查询最近事件）、app_sessions（前台应用会话时长）、current_state（最近一次前台/媒体/设备/位置状态）",
+        description="recent_events 原始事件；app_sessions 前台记录及主屏时长；current_state 最后上报与近5分钟联动；life_segments 按设备查媒体曲目、主屏使用、位置变化与设备信号（adapter 仅 foreground/media/location/device）。补传不是实时状态。",
     )
     adapter: AdapterKind | None = Field(default=None, description="按适配器过滤：notification / foreground / appops / media / device / location")
     package_name: str | None = Field(default=None, min_length=1, max_length=256)
@@ -384,8 +385,9 @@ class PhoneEventsTool:
 
     idempotent = True
 
-    def __init__(self, store: PhoneEventStore) -> None:
+    def __init__(self, store: PhoneEventStore, bridge: PhoneBridge | None = None) -> None:
         self._store = store
+        self._bridge = bridge
 
     async def prepare(
         self, arguments: Mapping[str, object], source: CallSource | None = None
@@ -428,13 +430,24 @@ class PhoneEventsTool:
                     limit=limit,
                 )
             )
+        elif action == "current_state":
+            data = await run_file_io(lambda: self._store.query_current_state(device_id=device_id))
         else:
-            data = await run_file_io(
-                lambda: self._store.query_current_state(
-                    device_id=device_id,
-                )
-            )
-        return Result("success", (ContentPart("text", json.dumps(data, ensure_ascii=False, indent=2)),))
+            data = {}
+        if action != "recent_events":
+            online = None if self._bridge is None else {d.device_id for d in self._bridge.list_devices()}
+            view = await run_file_io(lambda: project(
+                self._store, device_id=device_id, since_hours=since_hours,
+                adapter="foreground" if action == "app_sessions" else adapter,
+                package_name=package_name, limit=1 if action == "current_state" else limit, online=online,
+            ))
+            if action == "current_state":
+                annotate_state(data, view)
+            if action == "life_segments":
+                data = view
+            else:
+                data["perception"] = view
+        return Result("success", (ContentPart("text", json.dumps(data, ensure_ascii=False)),))
 
     async def query(self, key: str) -> Result | None:
         _ = key

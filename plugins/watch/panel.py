@@ -8,11 +8,14 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import cast
 
+from plugins.delivery.contract import DeliveryHistory
 from plugins.ledger.contract import ContentPart, Message, MessageReader, Output, ToolCall, ToolResult
 from plugins.models.contract import ModelCallStats
 from plugins.ui.contract import PluginUiRpcInvalidRequest
 
-from . import recent
+from . import receipts, recent
+from .health import Index
+from .trace import digest
 from .events import Event, clip, read_day
 from .watcher import ModelStats
 
@@ -58,6 +61,48 @@ def read_ticks(root: Path, day: date) -> list[dict[str, object]]:
         {"at": at, **rows, "watcher": [item.to_dict() for item in watcher.get(at, {}).values()]}
         for at, rows in sorted(ticks.items())
     ]
+
+
+def explain(root: Path, event: Event, index: Index) -> dict[str, str]:
+    """详情展开时核对原日志。缺失、同一天有多条一致记录或内容被改过，均不推断。"""
+    days: dict[date, list[dict[str, object]]] = {}
+    explanations: dict[str, str] = {}
+    for attempt in index.history.get(event.id, ()):
+        if not attempt.get("tick") or not attempt.get("reason"):
+            continue
+        day = datetime.fromisoformat(str(attempt["tick"])).date()
+        if day not in days:
+            days[day] = read_ticks(root, day)
+        matches = [v for tick in days[day] for v in cast(list[dict[str, object]], tick["verdicts"])
+                   if v["id"] == event.id and v["source"] == event.source and v["to"] == attempt.get("route")
+                   and digest(v["why"]) == attempt["reason"]]
+        if len(matches) == 1 and matches[0]["why"]:
+            explanations[str(attempt["batch"])] = str(matches[0]["why"])
+    return explanations
+
+
+def growth(root: Path, day: date, index: Index, feedback: list[dict[str, object]], enabled: bool) -> dict[str, object]:
+    # 评价按用户发言日展示；判决按批次追溯，绝不按发言时间、标题猜对应的后台工作。
+    ticks = read_ticks(root, day)
+    changes = [{"at": tick["at"], **entry} for tick in ticks for entry in cast(list[dict[str, object]], tick["memory"])]
+    logs = {day: ticks}
+    cards: list[dict[str, object]] = []
+    for row in feedback:
+        event, batch = str(row["event"]), str(row["batch"])
+        card = {key: row[key] for key in ("at", "quote", "label", "message", "event", "batch")}
+        cards.append(card)
+        attempt = index.attempts.get((batch, event))
+        if not attempt or attempt.get("scope") != digest(row["target"]) or not attempt.get("committed") or not attempt.get("tick"):
+            continue
+        card.update(attempt=attempt)
+        log_day = datetime.fromisoformat(str(attempt["tick"])).date()
+        if log_day not in logs:
+            logs[log_day] = read_ticks(root, log_day)
+        matches = [v for tick in logs[log_day] for v in cast(list[dict[str, object]], tick["verdicts"])
+                   if v["id"] == event and v["to"] == attempt.get("route") and digest(v["why"]) == attempt.get("reason")]
+        if len(matches) == 1:
+            card["verdict"] = matches[0]
+    return {"feedback": cards, "enabled": enabled, "memory": changes, "gaps": index.gaps}
 
 
 def _parse_watcher_usage(match: re.Match[str]) -> ModelStats:
@@ -107,6 +152,7 @@ def summarize_stats(items: Iterable[Mapping[str, object]]) -> dict[str, object]:
 
 def read_day_usage(
     root: Path, day: date, reader_for: Callable[[str], MessageReader], call_stats: Callable[[str], ModelCallStats],
+    tool_name: Callable[[str], str] | None = None,
 ) -> tuple[list[dict[str, object]], dict[str, object]]:
     ticks = read_ticks(root, day)
     watcher_items: list[Mapping[str, object]] = []
@@ -122,13 +168,21 @@ def read_day_usage(
             for round_item in raw_rounds:
                 if not isinstance(round_item, dict):
                     continue
-                messages = read_tail_messages(reader_for(str(round_item["session"])), 5)
+                session = str(round_item["session"])
+                messages = read_tail_messages(reader_for(session), 5)
                 usage = _collect_usage(messages, call_stats)
-                steps = _read_steps(messages, lambda _binding: "")
-                # 回合收尾时它自己写的那段话就是这一轮的交代；列表里直接给出来，不用点进去才知道做了什么。
+                steps = _read_steps(messages, tool_name or (lambda _binding: ""))
+                # 仅展示调用引用。正文与送达状态从目标对话独立读取，不用拟发文字来代替。
+                round_item["push_refs"] = [step["delivery_ref"] for step in steps if step.get("delivery_ref")]
+                round_item["push_calls"] = sum(step["kind"] == "call" and step["tool"] == "message_push" for step in steps)
+                # 模型自述只供回看。日常思考另投影工具回执，不能从一段文字推断关注已更新。
                 round_item["said"] = next((step["text"] for step in reversed(steps) if step["kind"] == "text"), "")
                 round_item["steps"] = sum(step["kind"] == "call" for step in steps)
-                round_item["left"] = read_left(messages)
+                round_item["thought"] = session.startswith("watch:thought-")
+                round_item["left"] = [item for item in read_left(messages, tool_name) if item["kind"] != "said"]
+                if round_item["thought"]:
+                    round_item["checks"] = [{k: step[k] for k in ("kind", "tool", "outcome", "empty") if k in step}
+                                            for step in steps if step["tool"] in {"web_search", "watch_concern"}]
                 round_item["usage"] = usage
                 models = usage.get("models")
                 if isinstance(models, list):
@@ -157,15 +211,62 @@ def _state_text(event: Event) -> str:
     return clip(" — ".join(part for part in (event.title, event.text) if part), 200)
 
 
+type TalkRow = dict[str, str | float]
+
+
 # 主对话当天的往来：用户说话和主动消息各在什么时刻。
-def read_talk(reader: MessageReader, day: date, now: datetime) -> list[dict[str, str]]:
-    hours = int((now - datetime.combine(day, datetime.min.time(), now.tzinfo)).total_seconds() // 3600) + 1
-    rows: list[dict[str, str]] = []
-    for turn in recent.read_turns(reader, now, hours=hours, scan=3000):
+def read_visible_talk(reader: MessageReader | None, day: date, now: datetime,
+              history: DeliveryHistory | None = None) -> tuple[list[TalkRow], str]:
+    if reader is None:
+        return [], "未配置主对话"
+    try:
+        with reader.read_snapshot():
+            if reader.deleted:
+                return [], "主对话已移入回收站"
+            return read_talk(reader, day, now, history)
+    except (KeyError, RuntimeError, OSError, ValueError):
+        return [], "主对话记录暂时无法核对"
+
+
+def _confirmation(row: TalkRow, value: object, recorded: datetime, now: datetime) -> None:
+    # 同一条、同一渠道的回执。消息级首次确认可能属于别的渠道；没有时刻不补猜。
+    if not isinstance(value, str) or recorded.tzinfo is None:
+        return
+    try:
+        confirmed = datetime.fromisoformat(value)
+        if confirmed.tzinfo is None:
+            return
+        elapsed = (confirmed - recorded).total_seconds()
+        row["confirmed_at"] = confirmed.astimezone(now.tzinfo).isoformat()
+        if elapsed >= 0:
+            row["confirmation_seconds"] = elapsed
+    except (ValueError, OverflowError):
+        return
+
+
+def read_talk(reader: MessageReader, day: date, now: datetime,
+              history: DeliveryHistory | None = None) -> tuple[list[TalkRow], str]:
+    floor = datetime.combine(day, datetime.min.time(), now.tzinfo)
+    turns, complete = recent.read_window(reader, now, floor, 3000)
+    rows: list[TalkRow] = []
+    for turn in turns:
         local = turn.at.astimezone(now.tzinfo)
         if local.date() == day and turn.kind != "reply":
-            rows.append({"at": f"{local:%H:%M}", "kind": turn.kind, "text": clip(turn.text, 400)})
-    return rows
+            row: TalkRow = {"at": f"{local:%H:%M}", "kind": turn.kind, "text": clip(turn.text, 400)}
+            if turn.kind == "push":
+                row["message"] = turn.message_id
+                row["recorded_at"] = local.isoformat()
+                if history is not None:
+                    channel, _, target = reader.session_id.partition(":")
+                    try:
+                        result = history.status(turn.message_id, channel)
+                        row["phase"] = receipts.checked_phase(result, turn.message_id, channel, target)
+                        if row["phase"] == "delivered" and result is not None:
+                            _confirmation(row, result.get("confirmed_at"), turn.at, now)
+                    except (RuntimeError, OSError, ValueError, KeyError):
+                        row["phase"] = "error"
+            rows.append(row)
+    return rows, "" if complete else "仅读取最近 3000 条，全天数量未知"
 
 
 def read_tail_messages(reader: MessageReader, pages: int = 5) -> list[Message]:
@@ -208,31 +309,79 @@ def _collect_usage(messages: Iterable[Message], call_stats: Callable[[str], Mode
 # 主 Agent 一个后台回合里的动线：按顺序列出工具调用、每次的结果摘要，以及它最后写下的话。
 def read_round_detail(
     reader: MessageReader, name: Callable[[str], str], call_stats: Callable[[str], ModelCallStats], pages: int = 5,
+    *, history: DeliveryHistory | None = None,
 ) -> tuple[list[dict[str, str]], dict[str, object]]:
     messages = read_tail_messages(reader, pages)
-    return _read_steps(messages, name), _collect_usage(messages, call_stats)
+    return _read_steps(messages, name, history), _collect_usage(messages, call_stats)
 
 
-def _read_steps(messages: Iterable[Message], name: Callable[[str], str]) -> list[dict[str, str]]:
+def _read_steps(messages: Iterable[Message], name: Callable[[str], str], history: DeliveryHistory | None = None) -> list[dict[str, str]]:
+    searches: dict[tuple[str, int], str] = {}
+    destinations: dict[tuple[str, int], tuple[str, str]] = {}
     steps: list[dict[str, str]] = []
+    calls: dict[tuple[str, int], dict[str, str]] = {}
     for message in messages:
         body = message.body
         if isinstance(body, Output):
-            for part in body.parts:
+            for index, part in enumerate(body.parts):
                 if isinstance(part, ToolCall):
-                    steps.append({"kind": "call", "tool": name(part.binding_id), "text": clip(_plain(part.arguments), 300)})
+                    step = {"kind": "call", "tool": name(part.binding_id), "text": clip(_plain(part.arguments), 300),
+                            "call": f"{message.message_id}:{index}", "at": message.recorded_at.isoformat()}
+                    if step["tool"] == "web_search" and isinstance(query := part.arguments.get("query"), str):
+                        searches[message.message_id, index] = query
+                    if step["tool"] == "message_push":
+                        channel, target = part.arguments.get("target_channel"), part.arguments.get("target_chat_id")
+                        if isinstance(channel, str) and isinstance(target, str):
+                            destinations[message.message_id, index] = channel, target
+                    calls[message.message_id, index] = step
+                    steps.append(step)
+                elif isinstance(part, ContentPart) and part.kind == "model.tool_rejection":
+                    # 模型请求在调用前即被拒绝；不是已执行的 ToolCall，不展示请求参数。
+                    if isinstance(part.value, Mapping):
+                        steps.append({"kind": "rejected", "tool": clip(str(part.value.get("name", "")), 80),
+                                      "at": message.recorded_at.isoformat(), "text": "请求已拒绝，工具未执行"})
                 elif isinstance(part, ContentPart) and part.kind == "text" and str(part.value).strip():
                     steps.append({"kind": "text", "tool": "", "text": str(part.value).strip()[:2400]})
-        elif isinstance(body, ToolResult) and steps and steps[-1]["kind"] == "call":
-            text = _output(" ".join(str(part.value) for part in body.parts if part.kind == "text"))
-            steps[-1]["result"] = ("" if body.outcome == "success" else f"[{body.outcome}] ") + clip(" ".join(text.split()), 200)
+        elif isinstance(body, ToolResult):
+            call = calls.get((body.call_ref.message_id, body.call_ref.part_index))
+            if call is None:
+                continue
+            raw = " ".join(str(part.value) for part in body.parts if part.kind == "text")
+            call.update(outcome=body.outcome, result_at=message.recorded_at.isoformat(), result_id=message.message_id)
+            call["result"] = ("" if body.outcome == "success" else f"[{body.outcome}] ") + clip(" ".join(_output(raw).split()), 200)
+            # 只认本次调用的完整成功回执；截断预览、未知格式或失败不等于空结果。
+            if body.outcome == "success" and (query := searches.get((body.call_ref.message_id, body.call_ref.part_index))):
+                try:
+                    data: object = json.loads(raw) if len(body.parts) == 1 else None
+                except (ValueError, RecursionError):
+                    data = None
+                if isinstance(data, dict):
+                    payload = cast(dict[str, object], data)
+                    if payload.get("query") == query and "error" not in payload and payload.get("results") == []:
+                        call["empty"] = "yes"
+            if call["tool"] == "message_push":
+                try:
+                    receipt = json.loads(raw)
+                except ValueError:
+                    continue
+                ref = receipt.get("message_id") if isinstance(receipt, dict) else None
+                if isinstance(ref, str) and re.fullmatch(r"message-push:[0-9a-f]{64}", ref):
+                    call["delivery_ref"] = ref
+                    destination = destinations.get((body.call_ref.message_id, body.call_ref.part_index))
+                    if destination and history:
+                        channel, target = destination
+                        try:
+                            call["delivery_phase"] = receipts.phase(history, ref, channel, target)
+                        except (RuntimeError, OSError, ValueError, KeyError):
+                            call["delivery_error"] = "回执查询失败"
+                            continue
     return steps
 
 
 # 一个回合留下了什么：对用户说的话和改过的文件。只看成功的调用，按参数的形状认，不认具体是哪个工具。
-def read_left(messages: Iterable[Message]) -> list[dict[str, str]]:
+def read_left(messages: Iterable[Message], tool_name: Callable[[str], str] | None = None) -> list[dict[str, str]]:
     calls: dict[tuple[str, int], ToolCall] = {}
-    done: list[ToolCall] = []
+    done: list[tuple[ToolCall, str]] = []
     for message in messages:
         body = message.body
         if isinstance(body, Output):
@@ -241,10 +390,25 @@ def read_left(messages: Iterable[Message]) -> list[dict[str, str]]:
             call = calls.get((body.call_ref.message_id, body.call_ref.part_index))
             text = " ".join(str(part.value) for part in body.parts if part.kind == "text")
             if call is not None and not text.startswith("错误"):
-                done.append(call)
+                done.append((call, text))
     left: list[dict[str, str]] = []
-    for call in done:
-        item = _left_item(call.arguments)
+    for call, text in done:
+        if tool_name and tool_name(call.binding_id) == "watch_concern":
+            if call.arguments.get("action") not in ("create", "update"):
+                continue
+            try:
+                value: object = json.loads(text)
+            except ValueError:
+                continue
+            if not isinstance(value, dict):
+                continue
+            row = cast(dict[str, object], value)
+            if not row.get("id") or not row.get("title"):
+                continue
+            item = {"kind": "concern", "path": str(row["id"]), "text": clip(str(row["title"]), 120),
+                    "phase": str(row.get("status", "")), "evidence": clip(str(row.get("evidence", "")), 160)}
+        else:
+            item = _left_item(call.arguments)
         if item is not None and item not in left:
             left.append(item)
     return left
@@ -295,7 +459,9 @@ def parse_day(payload: Mapping[str, object], today: date) -> date:
 
 def parse_session(payload: Mapping[str, object]) -> str:
     session = str(payload.get("session") or "")
-    if not session.startswith("programmatic:watch-"):
+    if not session.startswith("programmatic:watch-") and not re.fullmatch(
+        r"watch:(?:urgent-\d{8}-\d{6}-[0-9a-f]{32}-wake|thought-\d{8}-\d{6}-[0-9a-f]{32}-deliberation)", session
+    ):
         raise PluginUiRpcInvalidRequest("只能读取值班自己的后台会话")
     return session
 
@@ -316,12 +482,20 @@ def has_day_ticks(root: Path, day: date) -> bool:
     return False
 
 
-def read_status(root: Path, day: date, reader: MessageReader | None, now: datetime) -> dict[str, object]:
+def read_status(root: Path, day: date, reader: MessageReader | None, now: datetime,
+                *, read: Callable[[MessageReader, date, datetime], tuple[list[TalkRow], str]] = read_talk) -> dict[str, object]:
+    """轻量入口只扫尾页；UI 传入带可见性边界的同一读取器。"""
     if not has_day_ticks(root, day):
         return {"has_ticks": False, "said": 0}
-    talk = read_talk(reader, day, now) if reader is not None else []
-    said = sum(1 for row in talk if row.get("kind") == "push")
-    return {"has_ticks": True, "said": said}
+    if reader is None:
+        return _status([], "未配置主对话")
+    return _status(*read(reader, day, now))
+
+
+def _status(talk: list[TalkRow], unavailable: str) -> dict[str, object]:
+    if unavailable:
+        return {"has_ticks": True, "talk_unavailable": unavailable}
+    return {"has_ticks": True, "said": sum(1 for row in talk if row["kind"] == "push")}
 
 
 def compact_ticks_for_day(ticks: Iterable[Mapping[str, object]]) -> list[dict[str, object]]:
