@@ -51,16 +51,23 @@ def _strings(value: object) -> Iterable[str]:
 
 
 # 回合结束时追加一行。left 是面板同一份"留下了什么"：对用户说的话和改过的文件。
-def record(root: Path, now: datetime, label: str, status: str, went: list[str], left: list[dict[str, str]]) -> None:
+def record(root: Path, now: datetime, label: str, status: str, went: list[str], left: list[dict[str, str]], session: str = "") -> None:
     said = [clip(" ".join(item["text"].split()), 80) for item in left if item["kind"] == "said"]
-    files = list(dict.fromkeys(item["path"] for item in left if item["kind"] != "said"))
+    files = list(dict.fromkeys(item["path"] for item in left if item["kind"] not in ("said", "concern")))
     parts = [f"- [{now:%Y-%m-%d %H:%M}] {label}" + ("" if status == "complete" else f"（{status}，没做完）"),
              "去过：" + ("、".join(went[:12]) or "没有出门")]
-    parts += ["对他说：" + text for text in said]
+    parts += ["主动消息记录：" + text for text in said]
+    parts += ["更新关注：" + item["path"] for item in left if item["kind"] == "concern"]
     if files:
         parts.append("改了：" + "、".join(files[:8]))
     root.mkdir(parents=True, exist_ok=True)
-    with (root / "trail.md").open("a", encoding="utf-8") as file:
+    path = root / "trail.md"
+    if session:
+        marker = "会话 " + session
+        if path.exists() and any(line.endswith("｜" + marker) for line in path.read_text(encoding="utf-8").splitlines()):
+            return
+        parts.append(marker)
+    with path.open("a", encoding="utf-8") as file:
         file.write("｜".join(parts) + "\n")
 
 

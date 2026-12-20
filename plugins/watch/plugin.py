@@ -9,18 +9,21 @@ from agent.plugin_composition.plugin_config import PLUGIN_CONFIG
 from core.common.file_io import run_file_io
 from plugins.assets.contract import INSTALLED_ASSETS
 from plugins.context.contract import MATERIALS_V4
+from plugins.delivery.contract import DELIVERY_READ
 from plugins.host_execution.contract import PROCESSES
 from plugins.ledger.contract import Message
 from plugins.ledger.contract import MESSAGE_CATALOG
 from plugins.models.contract import CHAT_MODELS, MODEL_CALL_STATS, MODEL_CATALOG
 from plugins.plugin_settings.contract import SETTINGS_FORMS, declare_settings
 from plugins.programmatic.contract import PROGRAMMATIC
-from plugins.tools.contract import TOOL_DISPLAY
+from plugins.reply.contract import REPLY_STATUS
+from plugins.tools.contract import TOOLS, TOOL_DISPLAY
 from plugins.ui.contract import UI_SLOTS, PluginUiDefinition, PluginUiRpcInvalidRequest
 from plugins.userinformation.contract import USER_INFORMATION
 
-from . import panel
+from . import health, panel, urgent
 from .contract import WATCH_EVENTS
+from .events import read_day
 from .runtime import Runtime, count_items, count_notes
 from .settings import FORM, Config
 
@@ -38,9 +41,9 @@ POINTER = (
 
 api_version = 3
 name = "watch"
-version = "1.11.1"
+version = "1.12.0"
 desc = "值班：便宜的模型看着事件流，只在该叫的时候叫醒主 Agent；主 Agent 在后台醒来后自己决定做什么、说不说话"
-inject = (PLUGIN_CONFIG, CHAT_MODELS, MODEL_CATALOG, MESSAGE_CATALOG, PROGRAMMATIC, PROCESSES)
+inject = (TOOLS, PLUGIN_CONFIG, CHAT_MODELS, MODEL_CATALOG, MESSAGE_CATALOG, PROGRAMMATIC, PROCESSES, REPLY_STATUS, *urgent.SERVICES)
 workspace_roots = ("watch",)
 
 
@@ -68,6 +71,12 @@ async def apply(ctx: Context) -> None:
     config = Config.model_validate(ctx.config)
     runtime = Runtime(ctx, config)
     _ = await ctx.provide(WATCH_EVENTS, runtime)
+    if runtime.concerns or (runtime.feedback and config.feedback_enabled and config.trace_enabled):
+        _ = await ctx.require(TOOLS).declare_group(ctx, always_on=True, description="持续关注和显式反馈，不等于消息推送")
+    if runtime.feedback and config.feedback_enabled and config.trace_enabled:
+        await runtime.feedback.register(ctx)
+    if runtime.concerns:
+        await runtime.concerns.register(ctx)
     _ = await ctx.inject((SETTINGS_FORMS, PLUGIN_CONFIG, MODEL_CATALOG),
                          lambda child: declare_settings(child, Config, FORM), name="settings")
     # 机制说明是普通技能，主 Agent 需要时用 load_skill 读取。
@@ -81,7 +90,13 @@ async def apply(ctx: Context) -> None:
         notes, inbox = await run_file_io(
             lambda: (count_notes(runtime.root / "notes.md"), count_items(runtime.root / "inbox.md"))
         )
-        return {"reminders": ({"name": "watch", "priority": 300, "replay": False, "text": POINTER.format(notes=notes, inbox=inbox)},)}
+        text = POINTER.format(notes=notes, inbox=inbox)
+        if runtime.concerns:
+            text += ("\n已启用 watch_concern：承诺与需要跟进的事先查重再登记，用户处理或取消及时更新，"
+                     "不要另建重复定时任务。saved 只在相关话题作背景；ready 先查最近对话，已经交付的不重复说。"
+                     "事情相关、时机合适再自然分享，不为清空列表打扰。交付后另一次核对时，用实际送达的发现原文作为 delivery_quote。\n"
+                     + await runtime.concern_text(datetime.now(runtime.zone), dialogue=True))
+        return {"reminders": ({"name": "watch", "priority": 300, "replay": False, "text": text},)}
 
     _ = await ctx.inject((MATERIALS_V4,), lambda child: child.require(MATERIALS_V4).register(
         child, name="watch", kind="context", prepare=pointer), name="pointer")
@@ -117,11 +132,82 @@ async def apply(ctx: Context) -> None:
             catalog = ctx.require(MESSAGE_CATALOG)
             if method == "status":
                 reader = catalog.reader(config.target) if config.target else None
-                return await run_file_io(lambda: panel.read_status(runtime.root, now.date(), reader, now))
+                return await run_file_io(lambda: panel.read_status(
+                    runtime.root, now.date(), reader, now, read=panel.read_visible_talk))
+            if method == "growth":
+                day = panel.parse_day(payload, now.date())
+                feedback = runtime.feedback
+                def growth() -> dict[str, object]:
+                    refs = feedback.day(day, catalog.reader(config.target)) if feedback else []
+                    return panel.growth(runtime.root, day, health.Index.read(runtime.trace, now), refs,
+                                        bool(feedback and config.feedback_enabled and config.trace_enabled))
+                return await run_file_io(growth)
+            if method == "evidence":
+                book = runtime.concerns
+                version = panel.parse_int_arg(payload, "version", maximum=10**12 - 1)
+                cid = payload.get("id")
+                if not book or not isinstance(cid, str) or version is None or set(payload) != {"id", "version"}:
+                    raise PluginUiRpcInvalidRequest("需要开启关注并仅指定关注编号和修订版本")
+                with child.borrow(DELIVERY_READ) as history:
+                    result = await run_file_io(lambda: book.evidence(cid, version, catalog, tool_name, history))
+                if "at" in result:
+                    result["at"] = datetime.fromisoformat(result["at"]).astimezone(runtime.zone).isoformat()
+                return dict(result)
+            if method == "concerns":
+                book = runtime.concerns
+                items = await run_file_io(lambda: book.rows(now, history=True)) if book else []
+                attempts = await book.project(items) if book else {}
+                runs: dict[str, dict[str, object]] = {}
+                if attempts and runtime.trace.enabled:
+                    index = await run_file_io(lambda: health.Index.read(runtime.trace, now))
+                    for session in attempts.values():
+                        if session in index.runs:
+                            runs[session] = dict(index.runs[session])
+                            if session in runtime.trace.active and not runs[session].get("status"):
+                                runs[session]["status"] = "running"
+                return {"enabled": bool(book), "items": items, "limit": config.daily_thoughts if config.background_queue else 0,
+                        "attempts": attempts, "runs": runs, "now": now.isoformat(),
+                        "thought": await runtime.thought_status(now) if book and book.timed else None}
+            if method == "discoveries":
+                day = panel.parse_day(payload, now.date())
+                book = runtime.concerns
+                changes = await run_file_io(lambda: book.revisions(day=day.isoformat())) if book else []
+                discoveries: dict[str, dict[str, object]] = {}
+                if changes:
+                    index = await run_file_io(lambda: health.Index.read(runtime.trace, now))
+                    for change in changes:
+                        session = str(change["session"])
+                        if session in index.runs:
+                            discoveries[session] = dict(index.runs[session])
+                return {"enabled": bool(book), "changes": changes, "runs": discoveries}
+            if method == "health":
+                day = panel.parse_day(payload, now.date())
+                cursor, active = runtime.state.judged, dict(runtime.trace.active)
+                live = runtime.health(now)
+                return {**live, **await run_file_io(lambda: health.snapshot(
+                    runtime.root, runtime.trace, day, now, cursor, config.fast_sources, active))}
+            if method == "event":
+                day = panel.parse_day(payload, now.date())
+                event_id = str(payload.get("id"))
+                def original() -> dict[str, object]:
+                    event = next((e for e in read_day(runtime.root, day) if e.id == event_id), None)
+                    if event is None:
+                        raise PluginUiRpcInvalidRequest("当日无此原始事件")
+                    return {"title": event.title, "text": event.text, "url": event.url, "at": event.at,
+                            "reasons": panel.explain(runtime.root, event, health.Index.read(runtime.trace, now))}
+                return await run_file_io(original)
             if method == "round":
-                reader = catalog.reader(panel.parse_session(payload))
-                steps, usage = await run_file_io(lambda: panel.read_round_detail(reader, tool_name, call_stats))
-                return {"steps": steps, "usage": usage}
+                session = panel.parse_session(payload)
+                reader = catalog.reader(session)
+                book = runtime.concerns
+                changes = await run_file_io(lambda: book.revisions(session=session)) if book else []
+                with child.borrow(DELIVERY_READ) as history:
+                    steps, usage = await run_file_io(lambda: panel.read_round_detail(reader, tool_name, call_stats, history=history))
+                for step in steps:
+                    for field in ("at", "result_at"):
+                        if field in step:
+                            step[field] = datetime.fromisoformat(step[field]).astimezone(runtime.zone).isoformat()
+                return {"steps": steps, "usage": usage, "changes": changes}
             if method == "log_verdicts":
                 day = panel.parse_day(payload, now.date())
                 start = panel.parse_int_arg(payload, "start", default=None, minimum=0)
@@ -134,15 +220,32 @@ async def apply(ctx: Context) -> None:
             if method != "day":
                 raise PluginUiRpcInvalidRequest(f"不支持的查询：{method}")
             day = panel.parse_day(payload, now.date())
-            talk = await run_file_io(lambda: panel.read_talk(catalog.reader(config.target), day, now)) if config.target else []
-            ticks, usage = await run_file_io(lambda: panel.read_day_usage(runtime.root, day, catalog.reader, call_stats))
+            reader = catalog.reader(config.target) if config.target else None
+            with child.borrow(DELIVERY_READ) as history:
+                talk, unavailable = await run_file_io(lambda: panel.read_visible_talk(reader, day, now, history))
+            # 只对今天返回当前快照；历史页不倒填当下的关注数量和队列状态。
+            live: dict[str, object] = {}
+            book = runtime.concerns
+            if day == now.date():
+                live = {"configured": bool(config.target), "degraded": runtime.state.degraded,
+                        "running": len(runtime.trace.active), "jobs": len(runtime.state.jobs),
+                        "pending": max(0, runtime.state.next_id - 1 - runtime.state.judged),
+                        "checked": runtime.state.orders_checked, "concerns": None}
+                if book:
+                    try:
+                        active = await run_file_io(lambda: book.active(now))
+                        live["concerns"] = sum(item["status"] != "saved" for item in active)
+                    except (RuntimeError, OSError, ValueError, KeyError):
+                        live["concerns_error"] = True
+            ticks, usage = await run_file_io(lambda: panel.read_day_usage(runtime.root, day, catalog.reader, call_stats, tool_name))
             ticks = panel.compact_ticks_for_day(ticks)
             lanes = await run_file_io(lambda: panel.read_lanes(runtime.root, day))
             files = await run_file_io(
                 lambda: {name: runtime.files.text(f"watch/{name}") or "" for name in ("WATCH.md", "notes.md", "inbox.md")}
             )
             return {"date": day.isoformat(), "today": now.date().isoformat(), "now": f"{now:%H:%M}", "interval": config.interval_minutes,
-                    "ticks": ticks, "lanes": lanes, "talk": talk, "files": files, "usage": usage}
+                    "ticks": ticks, "lanes": lanes, "talk": talk, "files": files, "usage": usage,
+                    "live": live, "talk_unavailable": unavailable}
 
         return await child.require(UI_SLOTS).register_plugin_ui(
             child, PluginUiDefinition(module="plugin_ui.js", stylesheet="plugin_ui.css", slots=("sidebar.panels",)), query=query)

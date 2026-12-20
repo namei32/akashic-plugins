@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Literal
 
-from plugins.ledger.contract import DIALOGUE_SOURCES, ContentPart, Input, MessageReader, Output, is_user_input
+from plugins.ledger.contract import DIALOGUE_SOURCES, ContentPart, Control, Input, Message, MessageReader, Output, is_user_input
 
 from .events import clip
 
@@ -18,35 +18,63 @@ class Turn:
     kind: Kind
     text: str
     source: str
+    message_id: str = ""
+
+
+def awaiting_reply(reader: MessageReader) -> bool:
+    # 还未进入回复执行的已入账输入也算忙。只读序号和控制边界，不用对话正文猜用户状态。
+    if reader.deleted:
+        return True
+    head = reader.head()
+    for source in DIALOGUE_SOURCES:
+        seq = reader.latest_input_seq(source, through_seq=head)
+        if seq is None or reader.latest_finished_output_seq(source, after_seq=seq, through_seq=head) is not None:
+            continue
+        last = reader.latest_control(source, through_seq=head)
+        if (last and isinstance(last.body, Control) and last.body.through_seq >= seq
+                and last.body.action in {"failure", "abandon"}):
+            continue
+        return True
+    return False
+
+
+def project(message: Message) -> Turn | None:
+    body = message.body
+    if not isinstance(body, (Input, Output)):
+        return None
+    text = "\n".join(str(part.value) for part in body.parts if isinstance(part, ContentPart) and part.kind == "text").strip()
+    if not text:
+        return None
+    if is_user_input(message):
+        return Turn(message.recorded_at, "user", text, message.source, message.message_id)
+    if isinstance(body, Output) and body.finish != "continue":
+        kind: Kind = "reply" if message.source in DIALOGUE_SOURCES else "push"
+        return Turn(message.recorded_at, kind, text, message.source, message.message_id)
+    return None
 
 
 # 从会话尾部往回读到时间窗边界；只留用户原话、对话回复和不经用户发起的主动消息。
 def read_turns(reader: MessageReader, now: datetime, hours: float = 72, scan: int = 800) -> list[Turn]:
-    turns: list[Turn] = []
-    floor = now - timedelta(hours=hours)
     try:
-        page = reader.read_tail(limit=100)
+        return read_window(reader, now, now - timedelta(hours=hours), scan)[0]
     except KeyError:
-        return turns
+        return []
+
+
+def read_window(reader: MessageReader, now: datetime, floor: datetime, scan: int) -> tuple[list[Turn], bool]:
+    """第二项表示是否读到了窗口起点；截断时不能把未看到的消息计为零。"""
+    turns: list[Turn] = []
+    page = reader.read_tail(limit=100)
     seen = 0
     while True:
         for message in reversed(page.messages):
             seen += 1
             if message.recorded_at < floor:
-                return list(reversed(turns))
-            body = message.body
-            if message.recorded_at > now or not isinstance(body, (Input, Output)):
-                continue
-            text = "\n".join(str(part.value) for part in body.parts if isinstance(part, ContentPart) and part.kind == "text").strip()
-            if not text:
-                continue
-            if is_user_input(message):
-                turns.append(Turn(message.recorded_at, "user", text, message.source))
-            elif isinstance(body, Output) and body.finish != "continue":
-                kind: Kind = "reply" if message.source in DIALOGUE_SOURCES else "push"
-                turns.append(Turn(message.recorded_at, kind, text, message.source))
+                return list(reversed(turns)), True
+            if message.recorded_at <= now and (turn := project(message)):
+                turns.append(turn)
         if not page.has_more or seen >= scan:
-            return list(reversed(turns))
+            return list(reversed(turns)), not page.has_more
         page = reader.read_tail(before_seq=page.messages[0].seq, through_seq=page.through_seq, limit=100)
 
 
