@@ -44,9 +44,9 @@
 .watch-bar { display: grid; grid-template-columns: auto minmax(2rem, 1fr) auto; align-items: center; gap: 12px; min-height: 40px; padding: 6px 8px; font: inherit; font-variant-numeric: tabular-nums; color: inherit; background: var(--ak-paper-quiet); border: none; border-radius: var(--ak-radius-xs); cursor: pointer; text-align: left; }
 .watch-bar > span { min-width: 7em; }
 .watch-bar > b { text-align: right; min-width: 3em; }
-.watch-bar progress { appearance: none; width: 100%; height: 8px; border: 0; border-radius: 8px; overflow: hidden; background: var(--ak-rule-subtle); }
+.watch-bar progress { appearance: none; width: 100%; height: 8px; border: 0; border-radius: var(--ak-radius-sm); overflow: hidden; background: var(--ak-rule-subtle); }
 .watch-bar progress::-webkit-progress-bar { background: var(--ak-rule-subtle); }
-.watch-bar progress::-webkit-progress-value { background: var(--ak-rule-focus); border-radius: 8px; }
+.watch-bar progress::-webkit-progress-value { background: var(--ak-rule-focus); border-radius: var(--ak-radius-sm); }
 .watch-bar progress::-moz-progress-bar { background: var(--ak-rule-focus); }
 .watch-bar[aria-pressed="true"], .watch-bar:hover { background: color-mix(in oklab, var(--ak-rule-focus) 12%, var(--ak-paper-canvas)); }
 .watch-health summary, .watch-trace > summary { min-height: 44px; align-content: center; cursor: pointer; }

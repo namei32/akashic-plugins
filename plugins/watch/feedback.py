@@ -62,8 +62,9 @@ class Feedback:
         message = next((m for m in reversed(source.messages) if m.session_id == self.target and is_user_input(m)), None)
         if not message or not isinstance(message.body, Input) or message.source != source.messages[-1].source:
             return "需要同一来源的本轮用户原话"
-        for index, part in enumerate(message.body.parts):
+        for position, part in enumerate(message.body.parts):
             if part.kind == "text" and isinstance(part.value, str) and rating.quote in part.value:
+                index = position
                 start = part.value.index(rating.quote)
                 break
         else:
