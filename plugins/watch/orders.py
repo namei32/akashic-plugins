@@ -3,13 +3,12 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from infra.persistence.json_store import atomic_write_text
-
-from .trace import digest
+from . import questions
 
 logger = logging.getLogger(__name__)
 # 已经报过的坏标记行：值班每 10 分钟读一次嘱托，同一行只报一次
@@ -45,11 +44,6 @@ class Order:
     until: date | None
     standing: bool
     when: str | None
-
-    @property
-    def key(self) -> str:
-        # 移动行不改变原指令；修改正文、期限或章节则不能沿用旧进度。
-        return digest((self.section, self.raw))
 
     @property
     def recurring(self) -> bool:
@@ -121,29 +115,17 @@ def render(orders: list[Order]) -> tuple[str, list[Order]]:
     return text, wake
 
 
-# 分批失败后按原行和同文序号匹配，不依赖整份文件的顺序。删除的行不再恢复。
-def scheduled(orders: list[Order]) -> dict[str, Order]:
-    slots: dict[str, Order] = {}
-    counts: dict[str, int] = {}
-    for order in orders:
-        if order.when:
-            key = order.key
-            counts[key] = counts.get(key, 0) + 1
-            slots[f"{key}:{counts[key]}"] = order
-    return slots
-
-
-# (after, now] 内首个到点。仍按原语义每轮每项最多看一次，不给停机期间补造多次执行。
-def first_due(order: Order, after: datetime, now: datetime) -> datetime | None:
+# 这条嘱托的查看时间是否落在 (after, now] 之内。
+def due(order: Order, after: datetime, now: datetime) -> bool:
     if order.when is None:
-        return None
+        return False
     once = _ONCE.fullmatch(order.when)
     if once is not None:
         try:
             moment = datetime.fromisoformat(f"{once.group(1)}T{int(once.group(2)):02d}:{once.group(3)}").replace(tzinfo=now.tzinfo)
         except ValueError:
-            return None
-        return moment if after < moment <= now else None
+            return False
+        return after < moment <= now
     clock = _CLOCK.fullmatch(order.when)
     assert clock is not None
     days = clock.group(1)
@@ -154,55 +136,103 @@ def first_due(order: Order, after: datetime, now: datetime) -> datetime | None:
         try:
             moment = datetime(day.year, day.month, day.day, int(clock.group(2)), int(clock.group(3)), tzinfo=now.tzinfo)
         except ValueError:
-            return None
+            return False
         if allowed and after < moment <= now:
-            return moment
+            return True
         day += timedelta(days=1)
-    return None
-
-
-def due(order: Order, after: datetime, now: datetime) -> bool:
-    return first_due(order, after, now) is not None
+    return False
 
 
 # 每次轻唤醒前整理一遍文件：没有就创建，缺到期日的补上，过期的和已触发的一次性嘱托移进归档。
 def maintain(root: Path, today: date, fired: frozenset[str] = frozenset()) -> list[Order]:
-    path = root / "WATCH.md"
-    if not path.exists():
-        root.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(path, TEMPLATE, domain="watch-orders")
-    content = path.read_text(encoding="utf-8")
-    by_raw = {(order.section, order.raw): order for order in parse(content)}
-    section = ""
-    kept: list[str] = []
-    archived: list[str] = []
-    for raw in content.splitlines():
-        if raw.startswith("## "):
-            section = raw[3:].strip()
-        order = by_raw.get((section, raw))
-        if order is None:
-            kept.append(raw)
-        elif order.until is not None and order.until < today:
-            archived.append(f"- {today} 到期：{raw[2:]}")
-        elif order.key in fired and not (order.standing or order.recurring):
-            archived.append(f"- {today} 已触发：{raw[2:]}")
-        elif order.until is None:
-            kept.append(f"- [到 {today + timedelta(days=DEFAULT_DAYS[order.section])}] {raw[2:]}")
-        else:
-            kept.append(raw)
-    updated = "\n".join(kept) + "\n"
-    if updated != content and path.read_text(encoding="utf-8") == content:
-        if archived:
-            archive_path = root / "archive.md"
-            existing: set[str] = set(archive_path.read_text(encoding="utf-8").splitlines()) if archive_path.is_file() else set()
-            to_append = [line for line in archived if line not in existing]
-            if to_append:
-                with archive_path.open("a", encoding="utf-8") as file:
-                    _ = file.write("\n".join(to_append) + "\n")
-        atomic_write_text(path, updated, domain="watch-orders")
-    return parse(path.read_text(encoding="utf-8"))
+    with questions.WATCH_IO_LOCK:
+        path = root / "WATCH.md"
+        if not path.exists():
+            root.mkdir(parents=True, exist_ok=True)
+            path.write_text(TEMPLATE, encoding="utf-8")
+        content = path.read_text(encoding="utf-8")
+        by_raw = {order.raw: order for order in parse(content)}
+        kept: list[str] = []
+        archived: list[str] = []
+        for raw in content.splitlines():
+            order = by_raw.get(raw)
+            if order is None:
+                kept.append(raw)
+            elif order.until is not None and order.until < today:
+                archived.append(f"- {today} 到期：{raw[2:]}")
+            elif raw in fired and not (order.standing or order.recurring):
+                archived.append(f"- {today} 已触发：{raw[2:]}")
+            elif order.until is None:
+                kept.append(f"- [到 {today + timedelta(days=DEFAULT_DAYS[order.section])}] {raw[2:]}")
+            else:
+                kept.append(raw)
+        updated = "\n".join(kept) + "\n"
+        if updated != content and path.read_text(encoding="utf-8") == content:
+            if archived:
+                archive_path = root / "archive.md"
+                existing = set(archive_path.read_text(encoding="utf-8").splitlines()) if archive_path.is_file() else set()
+                to_append = [line for line in archived if line not in existing]
+                if to_append:
+                    with archive_path.open("a", encoding="utf-8") as file:
+                        file.write("\n".join(to_append) + "\n")
+            path.write_text(updated, encoding="utf-8")
+        return parse(path.read_text(encoding="utf-8"))
 
 
 # 三天内到期的行，复盘时请主 Agent 决定续不续。
 def expiring(orders: list[Order], today: date, days: int = 3) -> list[Order]:
     return [order for order in orders if order.until is not None and order.until <= today + timedelta(days=days)]
+
+
+# 返回所有定时嘱托中，严格晚于 after 的最近一次到期时刻；已逾期在 (after, now] 内的返回 now。
+def next_due(orders: Sequence[Order], after: datetime, now: datetime) -> datetime | None:
+    earliest: datetime | None = None
+    start_day = min(after.date(), now.date())
+    end_day = now.date() + timedelta(days=7)
+
+    for order in orders:
+        if order.when is None:
+            continue
+        candidate: datetime | None = None
+        once = _ONCE.fullmatch(order.when)
+        if once is not None:
+            try:
+                moment = datetime.fromisoformat(
+                    f"{once.group(1)}T{int(once.group(2)):02d}:{once.group(3)}"
+                ).replace(tzinfo=now.tzinfo)
+            except ValueError:
+                continue
+            if moment > after and (order.until is None or moment.date() <= order.until):
+                candidate = now if moment <= now else moment
+        else:
+            clock = _CLOCK.fullmatch(order.when)
+            if clock is None:
+                continue
+            days = clock.group(1)
+            day = start_day
+            while day <= end_day:
+                if order.until is not None and day > order.until:
+                    break
+                allowed = (
+                    days == "每天"
+                    or (days == "工作日" and day.weekday() < 5)
+                    or (days == "周末" and day.weekday() >= 5)
+                    or (days.startswith("周") and _WEEK[day.weekday()] in days[1:])
+                )
+                if allowed:
+                    try:
+                        moment = datetime(
+                            day.year, day.month, day.day,
+                            int(clock.group(2)), int(clock.group(3)),
+                            tzinfo=now.tzinfo,
+                        )
+                    except ValueError:
+                        day += timedelta(days=1)
+                        continue
+                    if moment > after:
+                        candidate = now if moment <= now else moment
+                        break
+                day += timedelta(days=1)
+        if candidate is not None and (earliest is None or candidate < earliest):
+            earliest = candidate
+    return earliest

@@ -1,1 +1,2 @@
-extra = ["code_review", "codex_control", "feed", "history_lookup", "meme", "mobile_pwa", "phone_assist", "phone_use"]
+# 仅追加固定门禁尚未登记的目录；基础层和已迁出的层级沿用 CORE_REF 的 [tiers]。
+extra = ["code_review", "codex_control", "default_memory", "feed", "herdr", "history_lookup", "kubai_icons", "meme", "mobile_pwa", "phone_assist", "phone_use", "qq_channel", "qq_sender", "screenshot", "sidebar_ergonomics", "themes", "weixin_channel", "weixin_sender"]

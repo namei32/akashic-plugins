@@ -95,14 +95,9 @@ class EventLog:
         if not events:
             return
         self._dir.mkdir(parents=True, exist_ok=True)
-        with (self._dir / f"{now:%Y-%m-%d}.jsonl").open("a+b") as file:
-            # 上一次硬中断可能只写了半行，甚至半个 UTF-8 字符。保留原字节，不污染下一条。
-            if file.tell():
-                _ = file.seek(-1, 2)
-                if file.read(1) != b"\n":
-                    _ = file.write(b"\n")
+        with (self._dir / f"{now:%Y-%m-%d}.jsonl").open("a", encoding="utf-8") as file:
             for event in events:
-                _ = file.write((json.dumps(asdict(event), ensure_ascii=False) + "\n").encode())
+                file.write(json.dumps(asdict(event), ensure_ascii=False) + "\n")
 
     # 已落盘的最大编号。状态文件可能比事件文件旧（保存失败、崩溃），启动时以这里为准。
     def last_number(self) -> int:
@@ -132,21 +127,13 @@ class EventLog:
         return found
 
     def get(self, event_id: str, now: datetime, days: int = 14) -> Event | None:
-        return self.get_many({event_id}, now, days).get(event_id)
-
-    def get_many(self, event_ids: set[str], now: datetime, days: int = 14) -> dict[str, Event]:
-        remaining = set(event_ids)
-        found: dict[str, Event] = {}
-        for offset in range(days + 1) if remaining else ():
+        for offset in range(days + 1):
             path = self._dir / f"{now - timedelta(days=offset):%Y-%m-%d}.jsonl"
             if path.exists():
                 for event in _read(path):
-                    if event.id in remaining:
-                        found[event.id] = event
-                        remaining.remove(event.id)
-                        if not remaining:
-                            return found
-        return found
+                    if event.id == event_id:
+                        return event
+        return None
 
     def prune(self, now: datetime, keep_days: int) -> None:
         if not self._dir.exists():
@@ -160,14 +147,14 @@ class EventLog:
 def _read(path: Path) -> list[Event]:
     events: list[Event] = []
     bad = 0
-    for raw in path.read_bytes().splitlines():
+    for raw in path.read_text(encoding="utf-8").splitlines():
         try:
             events.append(Event(**json.loads(raw)))
         except (ValueError, TypeError):
             bad += 1
     if bad and _corrupt_reported.get(path.name) != bad:
         _corrupt_reported[path.name] = bad
-        logger.warning("[skipped] 事件文件有损坏的行，保留原文件并跳过：文件=%s 损坏行数=%s", path.name, bad)
+        logger.warning("[skipped] 事件文件有损坏的行，已丢弃：文件=%s 损坏行数=%s", path.name, bad)
     return events
 
 

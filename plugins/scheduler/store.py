@@ -105,7 +105,6 @@ class JobStore:
     def __init__(self, path: Path, max_active: int = SCHEDULE_MAX_ACTIVE_JOBS) -> None:
         self.path = path
         self.max_active = max_active
-        self.waiters: set[asyncio.Event] = set()
 
     def load(self) -> list[ScheduledJob]:
         return list(self.read().jobs.values())
@@ -200,46 +199,36 @@ class JobStore:
                 )
             self._validate_job(job, index=index)
             data.append(self.encode_job(job))
-        operations: dict[str, object] = {}
-        for key, operation in state.operations.items():
-            if not isinstance(key, str) or not key or not isinstance(operation, Operation):
-                raise ValueError(f"job_store 操作无效：path={self.path} key={key!r}")
-            operations[key] = operation.model_dump(mode="json")
-        fires: dict[str, object] = {}
-        for index, (key, fire) in enumerate(state.fires.items()):
-            self._validate_job(fire.job, index=index)
-            if (fire.status not in ("pending", "delivered", "failed", "cancelled")
-                    or (fire.status in {"pending", "delivered"} and fire.error is not None)
-                    or (fire.status in {"failed", "cancelled"} and (not isinstance(fire.error, str) or not fire.error))
-                    or key != fire.key):
-                raise ValueError(f"job_store 触发记录无效：path={self.path} key={key}")
-            fires[key] = {"job": self.encode_job(fire.job), "status": fire.status, "error": fire.error}
-        return {"version": 3, "jobs": data, "operations": operations, "fires": fires}
+        value: dict[str, object] = {
+            "version": 3, "jobs": data,
+            "operations": {key: operation.model_dump(mode="json") for key, operation in state.operations.items()},
+            "fires": {key: {"job": self.encode_job(fire.job), "status": fire.status, "error": fire.error}
+                      for key, fire in state.fires.items()},
+        }
+        _ = self.decode(value)
+        return value
 
     async def _change(self, change: Callable[[ScheduleState], _T]) -> _T:
         """异步等待跨 generation 文件锁，物理提交结束后才归还锁。"""
-        def commit() -> tuple[bool, _T | None, bool]:
+        def commit() -> tuple[bool, _T | None]:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self.path.with_name(self.path.name + ".lock").open("a") as lock:
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    return False, None, False
+                    return False, None
                 state = self.read()
-                before = ({k: replace(v) for k, v in state.jobs.items()}, dict(state.operations), dict(state.fires))
+                before = self.encode(state)
                 result = change(state)
-                changed = (state.jobs, state.operations, state.fires) != before or not self.path.exists()
-                if changed:
-                    atomic_save_json(self.path, self.encode(state), domain="job_store")
-                return True, result, changed
+                after = self.encode(state)
+                if before != after or not self.path.exists():
+                    atomic_save_json(self.path, after, domain="job_store")
+                return True, result
 
         # 抢不到锁就归还磁盘槽位；锁只活在线程内，释放不依赖 loop 再次调度。
         while True:
-            acquired, result, changed = await run_file_io(commit)
+            acquired, result = await run_file_io(commit)
             if acquired:
-                if changed:
-                    for waiter in tuple(self.waiters):
-                        waiter.set()
                 return cast(_T, result)
             await asyncio.sleep(0.05)
 

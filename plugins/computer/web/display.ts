@@ -171,25 +171,6 @@ export class ComputerDisplay extends EventTarget {
           event.stopImmediatePropagation();
         }, true);
       }
-      // 手机软键盘在 #keyboard-input-assist 为空时按退格，不会触发 input 差分，这里用 beforeinput 兜底发 Backspace。
-      window.addEventListener("beforeinput", event => {
-        const target = event.target;
-        if (!target || target.id !== "keyboard-input-assist") return;
-        if (event.inputType === "deleteContentBackward" && !(target.value || "")) {
-          const input = window.webrtcInput;
-          if (input && typeof input._sendKeyEvent === "function") {
-            input._sendKeyEvent(0xff08, "Backspace", true);
-            input._sendKeyEvent(0xff08, "Backspace", false);
-          }
-        }
-      }, true);
-      // selkies-core.js 把远端剪贴板更新发给了 iframe 自身（window.postMessage），这里转发给父面板。
-      window.addEventListener("message", event => {
-        if (event.source === window && event.data && event.data.type === "clipboardContentUpdate"
-          && typeof event.data.text === "string") {
-          window.parent.postMessage(event.data, window.origin);
-        }
-      });
       </script><script type="module" src="${moduleUrl}"></script></body></html>`;
     // 3. srcdoc 保持同源，也支持阻止 Blob 页面导航的内置浏览器。
     this.frame.srcdoc = html;
@@ -256,11 +237,18 @@ export class ComputerDisplay extends EventTarget {
   private readonly touch = (event: Event) => {
     if (!event.isTrusted || event.type === "keyup") return;
     if (event.type === "pointerdown") this.cursor?.hide();
-    if (this.mode !== "webrtc" || !this.inputEnabled || performance.now() - this.touchedAt < 1000) return;
+    // WebRTC 点击后尽快续期租约，避免连续操作（如点登录按钮）被 1 秒节流漏掉。
+    const throttleMs = event.type === "pointerdown" ? 250 : 900;
+    if (this.mode !== "webrtc" || !this.inputEnabled || performance.now() - this.touchedAt < throttleMs) return;
     this.touchedAt = performance.now();
     void this.ctx.http.request("/api/dashboard/computer/touch", { method: "POST",
       headers: { "content-type": "application/json" }, body: JSON.stringify({ input: true }) }).catch(() => undefined);
   };
+
+  /** 切标签时立即收起上一标签残留的 Agent 光标，不等网关异步推送。 */
+  clearCursor() {
+    this.cursor?.hide();
+  }
 
   private viewport(): DOMRect | null {
     for (const element of this.frame.contentDocument?.querySelectorAll("video, #videoCanvas, #videoWorkerCanvas") ?? []) {
@@ -273,14 +261,15 @@ export class ComputerDisplay extends EventTarget {
     return null;
   }
 
-  /** 首帧和输入一起就绪才报告连接；断线交给面板的唯一重连 owner。 */
+  /** 首帧和输入一起就绪才报告连接；连上后切到轻量 500ms 链路守护，不再轮询 DOM / getComputedStyle。 */
   private watch() {
     if (this.closed || this.timer) return;
-    this.timer = window.setInterval(() => {
+    const poll = () => {
       const stream = this.stream;
       // 1. 接管转移与普通断线采用不同重连语义。
       if (this.mode === "websockets") this.watchSocket(stream?.selkiesTransport);
       else if (this.watchWebRTC(stream?.selkiesWebRTC)) return;
+      if (this.connected) return;
       const input = stream?.webrtcInput;
       const document = this.frame.contentDocument;
       if (input && document && !this.inputReady) {
@@ -291,20 +280,34 @@ export class ComputerDisplay extends EventTarget {
         }
         stream?.addEventListener("blur", this.handlers.blur);
       }
-      // 2. 就绪依赖已显示画面，而非空白 canvas 的默认尺寸。
+      // 2. 静音兜底：无音频场景若 video 被浏览器策略暂停，强制静音并尝试播放，避免停在黑屏 Play Stream。
       const video = document?.querySelector("video");
+      if (video) {
+        if (!video.muted) video.muted = true;
+        if (video.paused && video.readyState >= 2) {
+          void video.play().catch(() => {});
+        }
+      }
+      const playButton = document?.getElementById("playButton");
+      if (playButton && video && !video.paused && !playButton.classList.contains("hidden")) {
+        playButton.classList.add("hidden");
+      }
+      // 3. 就绪依赖已显示画面，而非空白 canvas 的默认尺寸。
       const canvas = document?.querySelector<HTMLCanvasElement>("#videoCanvas");
       const hasFrame = (video && video.videoWidth > 0 && video.readyState >= 2
-        && getComputedStyle(video).display !== "none")
+        && !video.paused && getComputedStyle(video).display !== "none")
         || (canvas && getComputedStyle(canvas).display !== "none" && (stream?.fps ?? 0) > 0);
       if (!this.connected && this.linkOpen() && input && hasFrame) {
         this.connected = true;
         window.clearTimeout(this.startupTimer);
+        window.clearInterval(this.timer);
+        this.timer = window.setInterval(poll, 500);
         this.cursor = new AgentCursor(this.host, this.events, () => this.viewport());
         this.governor = new LinkGovernor(linkOf(stream!), this.frame);
         this.dispatchEvent(new Event("connect"));
       }
-    }, 100);
+    };
+    this.timer = window.setInterval(poll, 100);
   }
 
   private watchSocket(transport: StreamTransport | undefined) {
@@ -391,18 +394,6 @@ export class ComputerDisplay extends EventTarget {
     if (this.inputEnabled && this.granted) this.stream?.webrtcInput?._sendKeyEvent(keysym, code, down);
   }
 
-  /** 在点击手势同步栈内聚焦 iframe 里的软键盘输入框，适配 Android / iOS 手机软键盘唤起。 */
-  openVirtualKeyboard(): boolean {
-    if (!this.inputEnabled || !this.granted || !this.connected || this.closed) return false;
-    const doc = this.frame.contentDocument;
-    const assist = doc?.getElementById("keyboard-input-assist") as HTMLInputElement | null;
-    if (!assist) return false;
-    this.stream?.webrtcInput?.attach_context();
-    assist.value = "";
-    assist.focus();
-    return doc?.activeElement === assist;
-  }
-
   // 从流客户端正在显示的 video 或 canvas 取当前帧；两者都在同源 srcdoc 里，可以直接绘制。
   // 元素属于 srcdoc 的 realm，父窗口的 instanceof 不成立，按标签名区分；video 用自然尺寸。
   snapshot(): Promise<Blob> {
@@ -421,34 +412,19 @@ export class ComputerDisplay extends EventTarget {
       canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error("浏览器没有生成图片")), "image/png"));
   }
 
-  /** 直接经当前 Selkies 通道写入远端 X11 剪贴板，绕开 srcdoc 下 Clipboard Worker 挂死超时，并等待远端落盘。 */
-  async clipboardPasteFrom(text: string): Promise<void> {
-    if (!this.inputEnabled || !this.granted) throw new Error("Agent 正在执行一步，稍后再粘贴");
-    if (!this.connected || this.closed || !this.stream) throw new Error("Computer 尚未连接");
-    const link = linkOf(this.stream);
-    if (!link.open()) throw new Error("Computer 画面连接已断开，请稍后重试");
-    const bytes = new TextEncoder().encode(text);
-    const CHUNK = 16383;
-    const toBase64 = (slice: Uint8Array): string => {
-      let bin = "";
-      for (let i = 0; i < slice.length; i += 0x8000) {
-        bin += String.fromCharCode(...slice.subarray(i, i + 0x8000));
-      }
-      return btoa(bin);
-    };
-    if (bytes.byteLength < CHUNK) {
-      link.send(`cw,${toBase64(bytes)}`);
-    } else {
-      const tid = ++this.clipboardId;
-      link.send(`cws,${tid},${bytes.byteLength}`);
-      for (let offset = 0; offset < bytes.byteLength; offset += CHUNK) {
-        if (this.closed || !link.open()) throw new Error("剪贴板传输中断");
-        link.send(`cwd,${tid},${toBase64(bytes.subarray(offset, offset + CHUNK))}`);
-      }
-      link.send(`cwe,${tid}`);
-    }
-    // 给容器内 Selkies / xclip 留出写入 X11 Selection 的时间窗口，避免 Ctrl+V 抢先粘到旧内容。
-    await new Promise(resolve => window.setTimeout(resolve, 120));
+  /** 回执到达后才允许发送粘贴按键，断线或超时明确失败。 */
+  clipboardPasteFrom(text: string): Promise<void> {
+    if (!this.inputEnabled) return Promise.reject(new Error("Agent 正在执行一步，稍后再粘贴"));
+    if (!this.connected || this.closed) return Promise.reject(new Error("Computer 尚未连接"));
+    const requestId = ++this.clipboardId;
+    return new Promise((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        this.clipboardRequests.delete(requestId);
+        reject(new Error("Computer 剪贴板发送超时"));
+      }, 5_000);
+      this.clipboardRequests.set(requestId, { resolve, reject, timer });
+      this.stream!.postMessage({ type: "clipboardUpdateFromUI", text, requestId }, location.origin);
+    });
   }
 
   sendCtrlAltDel() {
@@ -486,16 +462,17 @@ export class ComputerDisplay extends EventTarget {
 }
 
 // 远程链路上，视频帧一旦塞满带宽，输入和回声都排在它们后面，延迟会累积到几秒。
-// 按回声往返相对近期最低值的膨胀判断拥塞：膨胀就降一档帧率和画质，持续畅通再升一档（同视频通话的拥塞控制）。
-// 局域网里往返不会膨胀，始终停在最高档。回声借用 `_gz,1`：服务端只是重复确认已开启的压缩，可以安全重发。
-// 最高档与 start.sh 的默认值一致；服务端会把帧率记成会话默认，所以每次连上都先回到最高档。
-const LEVELS = [{ fps: 60, crf: 25 }, { fps: 30, crf: 30 }, { fps: 20, crf: 35 }, { fps: 15, crf: 35 }] as const;
-const PROBE_MS = 500;
+// 按回声往返相对近期最低值的膨胀判断拥塞：膨胀就降一档帧率和画质，持续畅通再按指数退避升档，
+// 避免软编在 60fps↔15fps 之间反复震荡导致 GOP reset 与丢包。
+// 最高档与 start.sh 的默认值一致（30fps / CRF 26），侧栏浏览顺滑且 CPU 负载减半。
+const LEVELS = [{ fps: 30, crf: 26 }, { fps: 20, crf: 30 }, { fps: 15, crf: 34 }, { fps: 10, crf: 36 }] as const;
+const PROBE_MS = 1000;
 const CONGESTED_MS = 150;
 const SEVERE_MS = 500;
 const CALM_MS = 40;
-const STEP_UP_AFTER_MS = 8000;
-const STEP_DOWN_GAP_MS = 1000;
+const STEP_UP_BASE_MS = 8_000;
+const STEP_UP_MAX_MS = 45_000;
+const STEP_DOWN_GAP_MS = 1500;
 
 // 回声与调档所走的通道：WebSocket 本身，或 WebRTC 与画面同一条 UDP 路径上的数据通道。
 interface LinkChannel {
@@ -537,6 +514,7 @@ class LinkGovernor {
   private sentAt = 0;
   private calmSince = performance.now();
   private changedAt = 0;
+  private stepUpAfterMs = STEP_UP_BASE_MS;
 
   // 当前档位和最近一次往返写在画面 iframe 的 data-link-* 上，排查远程卡顿时可以直接看。
   constructor(private readonly link: LinkChannel, private readonly report: HTMLElement) {
@@ -572,21 +550,26 @@ class LinkGovernor {
     // 1. 最近 30 秒的最低往返当作链路本身的延迟。
     this.samples.push(rtt);
     if (this.samples.length > 30_000 / PROBE_MS) this.samples.shift();
-    // 2. 明显高于它就是在排队；一直贴着它就逐级恢复。
+    // 2. 明显高于它就是在排队；一直贴着它就逐级恢复，持续畅通后退避逐步回落。
     const inflation = rtt - this.floor();
     if (inflation > CONGESTED_MS) this.congested(now, inflation);
     else if (inflation > CALM_MS) this.calmSince = now;
-    else if (now - this.calmSince > STEP_UP_AFTER_MS && this.level > 0) this.apply(this.level - 1, now);
+    else if (now - this.calmSince > this.stepUpAfterMs) {
+      if (this.level > 0) this.apply(this.level - 1, now);
+      else this.stepUpAfterMs = Math.max(STEP_UP_BASE_MS, Math.floor(this.stepUpAfterMs / 2));
+      this.calmSince = now;
+    }
   };
 
   private floor(): number {
     return this.samples.length ? Math.min(...this.samples) : 0;
   }
 
-  // 严重排队一次降两档，尽快把积压的帧排空。
+  // 严重排队一次降两档，尽快把积压的帧排空，同时拉长升档冷静期防止锯齿抖动。
   private congested(now: number, inflation: number) {
     this.calmSince = now;
     if (now - this.changedAt <= STEP_DOWN_GAP_MS || this.level === LEVELS.length - 1) return;
+    this.stepUpAfterMs = Math.min(STEP_UP_MAX_MS, this.stepUpAfterMs * 2);
     this.apply(Math.min(LEVELS.length - 1, this.level + (inflation > SEVERE_MS ? 2 : 1)), now);
   }
 

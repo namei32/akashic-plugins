@@ -1,12 +1,14 @@
 """持续关注的唯一 owner。头指向不可变修订；终结、过期、停用都不删历史。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from typing import Literal, cast
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -21,7 +23,15 @@ from plugins.ledger.contract import (
 from plugins.tools.contract import TOOL_DISPLAY, TOOLS, CallSource, Result
 
 from . import receipts
-from .trace import digest, identity
+
+
+def digest(value: object) -> str:
+    encoded = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def identity() -> str:
+    return uuid4().hex
 
 Kind = Literal["requested", "commitment", "inferred", "curiosity"]
 Phase = Literal["waiting", "ready", "saved", "blocked", "resolved", "handled", "cancelled"]

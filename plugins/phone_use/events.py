@@ -1,14 +1,14 @@
 """Phone 端侧通用事件流存储、声明式订阅规则与 Watch / UserInformation 适配。"""
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
-from datetime import UTC, datetime
 import json
 import os
-from pathlib import Path
 import sqlite3
 import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Literal, cast
 from zoneinfo import ZoneInfo
 
@@ -18,11 +18,13 @@ from . import dispatch
 from .perception import report_origin
 
 AdapterKind = Literal["notification", "foreground", "appops", "media", "device", "location"]
+QueryAdapter = AdapterKind | Literal["interaction"]
 DeliveryKind = Literal["realtime", "batch"]
 RedactKind = Literal["full", "summary", "metadata_only"]
 
 DEFAULT_TIMEZONE = "Asia/Shanghai"
 _MAX_QUERY_LIMIT = 100
+INTERACTION_DAYS = 30
 
 
 class RuleMatchConfig(BaseModel):
@@ -46,7 +48,10 @@ class RuleActionsConfig(BaseModel):
     cooldown_s: int = Field(default=0, ge=0, le=86_400)
     delivery: DeliveryKind = "batch"
     inspect_on_exit: bool = False
-    media_mode: Literal['auto', 'summary', 'live'] = Field(default='auto', description='内置媒体规则默认按片段交给 Watch；live 逐条；summary 按片段。原始记录仍可查询。')
+    media_mode: Literal["auto", "summary", "live"] = Field(
+        default="auto",
+        description="内置媒体规则默认按片段交给 Watch；live 逐条；summary 按片段。原始记录仍可查询。",
+    )
 
 
 class PhoneSubscriptionRule(BaseModel):
@@ -225,7 +230,7 @@ class StoredPhoneEvent:
 
 class RecentEventsParams(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    adapter: AdapterKind | None = None
+    adapter: QueryAdapter | None = None
     package_name: str | None = Field(default=None, min_length=1, max_length=256)
     device_id: str | None = Field(default=None, min_length=1, max_length=128)
     since_hours: float = Field(default=24.0, gt=0, le=720.0)
@@ -250,6 +255,27 @@ class EmptyParams(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
+class InteractionDigestParams(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    package_name: str | None = Field(default=None, min_length=1, max_length=256)
+    device_id: str | None = Field(default=None, min_length=1, max_length=128)
+    since_hours: float = Field(default=6.0, gt=0, le=168.0)
+    view_adapter: str = Field(default="builtin.session_digest", min_length=2, max_length=64)
+    before_ts_ms: int | None = Field(default=None, ge=1)
+    before_id: int | None = Field(default=None, ge=1)
+
+
+class CuratedEventsParams(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    view_id: str = Field(default="filtered", min_length=2, max_length=64)
+    adapter: QueryAdapter | None = None
+    package_name: str | None = Field(default=None, min_length=1, max_length=256)
+    device_id: str | None = Field(default=None, min_length=1, max_length=128)
+    since_hours: float = Field(default=24.0, gt=0, le=720.0)
+    limit: int = Field(default=50, ge=1, le=_MAX_QUERY_LIMIT)
+    auto_materialize: bool = False
+
+
 class PhoneEventStore:
     """持久化手机端侧订阅规则与多适配器事件流（SQLite + 原子 rules.json）。"""
 
@@ -261,11 +287,13 @@ class PhoneEventStore:
         self._rules_path = self.data_root / "rules.json"
         self._init_db()
         self._ensure_rules_file()
+        self._next_sweep = 0.0
+        self._expire_interactions()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self._db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
-        conn.execute('PRAGMA foreign_keys=ON')
+        conn.execute("PRAGMA foreign_keys=ON")
         return conn
 
     def _init_db(self) -> None:
@@ -311,7 +339,46 @@ class PhoneEventStore:
                 )
                 """
             )
-
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS curated_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    view_id TEXT NOT NULL,
+                    item_key TEXT NOT NULL,
+                    output_kind TEXT NOT NULL,
+                    device_id TEXT NOT NULL DEFAULT '',
+                    ts_ms INTEGER NOT NULL,
+                    end_ts_ms INTEGER NOT NULL,
+                    package_name TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    source_start_id INTEGER NOT NULL,
+                    source_end_id INTEGER NOT NULL,
+                    source_ids_json TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL,
+                    UNIQUE(view_id, item_key)
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_curated_view_ts ON curated_events(view_id, ts_ms DESC, id DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_curated_view_src ON curated_events(view_id, source_end_id DESC)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS pipeline_watermarks (
+                    view_id TEXT PRIMARY KEY,
+                    last_raw_id INTEGER NOT NULL,
+                    pipeline_hash TEXT NOT NULL,
+                    raw_count INTEGER NOT NULL DEFAULT 0,
+                    stored_count INTEGER NOT NULL DEFAULT 0,
+                    updated_at_ms INTEGER NOT NULL
+                )
+                """
+            )
             dispatch.install(conn)
 
     def prepare_watch(self) -> dispatch.Dispatch:
@@ -321,7 +388,24 @@ class PhoneEventStore:
 
     def acknowledge_watch(self, ids: tuple[int, ...]) -> None:
         with self._connect() as conn:
-            conn.executemany('DELETE FROM watch_pending WHERE row_id=?', [(i,) for i in ids])
+            conn.executemany("DELETE FROM watch_pending WHERE row_id=?", [(i,) for i in ids])
+
+    def _expire_interactions(self) -> None:
+        # No periodic wake-up. Only v2 records are subject to this policy.
+        now = time.time()
+        if now < self._next_sweep:
+            return
+        cutoff_ms = int((now - INTERACTION_DAYS * 86400) * 1000)
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM events WHERE adapter='interaction' AND event_id GLOB 'ui2:*' AND received_at_ms <= ?",
+                (cutoff_ms,),
+            )
+            conn.execute(
+                "DELETE FROM curated_events WHERE created_at_ms <= ?",
+                (cutoff_ms,),
+            )
+        self._next_sweep = now + 3600
 
     def _ensure_rules_file(self) -> None:
         if self._rules_path.exists():
@@ -367,7 +451,7 @@ class PhoneEventStore:
         self,
         *,
         package_name: str | None = None,
-        adapter: AdapterKind | None = None,
+        adapter: QueryAdapter | None = None,
     ) -> int:
         clauses: list[str] = []
         args: list[object] = []
@@ -441,7 +525,9 @@ class PhoneEventStore:
         self,
         device_id: str,
         raw_events: list[Mapping[str, object]],
+        *, receipts: dict[str, str] | None = None,
     ) -> list[StoredPhoneEvent]:
+        self._expire_interactions()
         if not raw_events:
             return []
         now_ms = int(time.time() * 1000)
@@ -454,7 +540,7 @@ class PhoneEventStore:
                 if not event_id or not adapter:
                     continue
                 raw_ts = item.get("ts_ms")
-                if isinstance(raw_ts, (float, int)) and not isinstance(raw_ts, bool) and 0 < raw_ts < 253402214400000:
+                if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and 0 < raw_ts < 253402214400000:
                     ts_ms = int(raw_ts)
                     known = True
                 else:
@@ -484,15 +570,29 @@ class PhoneEventStore:
                         rule_id, package_name, title, summary, payload_json, now_ms,
                     ),
                 )
-                if cur.rowcount == 0:
-                    continue
-                suspect = adapter in ("foreground", "media") and report_origin(payload_dict) == "excluded"
-                if cur.lastrowid is not None:
-                    if not known:
-                        conn.execute("INSERT INTO missing_clock VALUES (?)", (cur.lastrowid,))
-                    rule = rules.get(rule_id)
-                    if not suspect and rule and dispatch.eligible(rule, package_name, adapter, now_ms):
-                        dispatch.enqueue(conn, cur.lastrowid, rule, known)
+                if receipts is not None and adapter == "interaction" and event_id not in receipts:
+                    if cur.rowcount > 0:
+                        receipts[event_id] = "stored"
+                    else:
+                        previous = conn.execute(
+                            "SELECT adapter, package_name, event_type, ts_ms, payload_json FROM events WHERE device_id=? AND event_id=?",
+                            (device_id, event_id),
+                        ).fetchone()
+                        same = (
+                            previous is not None
+                            and tuple(previous)[:3] == (adapter, package_name, event_type)
+                            and (raw_ts is None or previous["ts_ms"] == ts_ms)
+                            and json.loads(previous["payload_json"]) == payload_dict
+                        )
+                        receipts[event_id] = "duplicate" if same else "conflict"
+                if cur.rowcount > 0:
+                    suspect = adapter in ("foreground", "media") and report_origin(payload_dict) == "excluded"
+                    if cur.lastrowid is not None:
+                        if not known:
+                            conn.execute("INSERT INTO missing_clock VALUES (?)", (cur.lastrowid,))
+                        rule = rules.get(rule_id)
+                        if not suspect and rule and dispatch.eligible(rule, package_name, adapter, now_ms):
+                            dispatch.enqueue(conn, cur.lastrowid, rule, known)
                     accepted.append(
                         StoredPhoneEvent(
                             device_id=device_id,
@@ -507,28 +607,28 @@ class PhoneEventStore:
                             payload=payload_dict,
                         )
                     )
-                if known and not suspect and ts_ms <= now_ms + 5000 and adapter in ("foreground", "media", "device", "location"):
-                    slot = adapter
-                    existing = conn.execute(
-                        "SELECT ts_ms FROM device_state WHERE device_id = ? AND slot = ?",
-                        (device_id, slot),
-                    ).fetchone()
-                    if existing is None or int(existing["ts_ms"]) <= ts_ms:
-                        conn.execute(
-                            """
-                            INSERT INTO device_state (
-                                device_id, slot, ts_ms, package_name, title, summary, payload_json, updated_at_ms
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                            ON CONFLICT(device_id, slot) DO UPDATE SET
-                                ts_ms=excluded.ts_ms,
-                                package_name=excluded.package_name,
-                                title=excluded.title,
-                                summary=excluded.summary,
-                                payload_json=excluded.payload_json,
-                                updated_at_ms=excluded.updated_at_ms
-                            """,
-                            (device_id, slot, ts_ms, package_name, title, summary, payload_json, now_ms),
-                        )
+                    if known and not suspect and ts_ms <= now_ms + 5000 and adapter in ("foreground", "media", "device", "location"):
+                        slot = adapter
+                        existing = conn.execute(
+                            "SELECT ts_ms FROM device_state WHERE device_id = ? AND slot = ?",
+                            (device_id, slot),
+                        ).fetchone()
+                        if existing is None or int(existing["ts_ms"]) <= ts_ms:
+                            conn.execute(
+                                """
+                                INSERT INTO device_state (
+                                    device_id, slot, ts_ms, package_name, title, summary, payload_json, updated_at_ms
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                ON CONFLICT(device_id, slot) DO UPDATE SET
+                                    ts_ms=excluded.ts_ms,
+                                    package_name=excluded.package_name,
+                                    title=excluded.title,
+                                    summary=excluded.summary,
+                                    payload_json=excluded.payload_json,
+                                    updated_at_ms=excluded.updated_at_ms
+                                """,
+                                (device_id, slot, ts_ms, package_name, title, summary, payload_json, now_ms),
+                            )
         return accepted
 
     def _iso(self, ts_ms: int) -> str:
@@ -543,9 +643,12 @@ class PhoneEventStore:
         since_hours: float = 24.0,
         limit: int = 50,
     ) -> dict[str, object]:
+        self._expire_interactions()
         cutoff_ms = int((time.time() - since_hours * 3600.0) * 1000)
         clauses = ["ts_ms >= ?"]
         args: list[Any] = [cutoff_ms]
+        clauses.append("(adapter != 'interaction' OR event_id NOT GLOB 'ui2:*' OR received_at_ms > ?)")
+        args.append(int((time.time() - INTERACTION_DAYS * 86400) * 1000))
         if adapter:
             clauses.append("adapter = ?")
             args.append(adapter)
@@ -558,8 +661,8 @@ class PhoneEventStore:
         bounded = max(1, min(limit, _MAX_QUERY_LIMIT))
         args.append(bounded)
         sql = (
-            "SELECT device_id, event_id, ts_ms, adapter, event_type, rule_id, "
-            "package_name, title, summary, payload_json, received_at_ms, id, "
+            "SELECT id, device_id, event_id, ts_ms, adapter, event_type, rule_id, "
+            "package_name, title, summary, payload_json, received_at_ms, "
             "NOT EXISTS(SELECT 1 FROM missing_clock WHERE row_id=events.id) AS clock_known "
             f"FROM events WHERE {' AND '.join(clauses)} "
             "ORDER BY ts_ms DESC, id DESC LIMIT ?"
@@ -568,17 +671,244 @@ class PhoneEventStore:
             rows = conn.execute(sql, args).fetchall()
         items = [
             {
+                "id": int(row["id"]),
+                "record_id": int(row["id"]),
                 "device_id": row["device_id"],
                 "event_id": row["event_id"],
                 "ts_ms": row["ts_ms"],
-                "ts_iso": self._iso(int(row["ts_ms"])),
-                "clock_known": bool(row["clock_known"]),
-                "record_id": row["id"],
                 "received_at_ms": row["received_at_ms"],
-                "clock_delta_ms": row["received_at_ms"] - row["ts_ms"],
+                "clock_known": bool(row["clock_known"]),
+                "clock_delta_ms": int(row["received_at_ms"]) - int(row["ts_ms"]),
+                "received_at_iso": self._iso(int(row["received_at_ms"])),
+                "ts_iso": self._iso(int(row["ts_ms"])),
                 "adapter": row["adapter"],
                 "event_type": row["event_type"],
                 "rule_id": row["rule_id"],
+                "package_name": row["package_name"],
+                "title": row["title"],
+                "summary": row["summary"],
+                "payload": json.loads(row["payload_json"]),
+            }
+            for row in rows
+        ]
+        return {
+            "queried_at": datetime.now(UTC).isoformat(),
+            "count": len(items),
+            "events": items,
+        }
+
+    def query_stream_events(
+        self,
+        *,
+        adapter: str | None = "interaction",
+        package_name: str | None = None,
+        device_id: str | None = None,
+        since_hours: float = 6.0,
+        until_ms: int | None = None,
+        after_id: int | None = None,
+        max_events: int = 15_000,
+        order_by_id: bool = False,
+        newest_first: bool = False,
+    ) -> list[dict[str, object]]:
+        """读取原始事件流，供 Filter / Adapter 管线消费（保留自增 id 血缘）。
+
+        - ``order_by_id=True``：严格按 ``id ASC`` 分页，供增量水位线扫描使用，避免乱序补传漏读。
+        - ``newest_first=True``：取时间窗内最新的 ``max_events`` 条，返回时仍保持正序。
+        """
+        self._expire_interactions()
+        cutoff_ms = int((time.time() - since_hours * 3600.0) * 1000)
+        clauses = ["ts_ms >= ?"]
+        args: list[Any] = [cutoff_ms]
+        if until_ms is not None:
+            clauses.append("ts_ms <= ?")
+            args.append(int(until_ms))
+        clauses.append("(adapter != 'interaction' OR event_id NOT GLOB 'ui2:*' OR received_at_ms > ?)")
+        args.append(int((time.time() - INTERACTION_DAYS * 86400) * 1000))
+        if adapter:
+            clauses.append("adapter = ?")
+            args.append(adapter)
+        if package_name:
+            clauses.append("package_name = ?")
+            args.append(package_name)
+        if device_id:
+            clauses.append("device_id = ?")
+            args.append(device_id)
+        if after_id is not None:
+            clauses.append("id > ?")
+            args.append(after_id)
+        bounded = max(1, min(max_events, 50_000))
+        args.append(bounded)
+        if order_by_id:
+            order_sql = "ORDER BY id ASC"
+        elif newest_first:
+            order_sql = "ORDER BY ts_ms DESC, id DESC"
+        else:
+            order_sql = "ORDER BY ts_ms ASC, id ASC"
+        sql = (
+            "SELECT id, device_id, event_id, ts_ms, adapter, event_type, rule_id, "
+            "package_name, title, summary, payload_json, received_at_ms "
+            f"FROM events WHERE {' AND '.join(clauses)} "
+            f"{order_sql} LIMIT ?"
+        )
+        with self._connect() as conn:
+            rows = conn.execute(sql, args).fetchall()
+        if newest_first:
+            rows = list(reversed(rows))
+        return [self._row_to_stream_event(row) for row in rows]
+
+    def query_stream_window(
+        self,
+        *,
+        adapter: str | None = "interaction",
+        package_name: str | None = None,
+        device_id: str | None = None,
+        since_hours: float = 6.0,
+        until_ms: int | None = None,
+        before_id: int | None = None,
+        max_events: int = 15_000,
+    ) -> tuple[list[dict[str, object]], dict[str, object]]:
+        """按最新优先读取时间窗内的原始事件流，并附带实际覆盖区间与复合游标翻页元数据（避免同毫秒事件漏读）。"""
+        self._expire_interactions()
+        now_ms = int(time.time() * 1000)
+        cutoff_ms = int(now_ms - since_hours * 3600.0 * 1000)
+        end_ms = int(until_ms) if until_ms is not None else now_ms
+        clauses = ["ts_ms >= ?"]
+        args: list[Any] = [cutoff_ms]
+        if until_ms is not None and before_id is not None:
+            clauses.append("(ts_ms < ? OR (ts_ms = ? AND id < ?))")
+            args.extend([end_ms, end_ms, int(before_id)])
+        elif until_ms is not None:
+            clauses.append("ts_ms <= ?")
+            args.append(end_ms)
+        clauses.append("(adapter != 'interaction' OR event_id NOT GLOB 'ui2:*' OR received_at_ms > ?)")
+        args.append(int((time.time() - INTERACTION_DAYS * 86400) * 1000))
+        if adapter:
+            clauses.append("adapter = ?")
+            args.append(adapter)
+        if package_name:
+            clauses.append("package_name = ?")
+            args.append(package_name)
+        if device_id:
+            clauses.append("device_id = ?")
+            args.append(device_id)
+        bounded = max(1, min(max_events, 50_000))
+        args.append(bounded + 1)
+        sql = (
+            "SELECT id, device_id, event_id, ts_ms, adapter, event_type, rule_id, "
+            "package_name, title, summary, payload_json, received_at_ms "
+            f"FROM events WHERE {' AND '.join(clauses)} "
+            "ORDER BY ts_ms DESC, id DESC LIMIT ?"
+        )
+        conn = self._connect()
+        try:
+            rows = conn.execute(sql, args).fetchall()
+        finally:
+            conn.close()
+        raw_truncated = len(rows) > bounded
+        overflow_row = rows[bounded] if raw_truncated else None
+        if raw_truncated:
+            rows = rows[:bounded]
+        rows = list(reversed(rows))
+        items = [self._row_to_stream_event(row) for row in rows]
+        earliest_ts_ms = int(cast(int, items[0]["ts_ms"])) if items else None
+        earliest_id = int(cast(int, items[0]["id"])) if items else None
+        next_before_ts_ms: int | None = None
+        next_before_id: int | None = None
+        if raw_truncated and earliest_ts_ms is not None:
+            if overflow_row is not None and int(overflow_row["ts_ms"]) == earliest_ts_ms:
+                next_before_ts_ms = earliest_ts_ms
+                next_before_id = earliest_id
+            elif earliest_ts_ms > 1:
+                next_before_ts_ms = earliest_ts_ms - 1
+        coverage: dict[str, object] = {
+            "requested_since_hours": since_hours,
+            "requested_start_iso": self._iso(cutoff_ms),
+            "requested_end_iso": self._iso(end_ms),
+            "covered_start_iso": items[0]["ts_iso"] if items else None,
+            "covered_end_iso": items[-1]["ts_iso"] if items else None,
+            "raw_limit": bounded,
+            "raw_truncated": raw_truncated,
+            "items_truncated": False,
+            "items_dropped": 0,
+            "next_before_ts_ms": next_before_ts_ms,
+            "next_before_id": next_before_id,
+        }
+        return items, coverage
+
+    def _row_to_stream_event(self, row: sqlite3.Row) -> dict[str, object]:
+        return {
+            "id": int(row["id"]),
+            "device_id": row["device_id"],
+            "event_id": row["event_id"],
+            "ts_ms": int(row["ts_ms"]),
+            "ts_iso": self._iso(int(row["ts_ms"])),
+            "received_at_ms": int(row["received_at_ms"]),
+            "adapter": row["adapter"],
+            "event_type": row["event_type"],
+            "rule_id": row["rule_id"],
+            "package_name": row["package_name"],
+            "title": row["title"],
+            "summary": row["summary"],
+            "payload": json.loads(row["payload_json"]),
+        }
+
+    def query_raw_range(
+        self,
+        *,
+        start_id: int | None = None,
+        end_id: int | None = None,
+        event_ids: Sequence[int] | None = None,
+        adapter: str | None = "interaction",
+        package_name: str | None = None,
+        device_id: str | None = None,
+        limit: int = 100,
+    ) -> dict[str, object]:
+        """按自增 id 区间或显式 id 列表回溯原始事件原文。"""
+        self._expire_interactions()
+        clauses: list[str] = [
+            "(adapter != 'interaction' OR event_id NOT GLOB 'ui2:*' OR received_at_ms > ?)"
+        ]
+        args: list[Any] = [int((time.time() - INTERACTION_DAYS * 86400) * 1000)]
+        if event_ids:
+            bounded_ids = [int(x) for x in event_ids[:200]]
+            placeholders = ",".join("?" for _ in bounded_ids)
+            clauses.append(f"id IN ({placeholders})")
+            args.extend(bounded_ids)
+        else:
+            if start_id is not None:
+                clauses.append("id >= ?")
+                args.append(int(start_id))
+            if end_id is not None:
+                clauses.append("id <= ?")
+                args.append(int(end_id))
+        if adapter:
+            clauses.append("adapter = ?")
+            args.append(adapter)
+        if package_name:
+            clauses.append("package_name = ?")
+            args.append(package_name)
+        if device_id:
+            clauses.append("device_id = ?")
+            args.append(device_id)
+        bounded = max(1, min(limit, _MAX_QUERY_LIMIT))
+        args.append(bounded)
+        sql = (
+            "SELECT id, device_id, event_id, ts_ms, adapter, event_type, rule_id, "
+            "package_name, title, summary, payload_json, received_at_ms "
+            f"FROM events WHERE {' AND '.join(clauses)} "
+            "ORDER BY id ASC LIMIT ?"
+        )
+        with self._connect() as conn:
+            rows = conn.execute(sql, args).fetchall()
+        items = [
+            {
+                "id": int(row["id"]),
+                "device_id": row["device_id"],
+                "event_id": row["event_id"],
+                "ts_ms": int(row["ts_ms"]),
+                "ts_iso": self._iso(int(row["ts_ms"])),
+                "adapter": row["adapter"],
+                "event_type": row["event_type"],
                 "package_name": row["package_name"],
                 "title": row["title"],
                 "summary": row["summary"],
@@ -647,34 +977,370 @@ class PhoneEventStore:
             "devices": devices,
         }
 
+    # --- 过滤/投影结果持久化存储（独立于原始 events 表，原流只追加不改写）---
+
+    def latest_raw_id(self, *, adapter: str = "interaction") -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(id), 0) AS max_id FROM events WHERE adapter = ?",
+                (adapter,),
+            ).fetchone()
+        return int(row["max_id"]) if row is not None else 0
+
+    def get_pipeline_watermark(self, view_id: str) -> dict[str, object] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT view_id, last_raw_id, pipeline_hash, raw_count, stored_count, updated_at_ms "
+                "FROM pipeline_watermarks WHERE view_id = ?",
+                (view_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "view_id": str(row["view_id"]),
+            "last_raw_id": int(row["last_raw_id"]),
+            "pipeline_hash": str(row["pipeline_hash"]),
+            "raw_count": int(row["raw_count"]),
+            "stored_count": int(row["stored_count"]),
+            "updated_at_ms": int(row["updated_at_ms"]),
+            "updated_at_iso": self._iso(int(row["updated_at_ms"])),
+        }
+
+    def clear_curated_view(self, view_id: str) -> int:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM curated_events WHERE view_id = ?", (view_id,))
+            conn.execute("DELETE FROM pipeline_watermarks WHERE view_id = ?", (view_id,))
+            conn.commit()
+            return int(cur.rowcount or 0)
+
+    def upsert_curated_events(
+        self,
+        view_id: str,
+        rows: Sequence[Mapping[str, Any]],
+        *,
+        last_raw_id: int,
+        pipeline_hash: str,
+        raw_processed: int,
+        reset: bool = False,
+    ) -> dict[str, int]:
+        now_ms = int(time.time() * 1000)
+        # 在进入写事务前完成 JSON 序列化，缩短 SQLite WAL 写锁持有时间
+        prepared_rows = [
+            (
+                view_id,
+                str(item["item_key"]),
+                str(item["output_kind"]),
+                str(item.get("device_id") or ""),
+                int(item["ts_ms"]),
+                int(item.get("end_ts_ms") or item["ts_ms"]),
+                str(item.get("package_name") or ""),
+                str(item.get("event_type") or ""),
+                str(item.get("summary") or ""),
+                int(item.get("source_start_id") or 0),
+                int(item.get("source_end_id") or 0),
+                json.dumps(item.get("source_ids") or [], ensure_ascii=False, separators=(",", ":")),
+                json.dumps(item.get("payload") or {}, ensure_ascii=False, separators=(",", ":")),
+                now_ms,
+            )
+            for item in rows
+        ]
+        written = len(prepared_rows)
+        with self._connect() as conn:
+            if reset:
+                conn.execute("DELETE FROM curated_events WHERE view_id = ?", (view_id,))
+                prev_raw_count = 0
+            else:
+                prev = conn.execute(
+                    "SELECT raw_count FROM pipeline_watermarks WHERE view_id = ?",
+                    (view_id,),
+                ).fetchone()
+                prev_raw_count = int(prev["raw_count"]) if prev is not None else 0
+
+            if prepared_rows:
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO curated_events (
+                        view_id, item_key, output_kind, device_id, ts_ms, end_ts_ms,
+                        package_name, event_type, summary,
+                        source_start_id, source_end_id, source_ids_json,
+                        payload_json, created_at_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    prepared_rows,
+                )
+
+            total_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM curated_events WHERE view_id = ?",
+                (view_id,),
+            ).fetchone()
+            total_stored = int(total_row["cnt"]) if total_row is not None else 0
+
+            conn.execute(
+                """
+                INSERT INTO pipeline_watermarks (
+                    view_id, last_raw_id, pipeline_hash, raw_count, stored_count, updated_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(view_id) DO UPDATE SET
+                    last_raw_id = excluded.last_raw_id,
+                    pipeline_hash = excluded.pipeline_hash,
+                    raw_count = excluded.raw_count,
+                    stored_count = excluded.stored_count,
+                    updated_at_ms = excluded.updated_at_ms
+                """,
+                (
+                    view_id,
+                    int(last_raw_id),
+                    pipeline_hash,
+                    prev_raw_count + int(raw_processed),
+                    total_stored,
+                    now_ms,
+                ),
+            )
+            conn.commit()
+        return {"written": written, "total_stored": total_stored}
+
+    def _row_to_curated_item(self, row: sqlite3.Row) -> dict[str, object]:
+        return {
+            "origin": "curated",
+            "curated_id": int(row["id"]),
+            "view_id": str(row["view_id"]),
+            "item_key": str(row["item_key"]),
+            "output_kind": str(row["output_kind"]),
+            "device_id": str(row["device_id"]),
+            "ts_ms": int(row["ts_ms"]),
+            "ts_iso": self._iso(int(row["ts_ms"])),
+            "end_ts_ms": int(row["end_ts_ms"]),
+            "package_name": str(row["package_name"]),
+            "event_type": str(row["event_type"]),
+            "summary": str(row["summary"]),
+            "source_event_ids": [int(row["source_start_id"]), int(row["source_end_id"])],
+            "source_ids": json.loads(row["source_ids_json"]),
+            "payload": json.loads(row["payload_json"]),
+        }
+
+    def query_curated_events(
+        self,
+        *,
+        view_id: str,
+        package_name: str | None = None,
+        device_id: str | None = None,
+        since_hours: float = 24.0,
+        limit: int = 50,
+    ) -> list[dict[str, object]]:
+        self._expire_interactions()
+        cutoff_ms = int((time.time() - since_hours * 3600.0) * 1000)
+        clauses = ["view_id = ?", "ts_ms >= ?"]
+        args: list[Any] = [view_id, cutoff_ms]
+        if package_name:
+            clauses.append("package_name = ?")
+            args.append(package_name)
+        if device_id:
+            clauses.append("device_id = ?")
+            args.append(device_id)
+        bounded = max(1, min(limit, _MAX_QUERY_LIMIT))
+        args.append(bounded)
+        sql = (
+            "SELECT id, view_id, item_key, output_kind, device_id, ts_ms, end_ts_ms, "
+            "package_name, event_type, summary, source_start_id, source_end_id, "
+            "source_ids_json, payload_json, created_at_ms "
+            f"FROM curated_events WHERE {' AND '.join(clauses)} "
+            "ORDER BY ts_ms DESC, id DESC LIMIT ?"
+        )
+        with self._connect() as conn:
+            rows = conn.execute(sql, args).fetchall()
+        return [self._row_to_curated_item(row) for row in reversed(rows)]
+
+    def read_curated_snapshot(
+        self,
+        *,
+        view_id: str,
+        expected_pipeline_hash: str,
+        package_name: str | None = None,
+        device_id: str | None = None,
+        since_hours: float = 24.0,
+        limit: int = 50,
+    ) -> tuple[dict[str, object] | None, list[dict[str, object]], list[dict[str, object]]]:
+        """在单个 SQLite 只读事务快照内读取水位线、已落盘 curated 与尾部未同步原始事件，避免并发提交导致的重复或漏读。"""
+        self._expire_interactions()
+        now_s = time.time()
+        cutoff_ms = int((now_s - since_hours * 3600.0) * 1000)
+        expire_ms = int((now_s - INTERACTION_DAYS * 86400) * 1000)
+        bounded = max(1, min(limit, _MAX_QUERY_LIMIT))
+
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            try:
+                wm_row = conn.execute(
+                    "SELECT view_id, last_raw_id, pipeline_hash, raw_count, stored_count, updated_at_ms "
+                    "FROM pipeline_watermarks WHERE view_id = ?",
+                    (view_id,),
+                ).fetchone()
+                wm: dict[str, object] | None = None
+                if wm_row is not None:
+                    wm = {
+                        "view_id": str(wm_row["view_id"]),
+                        "last_raw_id": int(wm_row["last_raw_id"]),
+                        "pipeline_hash": str(wm_row["pipeline_hash"]),
+                        "raw_count": int(wm_row["raw_count"]),
+                        "stored_count": int(wm_row["stored_count"]),
+                        "updated_at_ms": int(wm_row["updated_at_ms"]),
+                        "updated_at_iso": self._iso(int(wm_row["updated_at_ms"])),
+                    }
+
+                if wm is None or str(wm.get("pipeline_hash") or "") != expected_pipeline_hash:
+                    raw_clauses = [
+                        "ts_ms >= ?",
+                        "(adapter != 'interaction' OR event_id NOT GLOB 'ui2:*' OR received_at_ms > ?)",
+                        "adapter = 'interaction'",
+                    ]
+                    raw_args: list[Any] = [cutoff_ms, expire_ms]
+                    if package_name:
+                        raw_clauses.append("package_name = ?")
+                        raw_args.append(package_name)
+                    if device_id:
+                        raw_clauses.append("device_id = ?")
+                        raw_args.append(device_id)
+                    raw_args.append(bounded)
+                    raw_rows = conn.execute(
+                        "SELECT id, device_id, event_id, ts_ms, adapter, event_type, rule_id, "
+                        "package_name, title, summary, payload_json, received_at_ms "
+                        f"FROM events WHERE {' AND '.join(raw_clauses)} "
+                        "ORDER BY ts_ms DESC, id DESC LIMIT ?",
+                        raw_args,
+                    ).fetchall()
+                    return wm, [], [self._row_to_stream_event(r) for r in reversed(raw_rows)]
+
+                cur_clauses = ["view_id = ?", "ts_ms >= ?"]
+                cur_args: list[Any] = [view_id, cutoff_ms]
+                if package_name:
+                    cur_clauses.append("package_name = ?")
+                    cur_args.append(package_name)
+                if device_id:
+                    cur_clauses.append("device_id = ?")
+                    cur_args.append(device_id)
+                cur_args.append(bounded)
+                cur_rows = conn.execute(
+                    "SELECT id, view_id, item_key, output_kind, device_id, ts_ms, end_ts_ms, "
+                    "package_name, event_type, summary, source_start_id, source_end_id, "
+                    "source_ids_json, payload_json, created_at_ms "
+                    f"FROM curated_events WHERE {' AND '.join(cur_clauses)} "
+                    "ORDER BY ts_ms DESC, id DESC LIMIT ?",
+                    cur_args,
+                ).fetchall()
+
+                tail_clauses = [
+                    "ts_ms >= ?",
+                    "(adapter != 'interaction' OR event_id NOT GLOB 'ui2:*' OR received_at_ms > ?)",
+                    "adapter = 'interaction'",
+                    "id > ?",
+                ]
+                tail_args: list[Any] = [cutoff_ms, expire_ms, int(cast(int, wm["last_raw_id"]))]
+                if package_name:
+                    tail_clauses.append("package_name = ?")
+                    tail_args.append(package_name)
+                if device_id:
+                    tail_clauses.append("device_id = ?")
+                    tail_args.append(device_id)
+                tail_args.append(bounded)
+                tail_rows = conn.execute(
+                    "SELECT id, device_id, event_id, ts_ms, adapter, event_type, rule_id, "
+                    "package_name, title, summary, payload_json, received_at_ms "
+                    f"FROM events WHERE {' AND '.join(tail_clauses)} "
+                    "ORDER BY ts_ms DESC, id DESC LIMIT ?",
+                    tail_args,
+                ).fetchall()
+                return (
+                    wm,
+                    [self._row_to_curated_item(r) for r in reversed(cur_rows)],
+                    [self._row_to_stream_event(r) for r in reversed(tail_rows)],
+                )
+            finally:
+                conn.rollback()
+
+    def curated_storage_stats(self) -> dict[str, object]:
+        with self._connect() as conn:
+            raw_row = conn.execute(
+                "SELECT COUNT(*) AS cnt, COALESCE(MAX(id), 0) AS max_id "
+                "FROM events WHERE adapter = 'interaction'"
+            ).fetchone()
+            wm_rows = conn.execute(
+                "SELECT view_id, last_raw_id, pipeline_hash, raw_count, stored_count, updated_at_ms "
+                "FROM pipeline_watermarks ORDER BY view_id ASC"
+            ).fetchall()
+            cur_rows = conn.execute(
+                "SELECT view_id, COUNT(*) AS cnt, SUM(LENGTH(payload_json)) AS payload_bytes "
+                "FROM curated_events GROUP BY view_id"
+            ).fetchall()
+        raw_total = int(raw_row["cnt"]) if raw_row is not None else 0
+        raw_max_id = int(raw_row["max_id"]) if raw_row is not None else 0
+        by_view = {
+            str(r["view_id"]): {
+                "stored_rows": int(r["cnt"]),
+                "payload_bytes": int(r["payload_bytes"] or 0),
+            }
+            for r in cur_rows
+        }
+        views: list[dict[str, object]] = []
+        for wm in wm_rows:
+            vid = str(wm["view_id"])
+            last_id = int(wm["last_raw_id"])
+            stats = by_view.get(vid, {"stored_rows": 0, "payload_bytes": 0})
+            views.append(
+                {
+                    "view_id": vid,
+                    "last_raw_id": last_id,
+                    "pending_raw_id_gap": max(0, raw_max_id - last_id),
+                    "pipeline_hash": str(wm["pipeline_hash"]),
+                    "raw_processed": int(wm["raw_count"]),
+                    "stored_rows": stats["stored_rows"],
+                    "payload_bytes": stats["payload_bytes"],
+                    "updated_at_iso": self._iso(int(wm["updated_at_ms"])),
+                }
+            )
+        return {
+            "db_path": str(self._db_path),
+            "raw_interaction_count": raw_total,
+            "latest_raw_interaction_id": raw_max_id,
+            "materialized_views": views,
+        }
+
 
 class PhoneInformationProvider:
     """暴露给 userinformation 的统一只读证据接口。"""
 
-    def __init__(self, store: PhoneEventStore) -> None:
+    def __init__(self, store: PhoneEventStore, pipeline: Any | None = None) -> None:
         self._store = store
+        self._pipeline = pipeline
 
     async def describe(self) -> Mapping[str, object]:
-        return {
-            "queries": {
-                "recent_events": {
-                    "description": "按适配器、包名或时间窗查询手机端侧采集到的事件（通知、前台会话、AppOps 传感器、媒体播放、网络/亮屏与位置变化）。",
-                    "parameters": RecentEventsParams.model_json_schema(),
-                },
-                "app_sessions": {
-                    "description": "查询手机前台应用会话切换记录（含停留时长，供时间日志与活动梳理参考）。",
-                    "parameters": AppSessionsParams.model_json_schema(),
-                },
-                "current_state": {
-                    "description": "读取手机最近一次上报的 foreground / media / device / location 状态；附 age_seconds 与 observed/stale 状态标记。",
-                    "parameters": CurrentStateParams.model_json_schema(),
-                },
-                "rules": {
-                    "description": "查看当前生效的端侧事件订阅规则列表。",
-                    "parameters": EmptyParams.model_json_schema(),
-                },
-            }
+        queries: dict[str, object] = {
+            "recent_events": {
+                "description": "按适配器、包名或时间窗查询手机端侧采集到的事件（通知、前台会话、AppOps 传感器、媒体播放、网络/亮屏等）。",
+                "parameters": RecentEventsParams.model_json_schema(),
+            },
+            "app_sessions": {
+                "description": "查询手机前台应用会话切换记录（含停留时长，供时间日志与活动梳理参考）。",
+                "parameters": AppSessionsParams.model_json_schema(),
+            },
+            "current_state": {
+                "description": "读取手机最近一次上报的 foreground / media / device 状态；附 age_seconds 与 observed/stale 状态标记。",
+                "parameters": CurrentStateParams.model_json_schema(),
+            },
+            "rules": {
+                "description": "查看当前生效的端侧事件订阅规则列表。",
+                "parameters": EmptyParams.model_json_schema(),
+            },
         }
+        if self._pipeline is not None:
+            queries["interaction_digest"] = {
+                "description": "读取经当前启用的降噪 Filter 与视图 Adapter 压缩后的手机行为摘要（含 source_event_ids 可回查原始流）。",
+                "parameters": InteractionDigestParams.model_json_schema(),
+            }
+            queries["curated_events"] = {
+                "description": "读取已落库保存的过滤/投影事件流；未配置 Filter、未落库或尚未同步的新增尾部事件自动回退返回原始 event。",
+                "parameters": CuratedEventsParams.model_json_schema(),
+            }
+        return {"queries": queries}
 
     async def query(self, query: str, arguments: Mapping[str, object]) -> Mapping[str, object]:
         try:
@@ -704,6 +1370,42 @@ class PhoneInformationProvider:
             if query == "rules":
                 _ = EmptyParams.model_validate(dict(arguments))
                 return self._store.list_rules()
+            if query == "interaction_digest" and self._pipeline is not None:
+                p = InteractionDigestParams.model_validate(dict(arguments))
+                raw, coverage = self._store.query_stream_window(
+                    adapter="interaction",
+                    package_name=p.package_name,
+                    device_id=p.device_id,
+                    since_hours=p.since_hours,
+                    until_ms=p.before_ts_ms,
+                    before_id=p.before_id,
+                )
+                return cast(
+                    Mapping[str, object],
+                    self._pipeline.run_view(
+                        raw,
+                        adapter_id=p.view_adapter,
+                        tz_name=self._store.tz.key,
+                        window_hours=p.since_hours,
+                        coverage=coverage,
+                        max_output_bytes=96_000,
+                    ),
+                )
+            if query == "curated_events" and self._pipeline is not None:
+                p = CuratedEventsParams.model_validate(dict(arguments))
+                return cast(
+                    Mapping[str, object],
+                    self._pipeline.read_curated(
+                        self._store,
+                        view_id=p.view_id,
+                        adapter=p.adapter,
+                        package_name=p.package_name,
+                        device_id=p.device_id,
+                        since_hours=p.since_hours,
+                        limit=p.limit,
+                        auto_materialize=p.auto_materialize,
+                    ),
+                )
         except ValidationError:
             return {"error": "Invalid query arguments; see provider schema"}
         return {"error": f"Unknown query: {query}"}

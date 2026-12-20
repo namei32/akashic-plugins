@@ -29,9 +29,11 @@ from plugins.tools.contract import TOOLS, CallSource, Result
 from plugins.turn_projection.contract import TURN_PROJECTION, TurnProjection
 
 from .bridge import PhoneBridge, PhoneNodeError
-from .contract import PHONE_BRIDGE, PhoneScreenSnapshot
+from .contract import PHONE_BRIDGE, PhoneDisplayTarget, PhoneScreenSnapshot
 from .events import PhoneEventStore, PhoneInformationProvider, StoredPhoneEvent
-from .server import start_phone_listener
+from .pipeline import StreamPipeline
+from .server import device_views, start_phone_listener
+from plugins.operations.contract import OPERATIONS_V1, OperationRequest, OperationResult, OperationSpec
 from .tools import (
     DeviceSubscribeInput,
     DeviceSubscribeTool,
@@ -43,6 +45,8 @@ from .tools import (
     PhoneFileInput,
     PhoneFileTool,
     PhoneObserveInput,
+    PhonePipelineInput,
+    PhonePipelineTool,
     PhoneShellInput,
     PhoneShellTool,
     extract_turn_identity,
@@ -114,11 +118,19 @@ class ActionOutcome:
 
 
 # 单步参数转端侧线格式：target 解析为 node_id 或 selector；只有最后一步按需附截图。
-def wire_payload(step: Mapping[str, object], *, last: bool, include_screenshot: bool) -> dict[str, object]:
+def wire_payload(
+    step: Mapping[str, object],
+    *,
+    last: bool,
+    include_screenshot: bool,
+    display: PhoneDisplayTarget = "auto",
+) -> dict[str, object]:
     payload: dict[str, object] = {k: step[k] for k in _STEP_FIELDS if step.get(k) is not None}
     target = step.get("target")
     if isinstance(target, str):
         payload.update(parse_target(target))
+    if display != "auto":
+        payload["display"] = display
     payload["auto_screenshot"] = last
     payload["include_screenshot"] = last and include_screenshot
     return payload
@@ -203,10 +215,12 @@ class PhoneControl:
         requested_device = cast(str | None, arguments.get("device_id"))
         device_id = self.bridge.resolve_device_id(requested_device)
         identity = _parse_call_identity(arguments, device_id)
+        display = cast(PhoneDisplayTarget, arguments.get("display", "auto"))
         raw_timeout = arguments.get("timeout_ms")
         timeout_ms = raw_timeout if isinstance(raw_timeout, int) and not isinstance(raw_timeout, bool) else 20_000
         return await self.bridge.observe(
             device_id,
+            display=display,
             include_screenshot=bool(arguments.get("include_screenshot", False)),
             auto_screenshot=True,
             timeout_ms=timeout_ms,
@@ -224,6 +238,7 @@ class PhoneControl:
         requested_device = cast(str | None, arguments.get("device_id"))
         device_id = self.bridge.resolve_device_id(requested_device)
         identity = _parse_call_identity(arguments, device_id)
+        active_display = cast(PhoneDisplayTarget, arguments.get("display", "auto"))
         raw_steps = arguments.get("steps")
         # 参数经调用回执冻结后列表可能变成元组，按序列判断。
         steps = (
@@ -240,18 +255,33 @@ class PhoneControl:
             guard = (lambda: self._record_started(key, control_binding, identity)) if index == 0 \
                 else (lambda: self._ensure_owner(identity))
             try:
-                payload = wire_payload(await self._resolve_app(device_id, step), last=last,
-                                       include_screenshot=include_screenshot)
+                payload = wire_payload(
+                    await self._resolve_app(device_id, step),
+                    last=last,
+                    include_screenshot=include_screenshot,
+                    display=active_display,
+                )
                 self._check_shell_support(device_id, payload)
                 summary, snapshot = await self.bridge.perform_action(
                     device_id, payload, timeout_ms=timeout_ms, before_send=guard,
                 )
             except (PhoneNodeError, ValueError, _TurnSuperseded) as error:
                 return _stopped(done, snapshot, label, error)
+            # 首步执行后锁定实际命中的目标屏，防止后续 steps 或 wait_for 在助手状态波动时跨屏串台。
+            if active_display == "auto":
+                if snapshot is not None:
+                    active_display = snapshot.display_target
+                elif len(steps) > 1 or isinstance(step.get("wait_for"), str):
+                    done.append(f"{label}：{summary}" if len(steps) > 1 else summary)
+                    return ActionOutcome(
+                        "\n".join(done),
+                        snapshot,
+                        f"{label}已执行，但端侧未返回屏幕快照，无法锁定后续步骤所属屏幕；已停止后续步骤",
+                    )
             wanted = step.get("wait_for")
             if isinstance(wanted, str):
                 waited, snapshot, found = await self._wait_for(
-                    device_id, identity, wanted, snapshot, last and include_screenshot,
+                    device_id, identity, wanted, snapshot, last and include_screenshot, display=active_display,
                 )
                 summary = f"{summary}；{waited}"
                 if not found:
@@ -288,6 +318,8 @@ class PhoneControl:
         wanted: str,
         snapshot: PhoneScreenSnapshot | None,
         include_screenshot: bool,
+        *,
+        display: PhoneDisplayTarget = "auto",
     ) -> tuple[str, PhoneScreenSnapshot | None, bool]:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _WAIT_FOR_SECONDS
@@ -298,7 +330,7 @@ class PhoneControl:
                 return f"等待 {_WAIT_FOR_SECONDS:.0f} 秒后界面仍没有出现 \"{wanted}\"", snapshot, False
             try:
                 snapshot = await self.bridge.observe(
-                    device_id, include_screenshot=include_screenshot, auto_screenshot=True,
+                    device_id, display=display, include_screenshot=include_screenshot, auto_screenshot=True,
                     timeout_ms=remaining_ms, before_send=lambda: self._ensure_owner(identity),
                 )
             except (PhoneNodeError, _TurnSuperseded) as error:
@@ -395,8 +427,8 @@ class _PhoneActionTool:
 
 api_version = 3
 name = "phone-use"
-version = "0.6.0"
-desc = "连接并后台操作在线的 Android 手机端侧设备（无线调试虚拟屏、多适配器低功耗事件订阅与查询）"
+version = "0.9.1"
+desc = "连接并操控在线的 Android 手机端侧设备（支持后台虚拟屏与亮屏前台主屏双模、多适配器低功耗事件订阅、可编程降噪 Filter/Adapter 与双形态读视图）"
 author = "Akashic"
 inject = (
     INSTALLED_ASSETS,
@@ -436,10 +468,25 @@ async def _open_action(ctx: Context, state: Mapping[str, object]) -> AsyncIterat
         yield _PhoneActionTool(control, state["control_binding"], ctx.require(TURN_PROJECTION))
 
 
+# 没有 operations 插件时只是 self 里没有设备列表命令；其余手机入口都是端侧设备通道。
+async def _register_operations(ctx: Context, bridge: PhoneBridge) -> None:
+    async def devices(_req: OperationRequest) -> OperationResult:
+        items = device_views(bridge)
+        return OperationResult(True, f"{len(items)} 台在线 Android 设备", data={"devices": items})
+
+    _ = await ctx.require(OPERATIONS_V1).register(ctx, OperationSpec(
+        operation_id="phone_use.devices", path=("phone", "devices"), summary="列出在线的 Android 手机端侧设备",
+        handler=devices, mirrors=("http:phone_use:GET /api/phone/devices",),
+    ))
+
+
 async def apply(ctx: Context) -> None:
     """注册按需加载的 Phone 工具组、无线调试 Bridge 监听器、事件订阅存储与 Turn 收尾跟随器。"""
+    from datetime import datetime
     await ctx.require(INSTALLED_ASSETS).register(ctx, "skills", "skills")
     event_store = await run_file_io(lambda: PhoneEventStore(ctx.data_root))
+    stream_pipeline = await run_file_io(lambda: StreamPipeline(ctx.data_root))
+    watch_port: list[tuple[Context, WatchEvents]] = []
     changed = asyncio.Event()
 
     async def on_events_ingested(accepted: list[StoredPhoneEvent]) -> None:
@@ -455,18 +502,18 @@ async def apply(ctx: Context) -> None:
                 async with child.runtime_scope():
                     batch = await run_file_io(event_store.prepare_watch)
                     if batch.dropped:
-                        child.report_incident('phone-watch-policy', f'{batch.dropped} 条因订阅变化或积压超过一天取消交接，原始记录保留')
+                        child.report_incident("phone-watch-policy", f"{batch.dropped} 条因订阅变化或积压超过一天取消交接，原始记录保留")
                     if batch.items:
                         receipts = await watch.emit_batch(batch.items)
                         if len(receipts) != len(batch.items) or not all(receipts):
-                            raise ValueError('Watch 未返回完整的事件编号')
+                            raise ValueError("Watch 未返回完整的事件编号")
                         await run_file_io(lambda: event_store.acknowledge_watch(batch.ids))
                 retry = 1
                 if batch.items:
                     continue
             except Exception as error:
                 async with child.runtime_scope():
-                    child.report_incident('phone-watch-emit', f'{type(error).__name__}，保留未确认记录，{retry} 秒后重试')
+                    child.report_incident("phone-watch-emit", f"{type(error).__name__}，保留未确认记录，{retry} 秒后重试")
                 await asyncio.sleep(retry)
                 retry = min(retry * 2, 60)
                 continue
@@ -477,6 +524,10 @@ async def apply(ctx: Context) -> None:
 
     wake_reconcile = asyncio.Event()
     pending_reconcile: dict[str, str] = {}
+    wake_stream = asyncio.Event()
+
+    async def on_interactions_ingested(_accepted: list[StoredPhoneEvent]) -> None:
+        wake_stream.set()
 
     def on_node_registered(session) -> None:
         if session.virtual_display_id is not None or session.pip_state in ("running", "needs_you"):
@@ -493,10 +544,34 @@ async def apply(ctx: Context) -> None:
         bridge,
         event_store=event_store,
         on_events_ingested=on_events_ingested,
+        on_interactions_ingested=on_interactions_ingested,
     )
 
+    _ = await ctx.inject((OPERATIONS_V1,), lambda child: _register_operations(child, bridge), name="operations")
+
+    def _get_watch_emit():
+        if not watch_port:
+            return None
+        w_ctx, watch = watch_port[0]
+
+        async def _emit(
+            source: str,
+            *,
+            title: str = "",
+            text: str = "",
+            url: str = "",
+            at: datetime | None = None,
+            state: bool = False,
+            key: str = "",
+        ) -> str:
+            async with w_ctx.runtime_scope():
+                return await watch.emit(source, title=title, text=text, url=url, at=at, state=state, key=key)
+
+        return _emit
+
     devices_tool = PhoneDevicesTool(bridge)
-    events_tool = PhoneEventsTool(event_store, bridge)
+    events_tool = PhoneEventsTool(event_store, stream_pipeline, bridge)
+    pipeline_tool = PhonePipelineTool(event_store, stream_pipeline, watch_emit_getter=_get_watch_emit)
     subscribe_tool = DeviceSubscribeTool(event_store, bridge)
 
     @asynccontextmanager
@@ -506,6 +581,10 @@ async def apply(ctx: Context) -> None:
     @asynccontextmanager
     async def _open_events(_state: Mapping[str, object]) -> AsyncIterator[PhoneEventsTool]:
         yield events_tool
+
+    @asynccontextmanager
+    async def _open_pipeline(_state: Mapping[str, object]) -> AsyncIterator[PhonePipelineTool]:
+        yield pipeline_tool
 
     @asynccontextmanager
     async def _open_subscribe(_state: Mapping[str, object]) -> AsyncIterator[DeviceSubscribeTool]:
@@ -541,8 +620,8 @@ async def apply(ctx: Context) -> None:
         ctx,
         name="phone_events",
         description=(
-            "按需只读查询手机端侧收集到的事件流（通知、前台应用会话与时长、AppOps 定位/相机/麦克风使用、"
-            "媒体播放状态、Wi-Fi/亮屏/充电设备上下文与位置变化）以及最近一次已知状态。"
+            "按需只读查询手机端侧原始事件流（recent_events / raw_range）、经 Filter+Adapter 降噪压缩后的 Agent 专用行为视图（digest）、"
+            "Watch 宽类型事件预览（watch_events）、前台应用会话（app_sessions）以及最近一次已知状态（current_state）。"
         ),
         parameters=PhoneEventsInput.model_json_schema(),
         open=_open_events,
@@ -552,10 +631,23 @@ async def apply(ctx: Context) -> None:
     )
     await catalog.register(
         ctx,
+        name="phone_pipeline",
+        description=(
+            "管理手机原始交互流的流式 Filter（降噪/合并，入库自动增量落盘到 curated_events）与 Adapter（投影为 Agent 专用视图或 Watch 宽类型事件）责任链："
+            "支持 python 与 shell（类似 feed 脚本）两种运行时，提供 list / test / save / show / history / configure / remove / materialize / storage / dispatch_watch。"
+            "首次自定义前建议先阅读 phone-stream 技能。"
+        ),
+        parameters=PhonePipelineInput.model_json_schema(),
+        open=_open_pipeline,
+        idempotent=False,
+        icon="sliders",
+    )
+    await catalog.register(
+        ctx,
         name="device_subscribe",
         description=(
             "动态查看、新增、修改、启停或删除手机端侧声明式事件订阅规则（支持 notification / foreground / "
-            "appops / media / device / location 六类适配器，变更后立即持久化并实时推送到在线手机）。"
+            "appops / media / device 五类适配器，变更后立即持久化并实时推送到在线手机）。"
         ),
         parameters=DeviceSubscribeInput.model_json_schema(),
         open=_open_subscribe,
@@ -619,13 +711,26 @@ async def apply(ctx: Context) -> None:
             _start_follower(ctx, bridge, wake_reconcile, pending_reconcile),
             name="phone-turn-follower",
         )
+        _ = await ctx.spawn(
+            _run_stream_worker(ctx, event_store, stream_pipeline, wake_stream),
+            name="phone-stream-filter",
+        )
 
     _ = await ctx.on(RUNTIME_STARTED, start_follower)
 
     watch_key = WATCH_EVENTS
     if watch_key is not None:
         async def attach_watch(child: Context) -> None:
-            _ = await child.spawn(forward(child, child.require(watch_key)), name="phone-watch-dispatch")
+            watch = child.require(watch_key)
+            entry = (child, watch)
+            watch_port.append(entry)
+
+            def detach() -> None:
+                if entry in watch_port:
+                    watch_port.remove(entry)
+
+            _ = await child.effect(lambda: detach, label="phone-watch-port")
+            _ = await child.spawn(forward(child, watch), name="phone-watch-dispatch")
 
         _ = await ctx.inject((watch_key,), attach_watch, name="phone-watch-events")
 
@@ -633,7 +738,9 @@ async def apply(ctx: Context) -> None:
     if user_info_key is not None:
         _ = await ctx.inject(
             (user_info_key,),
-            lambda child: child.require(user_info_key).register(child, PhoneInformationProvider(event_store)),
+            lambda child: child.require(user_info_key).register(
+                child, PhoneInformationProvider(event_store, stream_pipeline)
+            ),
             name="phone-user-information",
         )
 
@@ -865,8 +972,17 @@ async def _try_end(
         except Exception as error:
             ctx.report_incident("phone-end-turn", f"{key}: {error}")
             try:
-                _ = await bridge.finish_display(device_id, reason="turn_ended_fallback")
-            except PhoneNodeError:
+                async def _check_owner() -> None:
+                    state = ctx.require(OWNER_STATE).open(ctx)
+                    current = await run_file_io(lambda: state.read("phone-device:" + device_id))
+                    if current is None:
+                        return
+                    actual = tuple(current.value.get(f) for f in ("session_id", "source", "turn_input_id"))
+                    if actual != (identity.session_id, identity.source, identity.turn_input_id):
+                        raise _TurnSuperseded("设备已由新的对话使用，取消回退收尾")
+
+                _ = await bridge.finish_display(device_id, reason="turn_ended_fallback", before_send=_check_owner)
+            except (_TurnSuperseded, PhoneNodeError):
                 pass
     except Exception as error:
         ctx.report_incident("phone-end-turn", f"{key}: {error}")
@@ -899,3 +1015,27 @@ async def _mark_records(
             _ = tx.save(item_key, updated, expected_version=item_record.version)
 
     await state.transact_async(commit)
+
+
+async def _run_stream_worker(
+    ctx: Context,
+    event_store: PhoneEventStore,
+    stream_pipeline: StreamPipeline,
+    wake_stream: asyncio.Event,
+) -> None:
+    """后台流式过滤循环：手机原始交互事件 append-only 入库后，合并突发批次并增量落盘到 curated_events。"""
+
+    async def _run_once() -> None:
+        try:
+            res = await run_file_io(lambda: stream_pipeline.materialize_streaming(event_store))
+            if res.get("ok") is False:
+                ctx.report_incident("phone-stream-filter", f"流式过滤落盘存在失败视图: {res.get('views')}")
+        except Exception as error:  # noqa: BLE001 — 过滤失败不得中断后台循环或影响原始流
+            ctx.report_incident("phone-stream-filter", str(error))
+
+    await _run_once()
+    while True:
+        _ = await wake_stream.wait()
+        await asyncio.sleep(0.3)
+        wake_stream.clear()
+        await _run_once()

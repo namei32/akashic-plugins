@@ -20,12 +20,11 @@ def find(root: Path) -> list[Path]:
 
 # 和主 Agent 的命令行在同一个环境里执行，脚本在那里试通了，在这里就能跑。返回输出的行，或者一句失败原因。
 async def run(ctx: Context, path: Path) -> tuple[list[str], str]:
-    # 调用点在 TaskGroup 的子任务里，运行时许可按 Task 记账、不随子任务继承，得自己开一层作用域。
-    async with ctx.runtime_scope():
-        errors = path.with_name(f".{path.stem}.err")
-        command = f"{RUNNERS[path.suffix]} {shlex.quote(path.name)} 2>{shlex.quote(errors.name)}"
-        owner = f"watch-source:{path.stem}"
-        try:
+    errors = path.with_name(f".{path.stem}.err")
+    command = f"{RUNNERS[path.suffix]} {shlex.quote(path.name)} 2>{shlex.quote(errors.name)}"
+    owner = f"watch-source:{path.stem}"
+    try:
+        async with ctx.runtime_scope():
             processes = ctx.require(PROCESSES)
             result = await processes.exec_command(
                 ctx, owner, command=command, argv=processes.resolve_shell(None).derive_argv(command, login=False), cwd=path.parent, env={},
@@ -34,13 +33,13 @@ async def run(ctx: Context, path: Path) -> tuple[list[str], str]:
                 _ = await processes.terminate_execution(ctx, owner, result.execution_id)
                 logger.warning("来源脚本超时已终止：脚本=%s 超时=%s 秒", path.name, MAX_YIELD_TIME_MS // 1000)
                 return [], f"超过 {MAX_YIELD_TIME_MS // 1000} 秒没有结束，已终止"
-        except Exception as error:
-            # 执行环境是外部进程服务：它出任何问题都只算这个来源这一轮失败，不影响值班
-            logger.warning("来源脚本没能运行：脚本=%s 错误=%s", path.name, type(error).__name__)
-            return [], f"没能运行（{type(error).__name__}: {error}）"
-        lines = [line for line in result.output.decode("utf-8", "replace").splitlines() if line.strip()][:MAX_LINES]
-        if result.exit_code == 0:
-            return lines, ""
-        logger.warning("来源脚本失败：脚本=%s 退出码=%s", path.name, result.exit_code)
-        detail = errors.read_text(encoding="utf-8", errors="replace").strip()[-400:] if errors.exists() else ""
-        return [], f"退出码 {result.exit_code}" + (f"：{detail}" if detail else "")
+    except Exception as error:
+        # 执行环境是外部进程服务：它出任何问题都只算这个来源这一轮失败，不影响值班
+        logger.warning("来源脚本没能运行：脚本=%s 错误=%s", path.name, type(error).__name__)
+        return [], f"没能运行（{type(error).__name__}: {error}）"
+    lines = [line for line in result.output.decode("utf-8", "replace").splitlines() if line.strip()][:MAX_LINES]
+    if result.exit_code == 0:
+        return lines, ""
+    logger.warning("来源脚本失败：脚本=%s 退出码=%s", path.name, result.exit_code)
+    detail = errors.read_text(encoding="utf-8", errors="replace").strip()[-400:] if errors.exists() else ""
+    return [], f"退出码 {result.exit_code}" + (f"：{detail}" if detail else "")

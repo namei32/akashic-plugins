@@ -36,19 +36,16 @@ class SchedulerRuntime:
         self._now = now
         self._active: dict[str, Task] = {}
         self._attempted: set[tuple[str, str]] = set()
-        self._wake = asyncio.Event()
 
     async def follow(self) -> None:
-        """单次 Timer 等待不保留 generation scope；本进程写入即时唤醒，长兜底覆盖跨代文件变化。"""
+        """单次 Timer 等待不保留 generation scope；文件变化也唤醒旧归档提交的新任务。"""
         ctx = self._ctx
         async with ctx.runtime_scope():
             state = await self.store.recover(self._now())
         stamp: tuple[int, int, int] | None | object = object()
         cancelled: tuple[Fire, ...] = ()
-        self.store.waiters.add(self._wake)
         try:
             while True:
-                self._wake.clear()
                 async with ctx.runtime_scope():
                     now = aware(self._now())
                     try:
@@ -76,33 +73,18 @@ class SchedulerRuntime:
                             fire = await self.store.start_fire(job)
                             if fire is not None and (fire.key, fire.status) not in self._attempted:
                                 _ = await self.start(fire)
-                    # 2. 进程内变更由事件即时唤醒；30s 长兜底只在跨代或外部修改文件时兜底。
-                    deadline = now + timedelta(seconds=30)
+                    # 2. 归档工具可在另一代修改同一文件，短等待让这些变化及时可见。
+                    deadline = now + timedelta(milliseconds=250)
                     for job in state.jobs.values():
                         if job.enabled and aware(job.fire_at) > now:
                             deadline = min(deadline, aware(job.fire_at))
-                if self._wake.is_set():
-                    continue
                 handle = ctx.require(TIMERS).schedule(deadline)
-                timer_task = asyncio.create_task(handle.result())
-                wake_task = asyncio.create_task(self._wake.wait())
                 try:
-                    done, pending = await asyncio.wait((timer_task, wake_task), return_when=asyncio.FIRST_COMPLETED)
-                    for task in pending:
-                        task.cancel()
-                    if pending:
-                        _ = await asyncio.wait(pending)
-                    if timer_task in done:
-                        _ = timer_task.result()
+                    _ = await handle.result()
                 finally:
-                    for task in (timer_task, wake_task):
-                        if not task.done():
-                            task.cancel()
-                    _ = await asyncio.gather(timer_task, wake_task, return_exceptions=True)
                     _ = await handle.cancel()
                     await handle.cleanup()
         finally:
-            self.store.waiters.discard(self._wake)
             pending = tuple(self._active.values())
             for task in pending:
                 task.cancel()
@@ -122,7 +104,6 @@ class SchedulerRuntime:
                 logger.exception("调度触发失败，原消息与发送回执已保留 fire=%s", fire.key)
             finally:
                 _ = self._active.pop(fire.key, None)
-                self._wake.set()
 
         def admit(slot: TaskSlot) -> tuple[Task, bool]:
             return (slot.current, False) if slot.current is not None else (slot.start(run), True)

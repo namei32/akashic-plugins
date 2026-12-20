@@ -1,0 +1,549 @@
+import { useChatFactories } from "./chat-factories";
+import {
+  GroupFormDialog,
+  GroupNavigation,
+  GroupNavigationRow,
+  groupFormActions,
+  groupKey,
+  type GroupFormRequest,
+  type GroupSessionItem,
+  type GroupSessionRenderer,
+  type NavigationGroupsState,
+} from "./navigation-groups";
+import {
+  SESSION_ORDER_KEY,
+  SESSION_SORT_KEY,
+  SessionSortMenu,
+  mergeSessionOrder,
+  readSessionOrder,
+  readSessionSort,
+  sessionDayGroup,
+  sortSessions,
+  type DesktopSidebarSession,
+} from "./sidebar-order";
+import type { NavigationPin, NavigationPinsState } from "./use-navigation-pins";
+import { DestinationFormDialog, DestinationNotice, IdentityDestinationRow, type IdentityDestinationState } from "./navigation-destinations";
+import type { DestinationControls, DestinationForm } from "@akashic/chat-ui-v1";
+import type { SidebarRailControl } from "./use-sidebar-rail";
+import akashicBrandIcon from "../../../../../packages/akashic-theme/src/akashic-brand.svg";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { groupFormFocus, moveSessionFocus, sessionRows, useProgressiveRows, useRovingTabStop, useSearchHighlight } from "./sidebar-navigation";
+import { sessionLabel } from "./web-chat-message-data";
+import {
+  ConversationNavigation,
+  ConversationSessionRow,
+  type ConversationRowDragHandlers,
+  type ConversationRowDragState,
+  type ConversationSession,
+} from "./conversation-navigation";
+import { chatLayout, subscribeChatLayout } from "./chat-layout";
+import type { NavigationRowAction } from "./navigation-row-menu";
+import { ArrowUpToLine, Pin, PinOff } from "lucide-react";
+import { useAssistantName } from "./assistant-name";
+import { activateShellRailAction, useShellRailActions } from "./shell-rail-actions";
+import { useShellSpaces, activateShellSpace } from "./shell-spaces";
+import { PluginUiSlot } from "./plugin-ui-runtime";
+import { SidebarPanelLauncher } from "./sidebar-panels";
+import { SidebarRailResizer } from "./sidebar-rail-controls";
+
+/** 插件分组；抽屉里先关抽屉再由抽屉打开对话框，常驻侧栏自己打开。 */
+export interface DesktopSidebarGroups extends NavigationGroupsState {
+  onOpenForm?: (request: GroupFormRequest) => void;
+}
+
+export interface DesktopSidebarProps {
+  surface: "chat" | "runtime";
+  sessions: DesktopSidebarSession[];
+  activeSessionId: string;
+  pendingSessionId: string;
+  chatReady: boolean;
+  groups?: DesktopSidebarGroups;
+  navigationPins: NavigationPinsState;
+  /** 插件给的侧栏顶部目的地；有目的地时品牌行变成它的联系人行。 */
+  destination?: IdentityDestinationState;
+  /** 手机抽屉里打开目的地对话框：抽屉先关再弹；常驻侧栏不带此 prop，就地打开。 */
+  onOpenDestinationForm?: (form: DestinationForm) => void;
+  onSelectSession: (sessionId: string) => void;
+  onFindHere?: (query: string) => void;
+  onPrefetchSession?: (sessionId: string) => void;
+  onNewChat: () => void;
+  /** 会话软删：行内两步确认后调用；Promise 拒绝时行保持原位。 */
+  onDeleteSession?: (sessionId: string) => Promise<void>;
+  /** 会话重命名：双击或菜单进入行内编辑；Promise 拒绝时编辑态保留。 */
+  onRenameSession?: (sessionId: string, title: string) => Promise<void>;
+  /** 宽屏侧栏的宽度控制；抽屉（compact）不带此 prop，因此不渲染拖拽柄。 */
+  rail?: SidebarRailControl;
+  /** 手机抽屉里打开插件面板：抽屉先关，关完再弹底部抽屉；常驻侧栏不带此 prop，面板锚在启动器下方。 */
+  onOpenPanels?: (open: () => void) => void;
+  /** 手机抽屉里点底部动作（如功能设置）：抽屉先关再执行。抽屉是模态框，开着时 body 不接收指针，压在上面的设置页点不动。 */
+  onRailAction?: (activate: () => void) => void;
+  /** 首帧同步挂载的最近会话上限；手机抽屉按首屏可见范围收紧，其余临近列表尾部时追加。 */
+  initialSessionRows?: number;
+}
+
+/** 会话导航竖栏；底部动作由宿主 Shell 经 shell.rail-actions.v1 桥下发：第一项留在底栏，其余进顶栏「⋯」。 */
+
+// 品牌剪影跟随主题墨色。
+const brandMask = { WebkitMaskImage: `url(${akashicBrandIcon})`, maskImage: `url(${akashicBrandIcon})` };
+
+export const DesktopSidebar = memo(function DesktopSidebar({
+  surface,
+  sessions,
+  activeSessionId,
+  pendingSessionId,
+  groups,
+  navigationPins: pinsState,
+  destination,
+  onOpenDestinationForm,
+  onSelectSession,
+  onPrefetchSession,
+  onFindHere,
+  onNewChat,
+  onDeleteSession,
+  onRenameSession,
+  onOpenPanels,
+  onRailAction,
+  rail,
+  initialSessionRows,
+}: DesktopSidebarProps) {
+  const { SidebarToolbar, SidebarFooter, SidebarScrollArea, SidebarSpaceDock, SidebarBrandCard, SidebarSearchBar } = useChatFactories();
+  const spaces = useShellSpaces();
+  const heroRef = useRef<HTMLDivElement>(null);
+  const [query, setQuery] = useState("");
+  // 目的地指向的会话只在顶上出现：不进置顶、分组与最近会话。
+  const destinationId = destination?.value?.sessionId;
+  const navigationPins = useMemo(() => destinationId ? { ...pinsState,
+    pins: pinsState.pins.filter((pin) => pin.kind !== "session" || pin.id !== destinationId) } : pinsState, [pinsState, destinationId]);
+  const [destinationForm, setDestinationForm] = useState<DestinationForm | null>(null);
+  const openDestinationForm = onOpenDestinationForm ?? setDestinationForm;
+  const destinationReload = destination?.reload;
+  const destinationOpen = destination?.open;
+  const destinationControls = useMemo((): DestinationControls | null => destinationReload && destinationOpen
+    ? { reload: destinationReload, open: destinationOpen, openForm: openDestinationForm } : null,
+  [destinationReload, destinationOpen, openDestinationForm]);
+  const sidebarRef = useRef<HTMLElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const searchTriggerRef = useRef<HTMLButtonElement>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const openSearch = useCallback(() => {
+    setSearchOpen(true);
+    window.requestAnimationFrame(() => searchRef.current?.focus({ preventScroll: true }));
+  }, []);
+  const closeSearch = useCallback((restoreFocus = false) => {
+    setQuery("");
+    setSearchOpen(false);
+    if (restoreFocus) window.requestAnimationFrame(() => searchTriggerRef.current?.focus({ preventScroll: true }));
+  }, []);
+  // ⌘K / Ctrl+K 呼出并聚焦侧栏按需搜索框（仅当前侧栏可见时响应）。
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
+      if (event.key.toLowerCase() !== "k" || event.defaultPrevented) return;
+      const aside = sidebarRef.current;
+      if (!aside || aside.getClientRects().length === 0) return;
+      event.preventDefault();
+      openSearch();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [openSearch]);
+  // 新会话继承当前所在的分组；要不归属任何分组，在新会话的分组条里改。
+  const newChat = useCallback(() => groups?.active ? groups.startChat(groups.active) : onNewChat(), [groups, onNewChat]);
+  const [formRequest, setFormRequest] = useState<GroupFormRequest | null>(null);
+  const [sessionSort, setSessionSort] = useState(readSessionSort);
+  const [sessionOrder, setSessionOrder] = useState(readSessionOrder);
+  // 行拖拽的瞬态：被拖源 id + 当前插入指示（目标行 id 与上/下半）。提交时写入
+  // sessionOrder 并把排序切到「手动排序」——拖拽本身就是选择手动模式的意图。
+  const [drag, setDrag] = useState<{ id: string; over: { id: string; half: "before" | "after" } | null } | null>(null);
+  const openForm = groups?.onOpenForm ?? setFormRequest;
+  const needle = query.trim().toLowerCase();
+  const searching = Boolean(needle);
+  useSearchHighlight(sidebarRef, needle);
+  useRovingTabStop(sidebarRef);
+  const allSessions = useMemo(() => {
+    const rows = new Map<string, DesktopSidebarSession>(navigationPins.sessions.map((session) => [session.key, {
+      id: session.key, title: sessionLabel(session), preview: session.message_count === undefined ? "" : `${session.message_count} 条消息`,
+      active: activeSessionId === session.key,
+      scope: session.scope, scoped: Object.keys(session.scope ?? {}).length > 0,
+    }]));
+    // 目录里的新鲜 metadata 优先；置顶解析补齐不在最近分页内的会话。
+    for (const session of sessions) rows.set(session.id, session);
+    if (destinationId) rows.delete(destinationId);
+    return [...rows.values()];
+  }, [navigationPins.sessions, sessions, activeSessionId, destinationId]);
+  const destinationRow = destinationId ? sessions.find((session) => session.id === destinationId) : undefined;
+  // 搜索收窄不卸载行：不匹配的行保留挂载、以 hidden 隐藏。大目录下逐键收窄会成批
+  // 卸载上千行，React commitDeletion 的单行成本远高于属性翻转（2002 行实测 5.6s → 0.5s）。
+  const sessionMatches = useCallback((session: DesktopSidebarSession) =>
+    `${session.title} ${session.preview}`.toLowerCase().includes(needle), [needle]);
+  const hiddenIds = useMemo(() => {
+    if (!needle) return undefined;
+    const ids = new Set(allSessions.filter((session) => !sessionMatches(session)).map((session) => session.id));
+    // 全部匹配时保持 undefined：行 hidden 与分组标签的依赖身份不变，memo 不受搜索进出影响。
+    return ids.size ? ids : undefined;
+  }, [allSessions, needle, sessionMatches]);
+  // 排序只重排展示顺序：最近会话区与项目内子列表共享同一份投影，置顶区不经过它。
+  const mergedOrder = useMemo(
+    () => mergeSessionOrder(sessionOrder, allSessions.map((session) => session.id)),
+    [sessionOrder, allSessions],
+  );
+  const sortedSessions = useMemo(() => sortSessions(allSessions, sessionSort, mergedOrder), [allSessions, sessionSort, mergedOrder]);
+  useEffect(() => {
+    try { localStorage.setItem(SESSION_SORT_KEY, sessionSort); }
+    catch { /* 禁用存储时仍允许本次浏览的排序选择。 */ }
+  }, [sessionSort]);
+  useEffect(() => {
+    try { localStorage.setItem(SESSION_ORDER_KEY, JSON.stringify(sessionOrder)); }
+    catch { /* 禁用存储时仍允许本次浏览的手动排序。 */ }
+  }, [sessionOrder]);
+  // 行拖拽期间在 document 层接受 dragover/drop：行外不显示"禁止"光标，
+  // dragend 的提交仍由行自己的 onDrop 完成。
+  useEffect(() => {
+    if (!drag) return;
+    const acceptDrag = (event: DragEvent) => {
+      event.preventDefault();
+      if (event.dataTransfer !== null) event.dataTransfer.dropEffect = "move";
+    };
+    const acceptDrop = (event: DragEvent) => { event.preventDefault(); };
+    document.addEventListener("dragover", acceptDrag);
+    document.addEventListener("drop", acceptDrop);
+    return () => {
+      document.removeEventListener("dragover", acceptDrag);
+      document.removeEventListener("drop", acceptDrop);
+    };
+  }, [drag]);
+  const commitManualDrop = (targetId: string, half: "before" | "after") => {
+    if (!drag || drag.id === targetId) return;
+    const order = mergedOrder.filter((id) => id !== drag.id);
+    const targetIndex = order.indexOf(targetId);
+    if (targetIndex === -1) return;
+    order.splice(targetIndex + (half === "after" ? 1 : 0), 0, drag.id);
+    // 当前分页外的会话保留顺序尾巴，不因为本次可见提交丢掉位置。
+    const offscreen = sessionOrder.filter((id) => !mergedOrder.includes(id));
+    setSessionOrder([...order, ...offscreen]);
+    setSessionSort("manual");
+  };
+  // 行 memo 要求拖拽处理函数身份稳定：经 ref 取最新提交逻辑，处理函数本身永不重建。
+  const commitManualDropRef = useRef(commitManualDrop);
+  useEffect(() => { commitManualDropRef.current = commitManualDrop; });
+  // 搜索中拒绝拖拽改在 start 入口按 ref 拒绝：若用 drag=undefined 撤能力，
+  // 全部行的 memo 会在进出搜索时失效重渲染（2002 行实测首键 1.4s）。
+  const searchingRef = useRef(searching);
+  useEffect(() => { searchingRef.current = searching; });
+  const dragHandlers = useMemo<ConversationRowDragHandlers>(() => ({
+    start: (id) => {
+      if (searchingRef.current) return false;
+      setDrag({ id, over: null });
+      return true;
+    },
+    end: () => setDrag(null),
+    hover: (id, half) => setDrag((current) => current
+      && (current.over?.id !== id || current.over.half !== half)
+      ? { ...current, over: { id, half } }
+      : current),
+    drop: (id, half) => {
+      commitManualDropRef.current(id, half);
+      setDrag(null);
+    },
+  }), []);
+  const sessionDrag = (session: ConversationSession): ConversationRowDragState => ({
+    active: drag !== null,
+    source: drag?.id === session.id,
+    marker: drag?.over?.id === session.id ? drag.over.half : undefined,
+  });
+  // 目录未解析/归档不改变 Session.scope；这类会话回退到最近会话，仍可在全局置顶。
+  const { expandGroup } = navigationPins;
+  const activeGroupKey = groups?.active ? groupKey(groups.active) : "";
+  useEffect(() => { if (activeGroupKey) expandGroup(activeGroupKey); }, [activeGroupKey, expandGroup]);
+  const sections = useMemo(() => groups?.sections ?? [], [groups?.sections]);
+  const knownGroups = useMemo(() => new Map(sections.flatMap((section) => section.groups.map((group) =>
+    [groupKey({ dimension: section.source.provider.dimension, id: group.id }), { section, group }] as const))), [sections]);
+  // 会话归入第一个认得它取值的分区；都不认得时留在最近会话。
+  const groupOf = useCallback((session: DesktopSidebarSession) => sections
+    .map(({ source }) => session.scope?.[source.provider.dimension] ? groupKey({ dimension: source.provider.dimension, id: session.scope[source.provider.dimension] }) : "")
+    .find((key) => key && knownGroups.has(key)) ?? "", [sections, knownGroups]);
+  const pinnedSessions = useMemo(() => new Set(navigationPins.pins.filter((pin) => pin.kind === "session").map((pin) => pin.id)),
+    [navigationPins.pins]);
+  // 行 memo 以会话对象身份为凭：展示投影（surface 折叠进 active）缓存成图，
+  // 目录不变时身份不变，流式帧不再重建 2000 行视图对象。
+  const sessionViews = useMemo(() => {
+    const views = new Map<string, ConversationSession>();
+    for (const session of allSessions) views.set(session.id, { ...session, active: surface === "chat" && session.active });
+    return views;
+  }, [allSessions, surface]);
+  const recentSessions = useMemo(
+    () => sortedSessions.filter((session) => !pinnedSessions.has(session.id) && !groupOf(session)
+      && (groups?.ready !== false || !Object.values(session.scope ?? {}).some(Boolean)))
+      .map((session) => sessionViews.get(session.id) ?? session),
+    [sortedSessions, pinnedSessions, groupOf, sessionViews, groups?.ready]);
+  // 保留桌面侧栏自身的表单、搜索和弹层状态，不在紧凑模式再挂一份隐藏的最近会话。
+  const drawer = useSyncExternalStore(subscribeChatLayout, () => chatLayout().compact && !chatLayout().floatingRail);
+  const recentCount = rail && drawer ? 0 : recentSessions.length;
+  const { tail, count: mountedRecent, completeNow: completeRecentRows } = useProgressiveRows(recentCount, searching, initialSessionRows);
+  const focusEndRef = useRef(false);
+  const completeRowsForEnd = useCallback(() => {
+    if (mountedRecent >= recentSessions.length) return false;
+    focusEndRef.current = true;
+    completeRecentRows();
+    return true;
+  }, [mountedRecent, recentSessions.length, completeRecentRows]);
+  useLayoutEffect(() => {
+    if (!focusEndRef.current || mountedRecent < recentSessions.length) return;
+    focusEndRef.current = false;
+    sessionRows(sidebarRef.current).at(-1)?.focus();
+  }, [mountedRecent, recentSessions.length]);
+  const mountedRecentSessions = useMemo(() => mountedRecent < recentSessions.length
+    ? recentSessions.slice(0, mountedRecent) : recentSessions, [recentSessions, mountedRecent]);
+  // 搜索时行不卸载，"匹配的会话"语义落在可见数上。
+  const visibleRecentCount = useMemo(() => hiddenIds
+    ? recentSessions.reduce((count, session) => count + (hiddenIds.has(session.id) ? 0 : 1), 0)
+    : recentSessions.length, [recentSessions, hiddenIds]);
+  // 分组内置顶的会话排在所在文件夹最前面，其余保持当前排序。
+  // 分组内会话同样只隐藏不卸载：hidden 随逐键过滤翻转，行身份保持稳定。
+  const sessionsByGroup = useMemo(() => {
+    const byGroup = new Map<string, GroupSessionItem[]>();
+    for (const session of sortedSessions) {
+      const key = groupOf(session);
+      if (!key) continue;
+      let items = byGroup.get(key);
+      if (!items) {
+        items = [];
+        byGroup.set(key, items);
+      }
+      items.push({
+        id: session.id, title: session.title, active: surface === "chat" && session.active, status: session.status,
+        pinned: pinnedSessions.has(session.id), hidden: hiddenIds?.has(session.id) || undefined,
+      });
+    }
+    for (const [key, items] of byGroup) byGroup.set(key, [...items.filter((item) => item.pinned), ...items.filter((item) => !item.pinned)]);
+    return byGroup;
+  }, [sortedSessions, groupOf, surface, pinnedSessions, hiddenIds]);
+  const pinnedGroups = new Set(navigationPins.pins.filter((pin) => pin.kind !== "session").map((pin) => groupKey({ dimension: pin.kind, id: pin.id })));
+  const visibleGroup = (key: string, label: string) => !needle || label.toLowerCase().includes(needle)
+    || Boolean(sessionsByGroup.get(key)?.some((item) => !item.hidden));
+  const sectionGroups = sections.map((section) => section.groups.filter((group) => {
+    const key = groupKey({ dimension: section.source.provider.dimension, id: group.id });
+    return !pinnedGroups.has(key) && visibleGroup(key, group.label);
+  }));
+  // 搜索时只留有匹配行的置顶分组，空分组标题一起收起。
+  const visiblePins = navigationPins.pins.filter((pin) => {
+    if (pin.kind !== "session") {
+      const key = groupKey({ dimension: pin.kind, id: pin.id });
+      const known = knownGroups.get(key);
+      if (known) return visibleGroup(key, known.group.label);
+    } else {
+      const session = allSessions.find((item) => item.id === pin.id);
+      // 分组里的会话置顶在自己的文件夹内，不进全局置顶区；分组已不在时仍按普通置顶显示。
+      if (session && groupOf(session)) return false;
+      if (session) {
+        return `${session.title} ${session.preview}`.toLowerCase().includes(needle);
+      }
+    }
+    return pin.id.toLowerCase().includes(needle);
+  });
+  const hasMatches = visibleRecentCount > 0 || sectionGroups.some((items) => items.length > 0) || visiblePins.length > 0;
+  const sessionById = useMemo(() => new Map(allSessions.map((session) => [session.id, session])), [allSessions]);
+  // 行 memo 需要稳定身份：navigationPins 对象每渲染新建，只取字段级依赖。
+  const { ready: pinsReady, pending: pinsPending, setPinned } = navigationPins;
+  const pinAction = useCallback((pin: NavigationPin, pinned: boolean): NavigationRowAction[] => [{
+    label: pinned ? "取消置顶" : "置顶",
+    icon: pinned ? <PinOff size={18} aria-hidden="true" /> : <Pin size={18} aria-hidden="true" />,
+    disabled: !pinsReady || pinsPending,
+    onSelect: () => { void setPinned(pin, !pinned); },
+  }], [pinsReady, pinsPending, setPinned]);
+  // 目的地插件给普通会话行的菜单项（例如“放到侧栏顶部”）；完成后重读目的地。
+  const destinationSource = destination?.source;
+  const destinationActions = useCallback((session: { id: string; title: string }): NavigationRowAction[] =>
+    destinationSource?.provider.sessionActions?.({ id: session.id, title: session.title }).map((action) => ({
+      label: action.label, icon: <ArrowUpToLine size={18} aria-hidden="true" />,
+      onSelect: () => { void action.run(destinationSource.context(new AbortController().signal)).finally(destinationReload); },
+    })) ?? [], [destinationSource, destinationReload]);
+  // 分组内的会话行：与最近会话同一套行菜单，置顶只在所在分组内生效。
+  const groupSessionRow: GroupSessionRenderer = (item, label) => <ConversationSessionRow
+    session={{ id: item.id, title: item.title, preview: "", active: item.active, status: item.status, pinned: item.pinned }}
+    hidden={item.hidden}
+    pendingSessionId={pendingSessionId} onActivate={onSelectSession} onPrefetch={onPrefetchSession}
+    actions={[{ ...pinAction({ kind: "session", id: item.id }, Boolean(item.pinned))[0],
+      label: item.pinned ? `取消${label}内置顶` : `在${label}内置顶` }, ...destinationActions(item)]}
+    onDelete={onDeleteSession ? (session) => onDeleteSession(session.id) : undefined}
+    onRename={onRenameSession ? (session, title) => onRenameSession(session.id, title) : undefined} />;
+  // 日分组标签一次投影成 Map：时间戳解析与"今天/昨天"判定只在目录或排序键变化时算一遍，
+  // 行渲染只查表。否则每次侧栏渲染（含搜索逐键）都是每行一次 Date.parse + new Date()，
+  // groupLabel 与上一行比较时再翻一倍。投影只按构建时刻的日期，跨午夜后随下一次列表更新重算即可。
+  const dayGroupLabels = useMemo(() => {
+    if (sessionSort !== "activity" && sessionSort !== "created") return null;
+    const now = new Date();
+    const labels = new Map<string, string>();
+    for (const [id, row] of sessionById) {
+      const label = sessionDayGroup(sessionSort === "created" ? row.createdAt : row.updatedAt, now);
+      if (label) labels.set(id, label);
+    }
+    return labels;
+  }, [sessionSort, sessionById]);
+  const sessionDayGroupOf = useCallback((session: ConversationSession) =>
+    dayGroupLabels?.get(session.id), [dayGroupLabels]);
+  const deleteHandler = useCallback((session: ConversationSession) => onDeleteSession?.(session.id) ?? Promise.resolve(),
+    [onDeleteSession]);
+  const renameHandler = useCallback(
+    (session: ConversationSession, title: string) => onRenameSession?.(session.id, title) ?? Promise.resolve(),
+    [onRenameSession]);
+  // 目录重拉只换 Map 身份、不换行内容：工厂经 ref 读最新映射，身份不随重拉变化,
+  // 否则每次目录刷新都会以 actions 身份变化击穿全部行的 memo。
+  const sessionByIdRef = useRef(sessionById);
+  useEffect(() => { sessionByIdRef.current = sessionById; });
+  const sessionPinActions = useCallback((session: ConversationSession): NavigationRowAction[] => {
+    const row = sessionByIdRef.current.get(session.id);
+    // 分组已不在的会话也落在这里，同样可以置顶（后端已接受带分组的会话）。
+    return row ? [...pinAction({ kind: "session", id: row.id }, false), ...destinationActions(session)] : [];
+  }, [pinAction, destinationActions]);
+  const brandName = useAssistantName();
+  const railAction = useShellRailActions()[0];
+  // 按时间排序时列表按日期分组，"今天/昨天"直接当区标题，不再叠一层"最近会话"。
+  const dayGrouped = sessionSort === "activity" || sessionSort === "created";
+
+  return (
+    <aside ref={sidebarRef} className="chat-sidebar chat-sidebar--entry" data-space-region="sidebar">
+      <SidebarToolbar>
+        {destination?.value ? <div ref={heroRef} className="chat-sidebar__brand-row chat-sidebar__brand-row--destination" data-space-hero="">
+          <IdentityDestinationRow destination={destination.value} mark={brandMask} status={destinationRow?.status}
+            updatedAt={destinationRow?.updatedAt} active={Boolean(destinationId) && activeSessionId === destinationId}
+            viewOwnerKey={destination.source?.key} destinationView={destination.source?.view}
+            actions={(destination.source?.provider.actions ?? []).map(({ label, form }) => ({
+              label, icon: <ArrowUpToLine size={18} aria-hidden="true" />, onSelect: () => openDestinationForm(form) }))}
+            onOpen={() => destinationId ? onSelectSession(destinationId) : destination.open()} />
+        </div> : <SidebarBrandCard heroRef={heroRef} title={brandName}
+          icon={<span className="chat-sidebar__mark" style={brandMask} />} />}
+        {destination && destinationControls ? <DestinationNotice state={destination} controls={destinationControls} /> : null}
+        <SidebarSpaceDock {...spaces} heroRef={heroRef} onActivate={(id, geometry) => {
+          const run = () => activateShellSpace(id, geometry);
+          if (onRailAction) onRailAction(run);
+          else run();
+        }} />
+        <SidebarSearchBar placeholder="搜索会话标题或分组" open={searchOpen} query={query} inputRef={searchRef} triggerRef={searchTriggerRef}
+          onChange={setQuery} onOpen={openSearch} onClose={closeSearch} onNew={newChat}
+          onNavigate={(event) => {
+            // 回车只打开会话，跳过项目标题行；↓ 落到列表首行（可能是项目）。
+            const rows = sessionRows(sidebarRef.current);
+            const first = event.key === "Enter" ? rows.find((row) => !row.matches(".navigation-group__open")) : rows[0];
+            if (!first || (event.key === "Enter" && !searching)) return;
+            event.preventDefault();
+            if (event.key !== "Enter") { first.focus(); return; }
+            // 回车是"跳过去"而不是"边搜边看"：打开后清掉筛选并收起，宽屏把焦点交给输入框接着写；
+            // 抽屉里不抢焦点，免得软键盘再弹出来。
+            first.click();
+            closeSearch(false);
+            if (!sidebarRef.current?.closest("[role='dialog']")) {
+              window.requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>(".composer-wrap textarea")?.focus({ preventScroll: true }));
+            }
+          }} />
+      </SidebarToolbar>
+
+      <SidebarScrollArea searching={searching}
+        hasStickyGroup={searching || navigationPins.expandedGroups.size > 0 || undefined}
+        onKeyDown={(event) => moveSessionFocus(event, completeRowsForEnd)}>
+      {searching && !hasMatches ? <p className="navigation-search-empty" role="status">没有匹配的会话标题或分组
+        {onFindHere && <button type="button" onClick={() => {
+          const run = () => onFindHere(query.trim());
+          closeSearch(false);
+          if (onRailAction) onRailAction(run);
+          else run();
+        }}>在当前对话中查找“{query.trim()}”</button>}
+      </p> : null}
+      {navigationPins.error ? <div className="navigation-pins-error" role="alert">
+        <span>{navigationPins.error}</span>
+        <button type="button" disabled={navigationPins.pending} onClick={() => { void navigationPins.reload(); }}>刷新置顶列表</button>
+      </div> : null}
+      {navigationPins.pins.length && (!searching || visiblePins.length) ? <section className="pinned-navigation" aria-label="置顶">
+        <header className="navigation-section__header"><span>置顶</span></header>
+        {/* 行按全量置顶渲染、用 hidden 收窄；visiblePins 只决定搜索时整个分区是否保留。 */}
+        {navigationPins.pins.map((pin) => {
+          if (pin.kind !== "session") {
+            const ref = { dimension: pin.kind, id: pin.id };
+            const known = knownGroups.get(groupKey(ref));
+            if (known && groups) return visibleGroup(groupKey(ref), known.group.label) ? <GroupNavigationRow
+              key={groupKey(ref)} groupRef={ref} group={known.group}
+              viewOwnerKey={known.section.source.key} groupView={known.section.source.view}
+              items={sessionsByGroup.get(groupKey(ref)) ?? []}
+              open={searching || navigationPins.expandedGroups.has(groupKey(ref))}
+              active={activeGroupKey === groupKey(ref)} pendingSessionId={pendingSessionId}
+              onToggle={() => navigationPins.toggleGroup(groupKey(ref))}
+              onNewChat={() => groups.startChat(ref)}
+              onSelectSession={onSelectSession} onPrefetchSession={onPrefetchSession}
+              actions={[...groupFormActions(known.section.source, known.group, openForm), ...pinAction(pin, true)]} searching={searching}
+              renderSession={(item) => groupSessionRow(item, known.section.source.provider.label)}
+            /> : null;
+          } else {
+            const session = allSessions.find((item) => item.id === pin.id);
+            // 置顶区会话行同样只隐藏不卸载：逐键过滤只翻转 hidden，行身份与内部状态保持。
+            if (session && !groupOf(session)) return <ConversationSessionRow
+              key={`session:${pin.id}`} session={sessionViews.get(session.id) ?? session} pendingSessionId={pendingSessionId}
+              hidden={Boolean(needle) && !`${session.title} ${session.preview}`.toLowerCase().includes(needle) || undefined}
+              onActivate={onSelectSession} onPrefetch={onPrefetchSession}
+              actions={[...pinAction(pin, true), ...destinationActions(session)]}
+              onDelete={onDeleteSession ? deleteHandler : undefined}
+              onRename={onRenameSession ? renameHandler : undefined}
+            />;
+          }
+          const unavailableHidden = Boolean(needle) && !pin.id.toLowerCase().includes(needle);
+          // 分组还在读（弱网下可能远超等待期限）时不报不可用；读完仍找不到才是取值已不存在或其插件不在。
+          const reading = pin.kind !== "session" && groups !== undefined && !groups.settled;
+          // 不可用时有该维度的分区就用它的名称，否则只说暂不可用。
+          const label = pin.kind === "session" ? "会话" : sections.find((section) => section.source.provider.dimension === pin.kind)?.source.provider.label ?? "";
+          const title = reading ? "正在读取…" : `${label}暂不可用`;
+          return <ConversationSessionRow key={`${pin.kind}:${pin.id}`}
+            session={{ id: pin.id, title, preview: pin.id, active: false, unavailable: true }}
+            hidden={unavailableHidden || undefined}
+            onActivate={onSelectSession} actions={pinAction(pin, true)} />;
+        })}
+      </section> : null}
+      {groups ? sections.map((section, index) => {
+        const { dimension, label } = section.source.provider;
+        return <GroupNavigation key={section.source.key} section={section} groups={sectionGroups[index]}
+          revision={groups.revision} sessionsByGroup={sessionsByGroup} active={groups.active}
+          pendingSessionId={pendingSessionId} expanded={navigationPins.expandedGroups} searching={searching}
+          heading={navigationPins.pins.some((pin) => pin.kind === dimension) ? `其他${label}` : label}
+          onToggle={navigationPins.toggleGroup} onSelectSession={onSelectSession} onPrefetchSession={onPrefetchSession}
+          onOpenForm={openForm} onNewChat={groups.startChat} onReload={groups.reload} renderSession={groupSessionRow}
+          actions={(group) => [...groupFormActions(section.source, group, openForm), ...pinAction({ kind: dimension, id: group.id }, false)]} />;
+      }) : null}
+
+      <ConversationNavigation
+        destinationHeading={false}
+        sessionHeading={searching ? visibleRecentCount ? "匹配的会话" : "" : dayGrouped ? "" : "最近会话"}
+        sessionHeadingAction={searching ? undefined : <SessionSortMenu sort={sessionSort} onSort={setSessionSort} />}
+        destinations={[]}
+        actions={[]}
+        sessions={mountedRecentSessions}
+        hiddenSessions={hiddenIds}
+        sessionGroup={dayGrouped ? sessionDayGroupOf : undefined}
+        sessionDrag={sessionDrag}
+        dragHandlers={dragHandlers}
+        onSessionDelete={onDeleteSession ? deleteHandler : undefined}
+        onSessionRename={onRenameSession ? renameHandler : undefined}
+        sessionActions={sessionPinActions}
+        onSessionActivate={onSelectSession}
+        onSessionPrefetch={onPrefetchSession}
+        pendingSessionId={pendingSessionId}
+      />
+      {initialSessionRows && mountedRecent < recentCount ? <div ref={tail} aria-hidden="true" /> : null}
+      {activeSessionId && <PluginUiSlot name="drawer.panel" sessionId={activeSessionId} quiet />}
+      </SidebarScrollArea>
+      {/* 底栏：扩展面板收在功能设置左侧；两项均无时由 :empty 隐藏。 */}
+      <SidebarFooter>
+        <SidebarPanelLauncher sheet={!!onOpenPanels} onOpenSheet={onOpenPanels} />
+        {railAction ? <button type="button" className="chat-sidebar__action" onClick={() => {
+          const activate = () => activateShellRailAction(railAction.id);
+          if (onRailAction) onRailAction(activate); else activate();
+        }}>
+          <span className="chat-sidebar__action-icon" aria-hidden="true" dangerouslySetInnerHTML={{ __html: railAction.iconSvg }} />
+          <span>{railAction.label}</span>
+        </button> : null}
+      </SidebarFooter>
+      {rail ? <SidebarRailResizer rail={rail} sidebarRef={sidebarRef} /> : null}
+      {destinationForm && destination?.source && destinationControls ? <DestinationFormDialog source={destination.source}
+        form={destinationForm} controls={destinationControls} onClose={() => { setDestinationForm(null); destination.reload(); }} /> : null}
+      {formRequest && groups ? <GroupFormDialog request={formRequest} groups={groups} onClose={() => setFormRequest(null)}
+        onCloseFocus={() => groupFormFocus(sidebarRef.current, formRequest)} /> : null}
+    </aside>
+  );
+});

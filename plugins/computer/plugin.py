@@ -41,6 +41,8 @@ from plugins.ledger.contract import ARTIFACT_IMPORT, AttachmentKind, ContentPart
 from agent.plugin_composition.plugin_config import PLUGIN_CONFIG
 from plugins.plugin_settings.contract import SETTINGS_FORMS, declare_settings
 from .control import ComputerDriverError, endpoint_name, request
+from .operations import register_operations
+from plugins.operations.contract import OPERATIONS_V1
 from .stream import MEDIA_PORT, STREAM_CONFIG, STREAM_FORM, StreamConfig, StreamSettings
 
 # 私有耐久 control binding；工具的 freeze/open 在本插件内保存并打开同一个 key。
@@ -167,8 +169,8 @@ workspace_files = ()
 
 # 静态声明供安装侧不执行插件就能预拉镜像；运行时注册的镜像必须与它一致。
 images = (
-    "ghcr.io/namei32/akashic-computer@"
-    "sha256:67130a8ff368514ab7b266ad4b27b8202f40dcbe9c86a7645d09595b1066d702",
+    "ghcr.io/kachofugetsu09/akashic-computer@"
+    "sha256:08f9081595129752e26113d9c116b964fc0779ebf40a22083ffd2869dff688bb",
 )
 _IMAGE = images[0]
 
@@ -373,6 +375,13 @@ async def apply(ctx: Context) -> None:
             workload_env=(WorkloadEnv("COMPUTER_URL", workload, "gateway"),),
         ),
     )
+
+    # 没有 operations 插件时只是 self 里没有面板动作；网关地址每次按本插件当前的 Workload lease 取。
+    async def register_ops(child: Context) -> None:
+        await register_operations(child, lambda: workload.url(ctx, "gateway"))
+
+    _ = await ctx.inject((OPERATIONS_V1,), register_ops, name="operations")
+
     async def start_follower(_event: object) -> None:
         _ = await ctx.spawn(_start_follower(ctx), name="computer-turn-follower")
 

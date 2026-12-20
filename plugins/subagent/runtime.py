@@ -96,7 +96,6 @@ class Subagents:
         # job_id -> 已结算任务摘要（索引加载与每次结算登记）；终态视图按需计算后缓存
         self._settled: dict[str, dict[str, object]] = {}
         self._settled_views: dict[str, dict[str, object]] = {}
-        self._known_settled: set[str] = set()
 
     def read(self, key: str) -> tuple[OwnerRecord, Request, MessageReader] | None:
         with self.ctx.call_scope():
@@ -498,7 +497,6 @@ class Subagents:
                         )
                         _ = tx.append_prepared(prepared)
                     await state.transact_async(commit)
-                    self._known_settled.discard(key)
                     self._active[key] = self._active_entry(request, child_root)
                     if background:
                         self._watched_bg.discard(key)
@@ -919,7 +917,6 @@ class Subagents:
 
     def _release_active(self, key: str) -> dict[str, object] | None:
         prev = self._active.pop(key, None)
-        self._known_settled.add(key)
         if not self._index_loaded:
             self._settled_while_loading.add(key)
         return prev
@@ -1210,10 +1207,7 @@ class Subagents:
             return
         self._notices_recovered = True
         finished: list[tuple[str, Request, MessageReader, bool]] = []
-        for key, record in self.ctx.require(OWNER_STATE).open(self.ctx).list():
-            if record.value.get("settled") is True and record.value.get("notify") is not True:
-                self._known_settled.add(key)
-                continue
+        for key, _record in self.ctx.require(OWNER_STATE).open(self.ctx).list():
             try:
                 found = self.read(key)
             except ValueError:
@@ -1287,19 +1281,14 @@ class Subagents:
                 del active[key]
         try:
             async with asyncio.TaskGroup() as group:
-                async for _ in self.ctx.require(MESSAGE_CATALOG).follow(wake_on=(Output, Control)):
+                async for _ in self.ctx.require(MESSAGE_CATALOG).follow():
                     entered = False
                     try:
                         async with self.ctx.runtime_scope():
                             entered = True
-                            for key, owner_record in self.ctx.require(OWNER_STATE).open(self.ctx).list():
+                            for key, _record in self.ctx.require(OWNER_STATE).open(self.ctx).list():
                                 if key in active:
                                     continue
-                                if owner_record.value.get("settled") is True:
-                                    self._known_settled.add(key)
-                                    attempted.pop(key, None)
-                                    continue
-                                self._known_settled.discard(key)
                                 found = self.read(key)
                                 assert found is not None
                                 record, request, reader = found

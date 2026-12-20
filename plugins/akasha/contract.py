@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import Annotated, Any, Literal, Protocol, Self
+from typing import Annotated, Literal, Protocol, Self
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, FiniteFloat, model_validator
 from plugins.ledger.contract import CallRef
 
@@ -22,8 +22,8 @@ SEMANTIC_INTEREST = ServiceKey[SemanticInterest]("akasha.semantic-interest.v1")
 
 
 
-# 互斥角色标记：第二个 provider 在 Core provide 唯一性检查处冲突，不需要读取消费者。
-EMBEDDING_MEMORY_PLUGIN = ServiceKey[Any]("plugin.claim.embedding_memory")
+# 互斥角色标记由 plugins.context.contract 单一声明，这里保留重导出以维持公共契约兼容。
+from plugins.context.contract import EMBEDDING_MEMORY_PLUGIN as EMBEDDING_MEMORY_PLUGIN
 
 
 Text = Annotated[str, Field(min_length=1)]
@@ -80,6 +80,7 @@ class Recall(BaseModel):
     time_end: AwareDatetime | None = None
     hits: tuple[Hit, ...] = Field(max_length=45)
     presented_message_ids: tuple[Text, ...] = ()
+    presented_bytes: Annotated[int, Field(ge=0)] = 0
     active_basin_count: Annotated[int, Field(ge=0)]
     pushes: Annotated[int, Field(ge=0)]
     residual_l1: Annotated[FiniteFloat, Field(ge=0)]

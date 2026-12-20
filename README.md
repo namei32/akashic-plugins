@@ -1,119 +1,91 @@
-# Akashic Plugins — 40+ 热插拔 Agent 能力扩展库与自动化发布引擎
+# akashic-plugins
 
-**多端生态仓库**：[Core (`akashic`)](https://github.com/namei32/akashic) · **Plugins (`akashic-plugins`)** · [Android (`akashic-android-shell`)](https://github.com/namei32/akashic-android-shell) · [Watch (`akashic-wrist`)](https://github.com/namei32/akashic-wrist)
+Akashic 官方插件仓库，包含对话、模型、工具、网关、工作台、聊天外壳及可选扩展。`main` 放插件源码，CI 把每个插件构建成完整的插件根，推到 `release/<插件名>` 分支；Core 的 `akashic pkg` 从这些分支安装和升级。Core 提供 SDK 和门禁，不提供插件源码或前端构建。
 
-如果说 [Akashic Core](https://github.com/namei32/akashic) 是个人 AI 助手的“大脑微内核”，那么 **Akashic Plugins** 就是它的“感官、记忆与四肢”——本仓库以 **14 个功能包组、40 个相互解耦的插件**，为个人 Agent 补齐主动值班、跨月记忆、手机后台虚拟屏操控、云端浏览器与多 Agent 协作等核心实战能力，并通过自动化 CI 流水线将每个插件独立构建为可**零重启在线热安装**的单包产物。
+## 分支约定
 
----
+- `main`：源码。每个插件一个目录：
+  - `plugins/<name>/`：后端（`plugin.py` 等）
+  - `plugins/<name>/web/`：插件前端源码；两个外壳在 `frontend/plugins/{ui,akashic_clients}/`，共享包在 `packages/`
+  - `tests/<name>/`：随插件走的测试（可选，只参与 CI，不进 release）
+- `release/<name>`：`<name>` 是插件 manifest 里的名字，不一定等于目录名（例如目录 `plugins/opencode_go`，分支 `release/opencode-go`，身份 `opencode-go@release`）。构建产物，插件根（`plugin.py` 在根，含编译后的 `web_module.*`、`plugin_ui.js`、`static/`）。无父提交、作者和时间固定、说明只含名字和 tree，所以提交 SHA 完全由内容决定；tree 不变就不推进。不要手工改，也不要对它们设分支保护（CI 用默认 `GITHUB_TOKEN` 带租约强推）。
+- `CORE_REF`：固定的 Core 提交，不是要安装的 Core 版本，只决定构建和检查用哪一份 Core。固定版本提供 SDK、静态清单与 index 解析器、门禁和 Python 测试环境。过渡期该版本可能还含插件及前端旧副本，合成时整目录替换，不从旧副本补文件。
 
-## 一、装上这些插件，你的 AI 助手会多出哪些硬核能力？
+## CI
 
-### 1. 主动值班与自主学习（`watch` · `userinformation` · `feed`）
-- 持续接收来自手机、手表健康云、天气、RSS/脚本订阅等多端事件流；
-- 用轻量模型分流过滤掉 95% 的日常噪音，只在真正重要的时机唤醒主会话；同时将状态事件与用户日常对话沉淀为月度时间线和近期画像，让 AI 自己学会你的生活节律，而不是机械执行死板提示词。
+PR 与 main 都会：检出固定版本 Core，用本仓库的全部插件、前端、npm 锁、构建脚本和测试合成隔离树，然后跑插件边界门禁、ruff、pyright、交互对等、插件测试、冷导入、前端类型与样式合同、Web 模块解析、性能预算与聊天重连，并构建全部插件的前端和 release 分支；PR 上还会检查已发布的迁移只能追加（见下）。main 上构建通过后，只推 tree 有变化的分支；同一时间只有一个发布在跑，且只发布 main 当前的最新提交。发布作业偶发被 GitHub 拒绝推送时，直接重跑该次运行即可（构建是确定的，重跑得到同样的提交）。
 
-### 2. 跨端联动：操作锁屏手机 & 接管云端浏览器（`phone-use` · `phone-assist` · `computer` · `vision`）
-- **手机端侧（`phone-use` / `phone-assist`）**：对接 [Android Shell](https://github.com/namei32/akashic-android-shell)，在手机锁屏状态下调用独立后台虚拟屏替你操作 App，支持事件规则热下发与看屏浮层问答；
-- **隔离浏览器（`computer`）**：在隔离 Docker 容器内启动完整浏览器并经 H.264 实时推流到网页右侧，支持 AI 自动操作与用户随时点击接管登录/输入。
+## 进程内依赖
 
-### 3. 长期记忆与原话精确查证（`markdown_memory` · `akasha` · `history_lookup`）
-- `markdown_memory` 使用常驻 WAL 游标把重要经历整理为可读可编辑的 Markdown 长期笔记；
-- `akasha` 构建语义关联图谱，召回时先给索引和预览、模型需要核实时再精确回读原文；`history_lookup` 提供轻量无图谱依赖的历史原话只读查证。
+插件在主进程里直接 import 的第三方包写进插件根的 `requirements.inprocess.txt`（普通 PEP 508 要求，非空才算）。装进插件自己的环境，其 site-packages 追加到 `sys.path` 末尾，Core 自带的同名包永远优先；安装时按 Core 锁和其他已装插件的版本作约束，冲突在改状态前失败。写法：下界取 Core 的 `requirements.txt`，上界取下一个主版本（如 `aiohttp>=3.14.3,<4`），不钉死版本，这样 Core 在同一主版本内升级不会让安装被拒。两个插件的声明文件逐字节相同时共用一个环境。PR 上由 `scripts/check_inprocess.py` 检查：只含普通包要求、与 Core 锁兼容、声明的包确实被导入。
 
-### 4. 多 Agent 委派与长任务推进（`subagent` · `codex_control` · `goal` · `scheduler`）
-- 复杂研发或调研任务可以派生独立上下文的 `subagent`，或直接编排本地 **Codex / Claude Code** 异步跑完再回报结果；
-- `goal`、`scheduler`、`timer` 与 `message_push` 负责跨小时/跨天的目标推进、周期定时任务与主动消息送达。
+## 自带 wheel
 
-### 5. 全部 14 个能力包组速查表（共 40 个插件）
+只有 sdist 的纯 Python 依赖（目前是 `akasha` 的 `jieba==0.42.1`）把 `*-py3-none-any.whl` 放在插件根的 `wheels/` 目录，Core 求 wheel 与在线安装时把它当作 `--find-links`（仍只收 wheel、仍过 Core 锁的约束）。wheel 直接提交进仓库；`wheels.lock.json` 记录 sdist 的 URL 与 sha256、固定的 `SOURCE_DATE_EPOCH` 与构建后端版本、wheel 的 sha256。`python scripts/bundled_wheels.py check` 从 sdist 重建并要求与已提交的 wheel 逐字节一致（CI 里会跑）；`build` 重新生成。许可证写在插件的 `THIRD_PARTY_NOTICES.md`。
 
-<details open>
-<summary>展开/收起全部 14 个包组与插件清单（源自 <code>groups.toml</code>）</summary>
+## 迁移只能追加
 
-| 包组 | 包含插件 | 解决什么问题 |
-|---|---|---|
-| **值班 (`watch`)** | `watch`、`userinformation` | 事件流值班判断、时间线自学习与跨插件统一用户画像只读查询 |
-| **手机端侧 (`mobile`)** | `phone-use`、`phone-assist`、`mobile_pwa` | Android 后台虚拟屏与前台双模操控、低功耗事件订阅、看屏浮层唤起 |
-| **记忆 (`memory`)** | `markdown_memory`、`akasha`、`history_lookup` | Markdown 长期记忆、语义关联召回与历史原话精确查证 |
-| **子任务委派 (`delegate`)** | `subagent`、`subagent_codex`、`subagent_claude_code`、`codex_control` | 独立子智能体并行执行、Codex / Claude Code 长任务接管与监控 |
-| **看图与浏览器 (`senses`)** | `vision`、`computer` | 多模态视觉理解、Docker H.264 交互式云端浏览器 |
-| **定时与提醒 (`schedule`)** | `timer`、`scheduler`、`message_push` | 持久化周期任务调度、一次性倒计时与跨通道主动推送 |
-| **信息订阅 (`feed`)** | `feed` | RSS 与自定义网页脚本定时抓取并接入值班事件流 |
-| **长期目标 (`goal`)** | `goal` | 面向复杂长任务的目标拆解与持续跟进 |
-| **工作台 (`workbench`)** | `workspace_changes`、`markdown_reader`、`terminal` | Git 变更审阅、工作区文档阅读与集成终端 |
-| **对话体验 (`chat`)** | `session_title`、`main_session`、`projects`、`privacy_mask`、`meme` | 自动命名会话、项目目录隔离、隐私打码与表情包图库 |
-| **联网检索 (`web`)** | `standard_web`、`web_fetch_http`、`web_search_exa`、`web_search_searxng` | 网页正文抓取、Exa / SearXNG 搜索引擎接入 |
-| **模型通道 (`models`)** | `codex`、`gemini`、`opencode-go` | 扩展 Codex、Gemini 与 OpenCode Go 原生模型连接 |
-| **外部通道 (`channels`)** | `telegram_sender`、`telegram_channel` | Telegram 双向消息收发接入 |
-| **开发者工具 (`advanced`)** | `design`、`visuals`、`stable_view`、`code_review` | 交互式可视化图表附件、设计画布与代码审查工作流 |
+带数据库迁移的插件（以 `migration.catalog.toml` 声明）一旦发布，已有的迁移源码和 catalog 里已登记的条目就不能改或删，只能追加。PR 上用固定版本 Core 的 `scripts/check_yoyo_migrations.py --root . --base <main>` 检查；本地同样可跑。
 
-</details>
+## 包组与 index 分支
 
----
+`groups.toml` 把插件归成组（标题、说明、成员、是否必需）并声明外部前置条件（`docker`、`command:<命令>`），供 Core 的终端选装与 `pkg install @组` 使用；它不决定任何实例装什么。每个插件必须恰好属于一个组，新增插件忘了归组，构建会失败。包间依赖不用写：构建时从插件源码里对另一个插件的 import 自动算出。
 
-## 二、这套插件仓库解决了哪四个核心工程难题？
+`index` 分支（与 `release/*` 同一套规则：无父提交、固定作者和时间，内容不变则提交不变）只有一个 `index.json`：组、说明、每包大小（`release/<名>` 树里文件字节数之和）、包间依赖、前置条件、镜像。不含版本，版本仍只看 `release/<名>`。本地验证：对已有 release 分支的裸仓库运行 `python scripts/extra_ci.py build ...` 会一并生成并报告 `index` 行。
 
-把 40 个自带前后端代码、第三方依赖和数据库迁移的插件做成“可随时热插拔、互不干扰、升级不断线”，背后依靠一套确定性的合成与单包发布流水线：
+## 做一个私有源
 
-```mermaid
-flowchart LR
-    DEV["main 源码分支\n按插件存放后端 + 前端 + 探针"]
-    PIN["CORE_REF\n固定 Core 基线版本"]
-    SYNTH["合成完整验证树\nextra_ci.py compose"]
-    CHECK["全量自动化门禁\n边界检查 · ruff · pyright\n前端类型/样式 · 迁移只追加 · 真实探针"]
-    PACK["按插件独立打包\nextra_ci.py build"]
-    BRANCH["内容寻址发布分支\nrelease/<插件名> & index.json\n（内容不变 SHA 不变）"]
-    HOT["运行中的 Core 零重启热装\nakashic pkg install / upgrade"]
-
-    DEV --> SYNTH
-    PIN --> SYNTH
-    SYNTH --> CHECK --> PACK --> BRANCH --> HOT
-```
-
-1. **难题一：插件和 Core 拆在两个仓库里，怎么保证合入的代码不会打破底层契约？**
-   - **解法**：仓库根部通过 [CORE_REF](./CORE_REF) 锁定基准 Core 版本，每次 PR 与合并时 CI 都会把 `plugins/` 与 `frontend/` 覆盖合成到完整 Core 代码树中，统一运行 `plugin_boundary.py` 层级边界检查（新增插件须在 [extra_tiers.toml](./extra_tiers.toml) 声明为 `extra` 层）、`ruff`、`pyright`、前端类型/样式校验，以及 `watch` / `scheduler` / `markdown_memory` 的真实入口探针。
-2. **难题二：用户只想升级其中一个插件，怎么避免下载整个大仓库或触发无效重装？**
-   - **解法**：CI 为每个插件编译好开箱即用的产物树（含构建好的前端 `web_module` / `static`），单独推送到无父提交、固定时间戳的 `release/<插件名>` 分支，并生成全局元数据 `index` 分支（包含包体积、自动解析的包间依赖及宿主机前置条件如 `docker`）。**产物内容不变，commit SHA 就严格不变**，Core 端可精准判断增量升级。
-3. **难题三：不同插件需要不同的 Python 第三方库，怎么避免依赖冲突或源码包现场编译失败？**
-   - **解法**：插件进程内依赖写入各自目录的 `requirements.inprocess.txt`，受 Core 锁约束并在独立环境加载（Core 同名包优先，依赖完全一致的插件自动复用同一环境）；对仅有源码分发（sdist）的纯 Python 库（如 `jieba`），通过 `wheels/` + [wheels.lock.json](./wheels.lock.json) 固定 `SOURCE_DATE_EPOCH` 做逐字节可重现构建校验。
-4. **难题四：带数据库的插件（如 `scheduler`）迭代时，怎么防止改坏线上旧用户的表结构？**
-   - **解法**：CI 强制运行 `check_yoyo_migrations.py` 校验，已发布的迁移脚本和目录条目只允许追加、严禁回改或删除。
-
----
-
-## 三、安装与本地开发验证
-
-### 在运行中的 Akashic Core 上安装插件（零重启）
-
-除了在网页「功能设置 → 插件」中勾选安装，也可通过 CLI 按单个插件或 [groups.toml](./groups.toml) 分组安装与升级：
+同样结构的仓库（`plugins/<目录>/` 加 `groups.toml`）可以在 Akashic 里用 `pkg source add <名称> <地址>` 登记成私有插件源，可以登记多个。插件前端已经构建好、直接提交在仓库里时（例如用子模块聚合各插件仓库），不必走本仓的合成构建，用 `scripts/publish_source.py` 发布即可：
 
 ```bash
-akashic pkg install watch
-akashic pkg install @mobile
-akashic pkg upgrade
+python scripts/publish_source.py --root <私有源仓库> --bare /tmp/source.git --remote <私有源仓库地址>   # 加 --dry-run 只生成不推送
 ```
 
-### 在本地复现合成树检查与单包构建
+它按 git 跟踪的文件原样生成 `release/<插件名>` 与 `index` 分支，规则与本仓相同（无父提交、内容不变不推进），并沿用本仓的 `groups.toml` 校验。例子见 kachofugetsu09/akashic-fleet 的同步工作流。
 
-请在插件仓库根目录运行，使用与 Core 一致的 Python 和 Node 工具链。以下以 `watch` 为例。
+## 本地构建与验证
+
+使用 Python 3.12、Node 22、Git。在本仓根目录执行，`../core` 是含 `CORE_REF` 提交的 Core 仓库，无需切换分支。请从干净源码开始，构建不会修改两个工作区的 Git 索引。
 
 ```bash
-# 1. 拉取对应基线 Core 并合成完整源码树
-work=$(mktemp -d)
-git clone https://github.com/namei32/akashic.git "$work/core"
-git -C "$work/core" checkout "$(cat CORE_REF)"
-python scripts/extra_ci.py compose --core "$work/core" --synth "$work/synth"
+mkdir -p ../tmp
+out=$(mktemp -d "$(realpath ../tmp)/release.XXXXXX")
+python scripts/extra_ci.py compose --core ../core --synth "$out/synth"
+(
+  set -e
+  cd "$out/synth"
+  npm ci --ignore-scripts --no-audit --no-fund
+  for pkg in plugins/*/web/package.json; do
+    [ -f "$pkg" ] || continue
+    npm ci --prefix "$(dirname "$pkg")" --ignore-scripts --omit=peer --no-audit --no-fund
+  done
+)
+python scripts/extra_ci.py build --core ../core --synth "$out/synth" \
+  --bare "$out/release.git" --plan "$out/plan.json"
+git -C "$out/release.git" show index:index.json
+git -C "$out/release.git" ls-tree -r release/conversation
+```
 
-(cd "$work/synth" && uv venv && uv pip install -r requirements-dev.txt -e sdk/python && npm ci --ignore-scripts)
-source "$work/synth/.venv/bin/activate"
+`$out/release.git` 就是本地源，使用其绝对路径或 `file://` URL；不传 `--remote` 不访问远端分支。`build` 执行本仓 `npm run build`，用 `scripts/release_package.py` 将源码快照与当次产物合包，检查清单、包组、吸收身份及依赖图，生成裸仓库和计划，不代表通过全部 CI。`session_reference` 已合入 `conversation`，不单独发布。
 
-# 2. 在合成树中构建各插件 release/* 分支与 index.json
-python scripts/extra_ci.py build --core "$work/core" --synth "$work/synth" --bare "$work/release.git" --plan "$work/plan.json"
-git -C "$work/release.git" ls-tree -r release/watch
+用 `verify --scope web` 替换上面的 `build` 可同时跑前端合同与性能基线。其余 `verify --scope static|lint|test` 使用同样的 `--core`、`--synth`，不需要 `--bare` 和 `--plan`。Python 依赖安装、迁移检查、冷导入、Web 体积、Web 模块加载和 Chromium 重连的完整命令见 `.github/workflows/ci.yml`。
 
-# 3. 在合成树中运行门禁与静态检查
-cd "$work/synth"
-python scripts/plugin_boundary.py check
-ruff check plugins/watch
-pyright plugins/watch
-npm run typecheck
+## 层级声明
+
+`core` / `extra` 是 import 方向的约束，不是发布归属。固定门禁的 `plugin_boundary.toml` 已登记的层级沿用原声明；其他新插件以目录名加入 `extra_tiers.toml`。所有层级都在本仓发布，插件只需在 `groups.toml` 中归组一次。
+
+## 升固定的 Core 版本
+
+1. 把 `CORE_REF` 改成新的 Core 提交，提 PR；CI 会用新版本重新跑门禁和构建。
+2. 如果产物的 tree 变了，合并后对应分支会自动推进；没变就什么都不发生。
+
+## 私有评测子模块
+
+`bench/watch` 指向维护者的私有 Watch 评测仓库，在 `.gitmodules` 中默认配置了 `update = none`：
+
+- 普通 `git clone` 与 `git clone --recurse-submodules` 都会自动跳过它，不影响插件构建、安装与发布。
+- 拥有仓库权限的维护者或 Agent 如需拉取评测套件，显式执行：
+
+```bash
+git submodule update --init --checkout bench/watch
 ```

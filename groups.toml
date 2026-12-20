@@ -1,19 +1,37 @@
 # 包组：给终端选装和 `pkg install @组` 用的分类，只是元数据，不决定任何实例装什么。
 # 成员写插件 manifest 名（即 release/<名> 分支名，例如 opencode-go，不是目录名 opencode_go）。
 # 每个插件必须恰好属于一个组：新增插件忘了归组，CI 的 index 步骤会报错。
-# required = true 的组选装时不可取消（目前没有：宿主前端硬依赖的能力都在 Core 里）。
+# required = true 的组选装时不可取消；默认组合与禁用仍由部署方决定。
 # 包间硬依赖（requires）不在这里写：CI 从插件源码的 import 自动算出。
 # [packages.<名>] 声明装上后要用到的外部前置条件：docker、command:<命令名>；不满足的包照装但保持关闭。
 
+[groups.foundation]
+title = "对话与运行基础"
+description = "账本、会话、模型、工具、执行、网关和插件管理"
+members = [
+    "ledger", "ledger_invariants", "content", "content_view", "context", "turn_projection",
+    "sources", "conversation", "reply", "reply_program", "react", "prompt", "compaction",
+    "programmatic", "tools", "tool_search", "host_execution", "workloads", "managed_processes",
+    "working_directory", "shell", "files", "jobs", "models", "openai-compatible", "assets",
+    "gateway", "channels", "delivery", "delivery_policy", "akashic_sender", "plugin_update",
+    "skills", "commands", "operations", "self_cli", "chat_ops", "mcp", "codemode",
+    "runtime_inspection", "runtime_diagnostics",
+]
+
+[groups.interface]
+title = "官方界面"
+description = "工作台与聊天外壳、身份验证、引导和插件设置"
+members = ["ui", "assistant_identity", "akashic_clients", "shell-ui", "conversation-ui", "web-auth", "onboarding", "plugin_settings"]
+
 [groups.chat]
 title = "对话体验"
-description = "自动命名会话、侧栏主对话入口、项目分组、隐私打码、表情包"
-members = ["session_title", "main_session", "projects", "privacy_mask", "meme"]
+description = "自动命名会话、侧栏主对话入口、项目分组、线性图标扩展、扩展配色、隐私打码、对话截图、毛坯页侧栏手感"
+members = ["session_title", "main_session", "projects", "kubai_icons", "themes", "privacy_mask", "screenshot", "sidebar_ergonomics"]
 
 [groups.workbench]
 title = "工作台"
 description = "改动摘要、Markdown 阅读、终端"
-members = ["workspace_changes", "markdown_reader", "terminal"]
+members = ["workspace_changes", "file_viewer", "terminal"]
 
 [groups.web]
 title = "联网"
@@ -23,7 +41,7 @@ members = ["standard_web", "web_fetch_http", "web_search_exa", "web_search_searx
 [groups.delegate]
 title = "子任务"
 description = "把任务委派给子智能体、Codex 或 Claude Code"
-members = ["subagent", "subagent_codex", "subagent_claude_code", "codex_control"]
+members = ["subagent", "subagent_codex", "subagent_claude_code"]
 
 [groups.schedule]
 title = "定时与提醒"
@@ -37,7 +55,7 @@ members = ["goal"]
 
 [groups.watch]
 title = "值班"
-description = "主动关注并在需要时提醒你"
+description = "主动关注并在需要时提醒你（默认关闭，找不到低价或免费 token 时不建议开启）"
 members = ["watch", "userinformation"]
 
 [groups.feed]
@@ -47,8 +65,8 @@ members = ["feed"]
 
 [groups.memory]
 title = "记忆"
-description = "Markdown 记忆、Akasha 语义记忆与历史原话查证"
-members = ["markdown_memory", "akasha", "history_lookup"]
+description = "Markdown 记忆与 Akasha 语义记忆"
+members = ["markdown_memory", "akasha"]
 
 [groups.senses]
 title = "看图与浏览器"
@@ -62,18 +80,23 @@ members = ["codex", "gemini", "opencode-go"]
 
 [groups.channels]
 title = "通道"
-description = "Telegram 收发"
-members = ["telegram_sender", "telegram_channel"]
+description = "Telegram、微信（iLink）、QQ 官方机器人收发"
+members = ["telegram_sender", "telegram_channel", "weixin_sender", "weixin_channel", "qq_sender", "qq_channel"]
 
 [groups.mobile]
 title = "手机端侧"
 description = "后台虚拟屏操控手机、事件订阅与看屏唤起"
-members = ["phone-use", "phone-assist", "mobile_pwa"]
+members = ["phone-use", "phone-assist"]
 
 [groups.advanced]
 title = "开发者"
-description = "设计画布、可视化、稳定视图"
-members = ["design", "visuals", "stable_view", "code_review"]
+description = "设计画布、可视化、稳定视图、多机器 Herdr 空间"
+members = ["design", "visuals", "stable_view", "herdr"]
+
+[groups.personal]
+title = "个人扩展"
+description = "三层默认记忆、历史原文检索、表情包、代码审查图谱、Codex 控制与移动 PWA"
+members = ["default_memory", "history_lookup", "meme", "code_review", "codex_control", "mobile_pwa"]
 
 [packages.computer]
 needs = ["docker"]

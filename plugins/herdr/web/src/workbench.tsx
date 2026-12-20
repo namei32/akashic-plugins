@@ -1,0 +1,676 @@
+import type { HerdrApi } from "./api";
+import {
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import type { HerdrMachineMeta, HerdrProjectMeta, HerdrSessionMeta } from "./types";
+import {
+  closeWorkbenchTab,
+  isTerminalTabId,
+  moveWorkbenchTab,
+  openWorkbenchFile,
+  openWorkbenchLaunch,
+  openWorkbenchTool,
+  toggleWorkbenchSplit,
+  type CoreWorkbenchTabId,
+  type WorkbenchLayout,
+  type WorkbenchTabId,
+} from "./workbench-layout";
+import { useWorkbenchSplitter } from "@akashic/plugin-kit/workbench-splitter";
+import { DESIGN_RETRY_MS, DesignTabIcon, DesignTabPanel, herdrDesignSessionId, type DesignLiveEvent, type QueuedDesignEvent } from "./workbench-design";
+import { FileDocIcon, FilesTabIcon, FilesTabPanel } from "./workbench-files";
+import { GitTabIcon, GitTabPanel } from "./workbench-git";
+import { TerminalTabIcon, TerminalTabPanel } from "./workbench-terminal";
+import { WorkspaceFileView, parseFileTabSpec } from "./workbench-preview";
+import { basename } from "./workbench-file-utils";
+
+const MIN_PANEL_WIDTH = 360;
+const MIN_CHAT_WIDTH = 420;
+const DEFAULT_WIDTH_RATIO = 0.42;
+
+// Codex 20×20 右栏图标：与 Akashic conversation_ui 顶栏工作台开关逐像素一致。
+export const WORKBENCH_TOGGLE_SVG =
+  '<svg viewBox="0 0 20 20" fill="none" data-icon="fill" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M5.5 2.877C3.476 2.877 1.835 4.518 1.835 6.542V13.459C1.835 15.483 3.476 17.124 5.5 17.124H14.5C16.524 17.124 18.165 15.483 18.165 13.459V6.542C18.165 4.518 16.524 2.877 14.5 2.877H5.5ZM11.835 15.794H5.5C4.21 15.794 3.165 14.748 3.165 13.459V6.542C3.165 5.252 4.21 4.207 5.5 4.207H11.835V15.794ZM14.5 4.207C15.79 4.207 16.835 5.252 16.835 6.542V13.459C16.835 14.748 15.79 15.794 14.5 15.794H13.165V4.207H14.5Z" fill="currentColor"/></svg>';
+
+export interface HerdrWorkbenchProps {
+  api: HerdrApi;
+  workspaceRef: RefObject<HTMLDivElement | null>;
+  machine: HerdrMachineMeta;
+  project: HerdrProjectMeta;
+  session: HerdrSessionMeta;
+  layout: WorkbenchLayout;
+  onChangeLayout: (next: WorkbenchLayout) => void;
+  visualsEnabled?: boolean;
+  designEnabled?: boolean;
+  onRevealDesign?: (turnKey: string) => void;
+  focusFile?: string | null;
+  focusDiffFile?: string | null;
+  onClearFocusFile?: () => void;
+  onClearFocusDiffFile?: () => void;
+  onOpenImage: (url: string, revokeOnClose?: boolean) => void;
+  onFleetChanged: () => void;
+  onSendRef?: (refText: string) => void;
+  onNarrowChange?: (narrow: boolean) => void;
+}
+
+export function HerdrWorkbench({
+  api,
+  workspaceRef,
+  machine,
+  project,
+  session,
+  layout,
+  onChangeLayout,
+  visualsEnabled = true,
+  designEnabled = true,
+  onRevealDesign,
+  focusFile,
+  focusDiffFile,
+  onClearFocusFile,
+  onClearFocusDiffFile,
+  onOpenImage,
+  onFleetChanged,
+  onSendRef,
+  onNarrowChange,
+}: HerdrWorkbenchProps) {
+  const panelRef = useRef<HTMLElement>(null);
+  const splitterRef = useRef<HTMLDivElement>(null);
+  const dividerRef = useRef<HTMLDivElement>(null);
+  const [panelWidthPx, setPanelWidthPx] = useState(520);
+  const [upperRatio, setUpperRatio] = useState(50);
+  const [dividing, setDividing] = useState(false);
+  const [dragTab, setDragTab] = useState<{ fromGroup: 0 | 1; tabId: WorkbenchTabId } | null>(null);
+  const [dropHint, setDropHint] = useState<{ group: 0 | 1; tabId: WorkbenchTabId; after: boolean } | null>(null);
+
+  // 优先使用稳定的项目工作区根，避免前台进程切换目录导致工作台根漂移
+  const cwd = project.cwd || session.cwd;
+
+  // 复用 共享 人体工学分隔条：磁吸势阱 + Apple 橡皮筋 + 甩手弹簧收起，共享工作台宽度偏好
+  const splitter = useWorkbenchSplitter({
+    workspaceRef,
+    panelRef,
+    splitterRef,
+    cssVarName: "--herdr-tools-width",
+    minPanelPx: MIN_PANEL_WIDTH,
+    minChatPx: MIN_CHAT_WIDTH,
+    defaultRatio: DEFAULT_WIDTH_RATIO,
+    disabled: layout.maximized,
+    onCollapse: () => onChangeLayout({ ...layout, open: false, maximized: false }),
+  });
+
+  // 按实际宿主宽度与 ≤68rem 视口断点同步计算覆层态，确保 CSS 覆层与审批快捷键禁用条件完全一致
+  useEffect(() => {
+    const host = workspaceRef.current;
+    if (!host) return;
+    const mql = window.matchMedia("(max-width: 68rem)");
+    const syncHostWidth = () => {
+      const hostW = host.getBoundingClientRect().width;
+      if (!Number.isFinite(hostW) || hostW <= 0) return;
+      const narrow = mql.matches || hostW < MIN_CHAT_WIDTH + MIN_PANEL_WIDTH + 1;
+      host.classList.toggle("is-tools-narrow", narrow);
+      onNarrowChange?.(narrow);
+      if (!narrow) {
+        splitter.applyInitialWidth(host);
+      }
+    };
+    syncHostWidth();
+    const ro = new ResizeObserver(syncHostWidth);
+    ro.observe(host);
+    mql.addEventListener("change", syncHostWidth);
+    return () => {
+      ro.disconnect();
+      mql.removeEventListener("change", syncHostWidth);
+      host.classList.remove("is-tools-narrow");
+    };
+  }, [workspaceRef, onNarrowChange, splitter.applyInitialWidth]);
+
+  // 观测面板实际宽度决定文件视图双栏/单栏
+  useEffect(() => {
+    const el = panelRef.current;
+    if (!el || !layout.open) return;
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect.width;
+      if (w && Number.isFinite(w)) setPanelWidthPx(w);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [layout.open]);
+
+  // Esc 在铺满态时还原分栏（与 Akashic conversation_ui 一致）
+  useEffect(() => {
+    if (!layout.open) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape" || ev.defaultPrevented) return;
+      if (layout.maximized) {
+        ev.preventDefault();
+        onChangeLayout({ ...layout, maximized: false });
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [layout, onChangeLayout]);
+
+  const pinFileTab = useCallback(
+    (relPath: string) => {
+      onChangeLayout(openWorkbenchFile(layout, relPath));
+    },
+    [layout, onChangeLayout],
+  );
+
+  const openFileFromGit = useCallback(
+    (relPath: string, commit = "") => {
+      pinFileTab(commit ? `${relPath}@${commit}` : relPath);
+    },
+    [pinFileTab],
+  );
+
+  const designSession = useMemo(
+    () => herdrDesignSessionId(machine.id, session.pane_id),
+    [machine.id, session.pane_id],
+  );
+  const [designLiveEvents, setDesignLiveEvents] = useState<QueuedDesignEvent[]>([]);
+  const designSeqRef = useRef(0);
+  const revealDesignRef = useRef(onRevealDesign);
+  useEffect(() => {
+    revealDesignRef.current = onRevealDesign;
+  }, [onRevealDesign]);
+
+  // 工作台收起时同样保持轻量 Design live WS 连接：有序排队事件，Agent 一调用 design_* 立即展开右侧「设计」标签。
+  useEffect(() => {
+    if (!designEnabled || !designSession) return;
+    let disposed = false;
+    let ws: WebSocket | null = null;
+    let retryTimer = 0;
+
+    const pushEvent = (event: DesignLiveEvent) => {
+      designSeqRef.current += 1;
+      const entry: QueuedDesignEvent = { seq: designSeqRef.current, event };
+      setDesignLiveEvents((prev) => [...prev.slice(-31), entry]);
+    };
+
+    const connect = () => {
+      if (disposed) return;
+      try {
+        ws = new WebSocket(api.designLiveWsUrl(designSession));
+      } catch {
+        return;
+      }
+      const cur = ws;
+      cur.addEventListener("open", () => {
+        if (disposed || ws !== cur) return;
+        pushEvent({ type: "resync" });
+      });
+      cur.addEventListener("message", (event) => {
+        if (disposed || ws !== cur) return;
+        try {
+          const msg = JSON.parse(String(event.data)) as DesignLiveEvent;
+          if (msg.type === "agent") {
+            revealDesignRef.current?.(`design:${msg.turn}`);
+          }
+          pushEvent(msg);
+        } catch {
+          // 忽略坏消息
+        }
+      });
+      cur.addEventListener("close", () => {
+        if (disposed || ws !== cur) return;
+        ws = null;
+        retryTimer = window.setTimeout(connect, DESIGN_RETRY_MS);
+      });
+    };
+
+    connect();
+    return () => {
+      disposed = true;
+      window.clearTimeout(retryTimer);
+      ws?.close();
+      ws = null;
+    };
+  }, [api, designEnabled, designSession]);
+
+  const handlePublishToDesign = useCallback(
+    async (relPath: string, title?: string) => {
+      await api.publishHtmlToDesign(machine.id, session.pane_id, cwd, relPath, title);
+      onChangeLayout(openWorkbenchTool(layout, "design"));
+    },
+    [api, cwd, layout, machine.id, onChangeLayout, session.pane_id],
+  );
+
+  // 上下分屏水平分隔条（20%–80% 拖动与双击复位 50%，对齐 Akashic connectDivider）
+  const onDividerPointerDown = (ev: ReactPointerEvent<HTMLDivElement>) => {
+    if (!ev.isPrimary || ev.button !== 0) return;
+    const panel = panelRef.current;
+    const divider = dividerRef.current;
+    if (!panel || !divider) return;
+    ev.preventDefault();
+    try { divider.setPointerCapture(ev.pointerId); } catch { /* ignore */ }
+    setDividing(true);
+    const pid = ev.pointerId;
+    const onMove = (mEv: PointerEvent) => {
+      if (mEv.pointerId !== pid) return;
+      const box = panel.getBoundingClientRect();
+      if (box.height <= 0) return;
+      const pct = Math.min(80, Math.max(20, ((mEv.clientY - box.top) / box.height) * 100));
+      setUpperRatio(pct);
+    };
+    const onUp = (uEv: PointerEvent) => {
+      if (uEv.pointerId !== pid) return;
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      if (divider.hasPointerCapture(pid)) divider.releasePointerCapture(pid);
+      setDividing(false);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  };
+
+  if (!layout.open) return null;
+
+  const wide = panelWidthPx >= 640;
+  const split = layout.groups.length > 1;
+  const allOpenTabs = layout.groups.flatMap((g) => g.tabs);
+  const terminalCount = allOpenTabs.filter(isTerminalTabId).length;
+
+  const describeTab = (tabId: WorkbenchTabId): { label: string; title: string; icon: ReactNode } => {
+    if (tabId === "launch") {
+      return {
+        label: "新标签页",
+        title: "新标签页",
+        icon: (
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true">
+            <path d="M12 5v14M5 12h14" />
+          </svg>
+        ),
+      };
+    }
+    if (tabId === "files") return { label: "文件", title: "工作区文件", icon: <FilesTabIcon /> };
+    if (tabId === "git") return { label: "改动", title: "Git 改动", icon: <GitTabIcon /> };
+    if (tabId === "design") return { label: "设计", title: "设计画布", icon: <DesignTabIcon /> };
+    if (isTerminalTabId(tabId)) {
+      const suffix = tabId === "terminal" ? "" : ` ${tabId.slice("terminal:".length)}`;
+      return { label: `终端${suffix}`, title: `交互式终端${suffix}`, icon: <TerminalTabIcon /> };
+    }
+    const spec = tabId.slice(5);
+    const parsed = parseFileTabSpec(spec);
+    const base = basename(parsed.relPath);
+    return {
+      label: parsed.commit ? `${base}@${parsed.commit.slice(0, 7)}` : base,
+      title: parsed.commit ? `${parsed.relPath} @ ${parsed.commit}` : parsed.relPath,
+      icon: <FileDocIcon name={base} />,
+    };
+  };
+
+  const launchTools: { id: CoreWorkbenchTabId; label: string; state: string; icon: ReactNode; disabled?: boolean }[] = [
+    {
+      id: "files",
+      label: "文件",
+      state: allOpenTabs.includes("files") ? "已打开 · 点击切过去" : "浏览本机 / SSH 工作区文件与 HTML 预览",
+      icon: <FilesTabIcon />,
+    },
+    {
+      id: "git",
+      label: "改动",
+      state: allOpenTabs.includes("git") ? "已打开 · 点击切过去" : "查看当前工作区 Git 状态与代码 Diff",
+      icon: <GitTabIcon />,
+    },
+    {
+      id: "terminal",
+      label: "终端",
+      state: terminalCount > 0 ? `已开 ${terminalCount} 个 · 点击新建独立终端` : "交互式 ANSI Shell（支持多开）",
+      icon: <TerminalTabIcon />,
+    },
+    {
+      id: "design",
+      label: "设计",
+      state: !designEnabled
+        ? "未启用设计插件"
+        : allOpenTabs.includes("design")
+          ? "已打开 · 点击切过去"
+          : "open-pencil 设计画布与网页原型预览",
+      icon: <DesignTabIcon />,
+      disabled: !designEnabled,
+    },
+  ];
+
+  const renderPanelContent = (tabId: WorkbenchTabId, active: boolean, groupIdx: 0 | 1) => {
+    if (tabId === "launch") {
+      return (
+        <div className="herdr-tools-launch">
+          <h2 className="herdr-tools-launch-heading">工具</h2>
+          <div className="herdr-tools-launch-tools">
+            {launchTools.map((tool) => (
+              <button
+                key={tool.id}
+                type="button"
+                className="herdr-tools-launch-tool"
+                aria-disabled={tool.disabled || undefined}
+                onClick={() => {
+                  if (tool.disabled) return;
+                  onChangeLayout(
+                    openWorkbenchTool(layout, tool.id, {
+                      groupIndex: groupIdx,
+                      replaceLaunch: true,
+                      newInstance: tool.id === "terminal",
+                    }),
+                  );
+                }}
+              >
+                {tool.icon}
+                <span className="herdr-tools-launch-name">{tool.label}</span>
+                <span className="herdr-tools-launch-state">{tool.state}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      );
+    }
+    if (tabId === "files") {
+      return (
+        <FilesTabPanel
+          api={api}
+          machine={machine}
+          cwd={cwd}
+          wide={wide}
+          visualsEnabled={visualsEnabled}
+          designEnabled={designEnabled}
+          onPublishToDesign={handlePublishToDesign}
+          initialFile={focusFile}
+          onClearInitialFile={onClearFocusFile}
+          onPinFileTab={pinFileTab}
+          onOpenImage={onOpenImage}
+          onSendRef={onSendRef}
+        />
+      );
+    }
+    if (tabId === "git") {
+      return (
+        <GitTabPanel
+          api={api}
+          machine={machine}
+          cwd={cwd}
+          active={active}
+          initialFile={focusDiffFile}
+          onClearInitialFile={onClearFocusDiffFile}
+          onOpenInFiles={openFileFromGit}
+        />
+      );
+    }
+    if (isTerminalTabId(tabId)) {
+      return (
+        <TerminalTabPanel
+          api={api}
+          machine={machine}
+          project={project}
+          session={session}
+          active={active}
+          onFleetChanged={onFleetChanged}
+        />
+      );
+    }
+    if (tabId === "design") {
+      return (
+        <DesignTabPanel
+          api={api}
+          designSession={designSession}
+          active={active}
+          enabled={designEnabled}
+          liveEvents={designLiveEvents}
+        />
+      );
+    }
+    const spec = tabId.slice(5);
+    const parsed = parseFileTabSpec(spec);
+    return (
+      <WorkspaceFileView
+        api={api}
+        machineId={machine.id}
+        cwd={cwd}
+        relPath={parsed.relPath}
+        commit={parsed.commit}
+        visualsEnabled={visualsEnabled}
+        designEnabled={designEnabled}
+        onPublishToDesign={handlePublishToDesign}
+        onOpenImage={onOpenImage}
+        onSendRef={onSendRef}
+      />
+    );
+  };
+
+  return (
+    <>
+      <div
+        ref={splitterRef}
+        className="herdr-tools-splitter"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="调整工作台宽度"
+        tabIndex={0}
+        onPointerDown={splitter.onPointerDown}
+        onDoubleClick={splitter.onDoubleClick}
+        onKeyDown={splitter.onKeyDown}
+      />
+
+      <aside
+        ref={panelRef}
+        className={`herdr-tools${split ? " is-split" : ""}${dividing ? " is-dividing" : ""}`}
+        style={split ? ({ "--herdr-tools-upper": `${upperRatio}%` } as CSSProperties) : undefined}
+        aria-label="多机器工作台"
+      >
+        {layout.groups.map((group, rawIdx) => {
+          const groupIdx = (rawIdx === 1 ? 1 : 0) as 0 | 1;
+          const isFocused = split && layout.focus === groupIdx;
+          return (
+            <div
+              key={`grp-${groupIdx}`}
+              className={`herdr-tools-group${isFocused ? " is-focused" : ""}`}
+              onPointerDown={() => {
+                if (split && layout.focus !== groupIdx) onChangeLayout({ ...layout, focus: groupIdx });
+              }}
+            >
+              <header className="herdr-tools-bar">
+                <div
+                  className="herdr-tools-tabs"
+                  role="tablist"
+                  aria-label={groupIdx === 0 ? "工作台标签" : "下方工作台标签"}
+                  onDragOver={(ev) => {
+                    if (!dragTab) return;
+                    ev.preventDefault();
+                    ev.dataTransfer.dropEffect = "move";
+                  }}
+                  onDrop={(ev) => {
+                    if (!dragTab) return;
+                    ev.preventDefault();
+                    if (dropHint && dropHint.group === groupIdx) {
+                      const idx = group.tabs.indexOf(dropHint.tabId);
+                      const beforeId = dropHint.after ? (group.tabs[idx + 1] ?? null) : dropHint.tabId;
+                      onChangeLayout(moveWorkbenchTab(layout, dragTab.fromGroup, dragTab.tabId, groupIdx, beforeId));
+                    } else {
+                      onChangeLayout(moveWorkbenchTab(layout, dragTab.fromGroup, dragTab.tabId, groupIdx, null));
+                    }
+                    setDragTab(null);
+                    setDropHint(null);
+                  }}
+                >
+                  {group.tabs.map((tabId) => {
+                    const isActive = group.activeTab === tabId;
+                    const meta = describeTab(tabId);
+                    const isDrop = dropHint?.group === groupIdx && dropHint.tabId === tabId;
+                    return (
+                      <div
+                        key={tabId}
+                        draggable
+                        className={`herdr-tools-tab-item${isActive ? " is-active" : ""}${isDrop ? " is-drop-target" : ""}${isDrop && dropHint?.after ? " is-drop-after" : ""}`}
+                        onDragStart={(ev) => {
+                          setDragTab({ fromGroup: groupIdx, tabId });
+                          ev.dataTransfer.effectAllowed = "move";
+                          ev.dataTransfer.setData("text/plain", tabId);
+                        }}
+                        onDragEnd={() => {
+                          setDragTab(null);
+                          setDropHint(null);
+                        }}
+                        onDragOver={(ev) => {
+                          if (!dragTab || (dragTab.fromGroup === groupIdx && dragTab.tabId === tabId)) return;
+                          ev.preventDefault();
+                          ev.stopPropagation();
+                          const rect = ev.currentTarget.getBoundingClientRect();
+                          const after = ev.clientX >= rect.left + rect.width / 2;
+                          setDropHint((prev) =>
+                            prev && prev.group === groupIdx && prev.tabId === tabId && prev.after === after
+                              ? prev
+                              : { group: groupIdx, tabId, after },
+                          );
+                        }}
+                        onAuxClick={(ev) => {
+                          if (ev.button === 1) {
+                            ev.preventDefault();
+                            onChangeLayout(closeWorkbenchTab(layout, groupIdx, tabId));
+                          }
+                        }}
+                      >
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={isActive}
+                          className="herdr-tools-tab"
+                          title={meta.title}
+                          onClick={() => {
+                            const nextGroups = layout.groups.map((g, gi) =>
+                              gi === groupIdx ? { ...g, activeTab: tabId } : g,
+                            );
+                            onChangeLayout({ ...layout, focus: groupIdx, groups: nextGroups });
+                          }}
+                        >
+                          {meta.icon}
+                          <span className="herdr-tools-tab-label">{meta.label}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="herdr-tools-tab-close"
+                          tabIndex={-1}
+                          title={`关闭 ${meta.label}`}
+                          aria-label={`关闭 ${meta.label}`}
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            onChangeLayout(closeWorkbenchTab(layout, groupIdx, tabId));
+                          }}
+                        >
+                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+                            <path d="M18 6 6 18M6 6l12 12" />
+                          </svg>
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <button
+                  type="button"
+                  className="herdr-tools-button herdr-tools-new"
+                  title="新标签页"
+                  aria-label="新标签页"
+                  onClick={() => onChangeLayout(openWorkbenchLaunch(layout, groupIdx))}
+                >
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" aria-hidden="true">
+                    <path d="M12 5v14M5 12h14" />
+                  </svg>
+                </button>
+
+                {groupIdx === 0 ? (
+                  <div className="herdr-tools-end">
+                    <button
+                      type="button"
+                      className="herdr-tools-button"
+                      title={split ? "取消上下分屏" : "上下分屏"}
+                      aria-label={split ? "取消上下分屏" : "上下分屏"}
+                      aria-pressed={split}
+                      onClick={() => onChangeLayout(toggleWorkbenchSplit(layout))}
+                    >
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <rect x="3" y="4" width="18" height="16" rx="2" />
+                        <path d="M3 12h18" />
+                      </svg>
+                    </button>
+                    <button
+                      type="button"
+                      className="herdr-tools-button herdr-tools-maximize"
+                      title={layout.maximized ? "还原分栏 (Esc)" : "铺满工作台"}
+                      aria-label={layout.maximized ? "还原分栏" : "铺满工作台"}
+                      aria-pressed={layout.maximized}
+                      onClick={() => onChangeLayout({ ...layout, maximized: !layout.maximized })}
+                    >
+                      {layout.maximized ? (
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M14 10h6M14 10V4M10 14H4M10 14v6M14 10l6-6M10 14l-6 6" />
+                        </svg>
+                      ) : (
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M15 4h5v5M9 20H4v-5M20 4l-6 6M4 20l6-6" />
+                        </svg>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      className="herdr-tools-button"
+                      title="收起工作台"
+                      aria-label="收起工作台"
+                      onClick={() => onChangeLayout({ ...layout, open: false, maximized: false })}
+                    >
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" aria-hidden="true">
+                        <path d="M18 6 6 18M6 6l12 12" />
+                      </svg>
+                    </button>
+                  </div>
+                ) : null}
+              </header>
+
+              <div className="herdr-tools-content">
+                {group.tabs.map((tabId) => {
+                  const active = layout.open && group.activeTab === tabId;
+                  return (
+                    <div key={`${groupIdx}:${tabId}`} className="herdr-tool-panel" hidden={!active}>
+                      {renderPanelContent(tabId, active, groupIdx)}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {split && groupIdx === 0 ? (
+                <div
+                  ref={dividerRef}
+                  className="herdr-tools-divider"
+                  role="separator"
+                  aria-orientation="horizontal"
+                  aria-label="调整上下分屏高度"
+                  aria-valuenow={Math.round(upperRatio)}
+                  tabIndex={0}
+                  title="拖动调整上下高度，双击恢复一半"
+                  onPointerDown={onDividerPointerDown}
+                  onDoubleClick={() => setUpperRatio(50)}
+                  onKeyDown={(ev) => {
+                    if (ev.key === "ArrowUp") {
+                      ev.preventDefault();
+                      setUpperRatio((v) => Math.max(20, v - 5));
+                    } else if (ev.key === "ArrowDown") {
+                      ev.preventDefault();
+                      setUpperRatio((v) => Math.min(80, v + 5));
+                    }
+                  }}
+                />
+              ) : null}
+            </div>
+          );
+        })}
+      </aside>
+    </>
+  );
+}

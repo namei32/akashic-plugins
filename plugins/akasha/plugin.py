@@ -68,6 +68,7 @@ from .application.cycle import MemoryCycle
 from .infrastructure.consumption import Consumption, load_message_nodes, load_message_sessions
 from .inspector import RecallInspector
 from .interest import SEMANTIC_INTEREST, Embed, SemanticInterest
+from .operations import register_operations
 from .learning import AKASHA_LEARNING, Learning, LearningConfig
 from .recall_tool import FetchArguments, FetchTool, RecallArguments, RecallTool, check_fetch, check_recall
 from .recalls import RecallRecords, RecallRecordsRead
@@ -348,8 +349,14 @@ async def run(ctx: Context, interest: Interest) -> None:
     async def register_plugin_ui(child: Context) -> None:
         # UI provider 在事件循环持有调用作用域，线程回调不能再次进入 entrypoint。
         _ = await child.require(UI_SLOTS).register_plugin_ui(
-            child, PluginUiDefinition(module="message_ui.js", stylesheet="message_ui.css",
-                                    slots=("turn.before_reasoning", "scope.fields", "scope.badge")), query=query,
+            child,
+            PluginUiDefinition(
+                module="message_ui.js",
+                stylesheet="message_ui.css",
+                slots=("turn.before_reasoning", "scope.fields", "scope.badge", "scope.meta"),
+                client_kernel=True,
+            ),
+            query=query,
         )
     _ = await ctx.inject((UI_SLOTS, AKASHA_RECORDS_VIEW), register_plugin_ui, name="plugin-ui")
 
@@ -705,6 +712,8 @@ async def run(ctx: Context, interest: Interest) -> None:
     async def run_rebuild() -> CommandResult:
         """操作者显式确认后全量重建。"""
         return CommandResult("success", "Akasha 重建完成：" + await rebuild_now())
+
+    await register_operations(ctx, query=query, policies=policies, reindex=run_rebuild)
 
     def _note_replay(payload: Mapping[str, object]) -> None:
         """把重放状态写进 memory root；这是安装期唯一稳定可读的证据面。"""
