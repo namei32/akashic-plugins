@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Akashic · 啾啾</title>
+  <link rel="manifest" href="/mobile-pwa/manifest.webmanifest" crossorigin="use-credentials">
+  <link rel="icon" type="image/png" sizes="192x192" href="/mobile-pwa/icons/avatar-39e1ec2c/192.png">
+  <link rel="icon" type="image/png" sizes="512x512" href="/mobile-pwa/icons/avatar-39e1ec2c/512.png">
+  <link rel="apple-touch-icon" sizes="192x192" href="/mobile-pwa/icons/avatar-39e1ec2c/192.png">
+  <link rel="stylesheet" href="/mobile-pwa/install.css">
+  <script src="/mobile-pwa/install.js" defer></script>
+</head>
+<body class="mobile-pwa-install-root">
+  <main class="mobile-pwa-install-content">
+    <img class="mobile-pwa-install-avatar" src="/mobile-pwa/icons/avatar-39e1ec2c/192.png" width="120" height="120" alt="奶油底色的啾啾小头像">
+    <h1>把啾啾放到桌面</h1>
+    <p>这是图标兼容安装页。PNG 网站图标、触屏图标和安装清单直接写在原始页面里，不需要等待聊天插件加载。</p>
+    <p><a class="mobile-pwa-install-action" href="/chat/">进入聊天</a> <a class="mobile-pwa-install-action" href="#install-help">查看安装说明</a></p>
+    <p id="mobile-pwa-install-status" role="status" aria-live="polite">手机桌面是否采用小头像，仍要以浏览器的实际结果为准。</p>
+    <button class="mobile-pwa-install-action" id="mobile-pwa-install-button" type="button" hidden>安装到桌面</button>
+    <section id="install-help" aria-labelledby="mobile-pwa-help-title">
+      <h2 id="mobile-pwa-help-title">从这个页面添加</h2>
+      <p>先确认上方显示的是小头像，再打开手机浏览器菜单，选择“添加到桌面”或“安装应用”。若有图标预览，先看预览是否正确。</p>
+      <p>支持安装清单的浏览器会按清单打开原来的聊天页；如果浏览器只创建普通快捷方式，点击桌面图标可能先打开本页，再点“进入聊天”。本页不会自动跳转，避免浏览器还未读取图标就离开。</p>
+      <p>这只补齐图标读取方式，不保证每个浏览器都会采用指定图标。不需要清除浏览器数据、退出登录或更改权限。</p>
+      <p>聊天仍需要服务器在线和手机能连接到它。本页不申请设备权限，不注册 Service Worker，不缓存聊天或账号数据。</p>
+    </section>
+  </main>
+</body>
+</html>

@@ -17,6 +17,8 @@ from plugins.models.contract import ContextModel
 MaterialKind = Literal["context", "recall", "profile"]
 MaterialData = Mapping[str, object]
 SummaryData = Mapping[str, object]
+# 互斥角色标记：同时启用多个 embedding 记忆插件（如 akasha 与 default_memory）时在 Core provide 唯一性检查处拦截。
+EMBEDDING_MEMORY_PLUGIN = ServiceKey[object]("plugin.claim.embedding_memory")
 ReductionStatus = Callable[[str, bool], Awaitable[None]]
 # 回调第二个参数声明诊断是否随本次 Output 保留；False 只更新临时进度。
 Prepare = Callable[[tuple[Message, ...], str], Awaitable[MaterialData]]

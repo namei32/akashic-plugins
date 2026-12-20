@@ -1,0 +1,66 @@
+.mobile-pwa-install-root {
+  --ak-paper-canvas: #f6f3eb;
+  --ak-ink-primary: #1c1f25;
+  --ak-ink-secondary: #4b4b48;
+  --ak-rule-default: #b8b7b1;
+  --ak-rule-focus: #354462;
+  --ak-type-reading: "Source Serif 4", "Noto Serif SC", "Songti SC", Georgia, serif;
+  --mobile-pwa-body-size: 1rem;
+  --mobile-pwa-heading-size: 1.5rem;
+  --mobile-pwa-subheading-size: 1.15rem;
+  color-scheme: light;
+  margin: 0;
+  background: var(--ak-paper-canvas);
+  color: var(--ak-ink-primary);
+  font-family: var(--ak-type-reading);
+  font-size: var(--mobile-pwa-body-size);
+  line-height: 1.65;
+}
+@media (prefers-color-scheme: dark) {
+  :not([data-theme="light"]) .mobile-pwa-install-root {
+    color-scheme: dark;
+    --ak-paper-canvas: #1c1f25;
+    --ak-ink-primary: #f4f1eb;
+    --ak-ink-secondary: #d0cdc7;
+    --ak-rule-default: #777972;
+    --ak-rule-focus: #c0cde8;
+  }
+}
+[data-theme="dark"] .mobile-pwa-install-root {
+  color-scheme: dark;
+  --ak-paper-canvas: #1c1f25;
+  --ak-ink-primary: #f4f1eb;
+  --ak-ink-secondary: #d0cdc7;
+  --ak-rule-default: #777972;
+  --ak-rule-focus: #c0cde8;
+}
+.mobile-pwa-install-content {
+  box-sizing: border-box;
+  max-width: 42rem;
+  margin-inline: auto;
+  padding: max(1.5rem, env(safe-area-inset-top, 0px)) max(1rem, env(safe-area-inset-right, 0px)) max(2rem, env(safe-area-inset-bottom, 0px)) max(1rem, env(safe-area-inset-left, 0px));
+  overflow-wrap: anywhere;
+}
+.mobile-pwa-install-avatar { display: block; max-width: 100%; height: auto; }
+.mobile-pwa-install-content h1 { font-size: var(--mobile-pwa-heading-size); line-height: 1.4; }
+.mobile-pwa-install-content h2 { font-size: var(--mobile-pwa-subheading-size); line-height: 1.4; }
+.mobile-pwa-install-content p { color: var(--ak-ink-secondary); }
+.mobile-pwa-install-action {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  margin-block: .25rem;
+  max-width: 100%;
+  padding: .5rem .75rem;
+  border: 1px solid var(--ak-rule-default);
+  border-radius: .35rem;
+  color: var(--ak-ink-primary);
+  background: var(--ak-paper-canvas);
+  font: inherit;
+  cursor: pointer;
+}
+.mobile-pwa-install-action[hidden] { display: none; }
+.mobile-pwa-install-action:disabled { cursor: default; }
+.mobile-pwa-install-action:focus-visible { outline: 2px solid var(--ak-rule-focus); outline-offset: 3px; }
+.mobile-pwa-install-content section { margin-block-start: 1.5rem; padding-block-start: 1rem; border-top: 1px solid var(--ak-rule-default); }

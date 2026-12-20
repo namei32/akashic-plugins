@@ -93,6 +93,11 @@ title = "开发者"
 description = "设计画布、可视化、稳定视图、多机器 Herdr 空间"
 members = ["design", "visuals", "stable_view", "herdr"]
 
+[groups.personal]
+title = "个人扩展"
+description = "三层默认记忆、历史原文检索、表情包、代码审查图谱、Codex 控制与移动 PWA"
+members = ["default_memory", "history_lookup", "meme", "code_review", "codex_control", "mobile_pwa"]
+
 [packages.computer]
 needs = ["docker"]
 
