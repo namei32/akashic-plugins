@@ -16,4 +16,6 @@ node_modules/
 /plugins/*/message_ui.css
 !/plugins/conversation_ui/web_module.js
 !/plugins/conversation_ui/web_module.css
+!/plugins/mobile_pwa/web_module.js
+!/plugins/mobile_pwa/web_module.css
 
