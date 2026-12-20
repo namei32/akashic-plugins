@@ -24,14 +24,15 @@ async def run(ctx: Context, path: Path) -> tuple[list[str], str]:
     command = f"{RUNNERS[path.suffix]} {shlex.quote(path.name)} 2>{shlex.quote(errors.name)}"
     owner = f"watch-source:{path.stem}"
     try:
-        processes = ctx.require(PROCESSES)
-        result = await processes.exec_command(
-            ctx, owner, command=command, argv=processes.resolve_shell(None).derive_argv(command, login=False), cwd=path.parent, env={},
-            tty=False, yield_time_ms=MAX_YIELD_TIME_MS, max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS, hard_timeout_s=MAX_YIELD_TIME_MS // 1000 + 10)
-        if result.execution_id is not None:
-            _ = await processes.terminate_execution(ctx, owner, result.execution_id)
-            logger.warning("来源脚本超时已终止：脚本=%s 超时=%s 秒", path.name, MAX_YIELD_TIME_MS // 1000)
-            return [], f"超过 {MAX_YIELD_TIME_MS // 1000} 秒没有结束，已终止"
+        async with ctx.runtime_scope():
+            processes = ctx.require(PROCESSES)
+            result = await processes.exec_command(
+                ctx, owner, command=command, argv=processes.resolve_shell(None).derive_argv(command, login=False), cwd=path.parent, env={},
+                tty=False, yield_time_ms=MAX_YIELD_TIME_MS, max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS, hard_timeout_s=MAX_YIELD_TIME_MS // 1000 + 10)
+            if result.execution_id is not None:
+                _ = await processes.terminate_execution(ctx, owner, result.execution_id)
+                logger.warning("来源脚本超时已终止：脚本=%s 超时=%s 秒", path.name, MAX_YIELD_TIME_MS // 1000)
+                return [], f"超过 {MAX_YIELD_TIME_MS // 1000} 秒没有结束，已终止"
     except Exception as error:
         # 执行环境是外部进程服务：它出任何问题都只算这个来源这一轮失败，不影响值班
         logger.warning("来源脚本没能运行：脚本=%s 错误=%s", path.name, type(error).__name__)

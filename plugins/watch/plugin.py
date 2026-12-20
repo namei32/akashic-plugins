@@ -10,8 +10,7 @@ from core.common.file_io import run_file_io
 from plugins.assets.contract import INSTALLED_ASSETS
 from plugins.context.contract import MATERIALS_V4
 from plugins.host_execution.contract import PROCESSES
-from plugins.ledger.contract import Message
-from plugins.ledger.contract import MESSAGE_CATALOG
+from plugins.ledger.contract import MESSAGE_CATALOG, OWNER_STORES, Message
 from plugins.models.contract import CHAT_MODELS, MODEL_CALL_STATS, MODEL_CATALOG
 from plugins.onboarding.contract import ONBOARDING
 from plugins.plugin_settings.contract import SETTINGS_FORMS
@@ -21,6 +20,7 @@ from plugins.ui.contract import UI_SLOTS, PluginUiDefinition, PluginUiRpcInvalid
 from plugins.userinformation.contract import USER_INFORMATION
 
 from . import panel
+from .concerns import Concerns
 from .contract import WATCH_EVENTS
 from .runtime import Runtime, count_items, count_notes
 from .sessions import SessionExplorer
@@ -44,7 +44,7 @@ api_version = 3
 name = "watch"
 version = "1.25.0"
 desc = "值班（默认关闭）：便宜的模型看着事件流，只在该叫的时候叫醒主 Agent；找不到低价或免费 token 时不建议开启"
-inject = (PLUGIN_CONFIG, CHAT_MODELS, MODEL_CATALOG, MESSAGE_CATALOG, PROGRAMMATIC, PROCESSES)
+inject = (PLUGIN_CONFIG, CHAT_MODELS, MODEL_CATALOG, MESSAGE_CATALOG, OWNER_STORES, PROGRAMMATIC, PROCESSES)
 workspace_roots = ("watch",)
 
 
@@ -81,11 +81,34 @@ async def apply(ctx: Context) -> None:
     _ = await ctx.inject((INSTALLED_ASSETS,), lambda child: child.require(INSTALLED_ASSETS).register(child, "skills", "skills"),
                          name="skills")
     explorer = SessionExplorer(ctx.require(MESSAGE_CATALOG), config.target)
+    concerns: Concerns | None = None
+    if config.target:
+        def _concern_access(session_id: str) -> str:
+            if session_id == config.target:
+                return "main"
+            if session_id.startswith("programmatic:watch-"):
+                return "watch"
+            return ""
 
-    # 直接调用与查询各后台 Loop 及跨会话只读目录的工具接口（需 load_tools("watch@release") 按需加载）。
+        concerns = Concerns(
+            ctx,
+            ctx.require(OWNER_STORES).open("watch:concerns"),
+            config.target,
+            runtime.zone,
+            _concern_access,
+            active,
+            lambda _key: None,
+        )
+
+    # 直接调用与查询各后台 Loop、跨会话只读目录及持续关注的工具接口（需 load_tools("watch@release") 按需加载）。
+    async def _register_all_tools(child: Context) -> None:
+        await register_watch_tools(child, runtime, config, description=desc, explorer=explorer)
+        if concerns is not None:
+            await concerns.register(child)
+
     _ = await ctx.inject(
         (TOOLS,),
-        lambda child: register_watch_tools(child, runtime, config, description=desc, explorer=explorer),
+        _register_all_tools,
         name="tools",
     )
 
@@ -94,7 +117,12 @@ async def apply(ctx: Context) -> None:
         if not active or not snapshot or snapshot[-1].session_id != config.target:
             return {}
         notes, inbox = count_notes(runtime.root / "notes.md"), count_items(runtime.root / "inbox.md")
-        return {"reminders": ({"name": "watch", "priority": 300, "replay": False, "text": POINTER.format(notes=notes, inbox=inbox)},)}
+        text = POINTER.format(notes=notes, inbox=inbox)
+        if concerns is not None:
+            brief = await concerns.brief(datetime.now(runtime.zone), dialogue=True)
+            if brief:
+                text = f"{text}\n\n{brief}"
+        return {"reminders": ({"name": "watch", "priority": 300, "replay": False, "text": text},)}
 
     _ = await ctx.inject((MATERIALS_V4,), lambda child: child.require(MATERIALS_V4).register(
         child, name="watch", kind="context", prepare=pointer), name="pointer")

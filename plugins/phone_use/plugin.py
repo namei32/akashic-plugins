@@ -487,30 +487,40 @@ async def apply(ctx: Context) -> None:
     event_store = await run_file_io(lambda: PhoneEventStore(ctx.data_root))
     stream_pipeline = await run_file_io(lambda: StreamPipeline(ctx.data_root))
     watch_port: list[tuple[Context, WatchEvents]] = []
+    changed = asyncio.Event()
 
     async def on_events_ingested(accepted: list[StoredPhoneEvent]) -> None:
-        if not watch_port:
-            return
-        w_ctx, watch = watch_port[0]
-        for ev in accepted:
-            rule = await run_file_io(lambda rid=ev.rule_id: event_store.find_rule(rid)) if ev.rule_id else None
-            if rule is not None:
-                if not rule.actions.emit_watch:
-                    continue
-                source = rule.actions.watch_source or f"phone.{ev.adapter}"
-                is_state = rule.actions.watch_state
-            else:
-                source = f"phone.{ev.adapter}"
-                is_state = ev.adapter in ("media", "device")
-            title = ev.title or f"{ev.adapter}: {ev.package_name or ev.event_type}"
-            text = ev.summary or ev.package_name or ev.event_type
-            at = datetime.fromtimestamp(ev.ts_ms / 1000.0, event_store.tz)
-            key = f"phone:{ev.device_id}:{ev.event_id}"
+        if accepted:
+            changed.set()
+
+    async def forward(child: Context, watch: WatchEvents) -> None:
+        # Watch 子作用域持有唯一消费者。挂载先检查未确认行；空闲且无片段时不轮询。
+        retry = 1
+        while True:
+            changed.clear()
             try:
-                async with w_ctx.runtime_scope():
-                    _ = await watch.emit(source, title=title, text=text, at=at, state=is_state, key=key)
+                async with child.runtime_scope():
+                    batch = await run_file_io(event_store.prepare_watch)
+                    if batch.dropped:
+                        child.report_incident("phone-watch-policy", f"{batch.dropped} 条因订阅变化或积压超过一天取消交接，原始记录保留")
+                    if batch.items:
+                        receipts = await watch.emit_batch(batch.items)
+                        if len(receipts) != len(batch.items) or not all(receipts):
+                            raise ValueError("Watch 未返回完整的事件编号")
+                        await run_file_io(lambda: event_store.acknowledge_watch(batch.ids))
+                retry = 1
+                if batch.items:
+                    continue
             except Exception as error:
-                ctx.report_incident("phone-watch-emit", f"{source}/{key}: {error}")
+                async with child.runtime_scope():
+                    child.report_incident("phone-watch-emit", f"{type(error).__name__}，保留未确认记录，{retry} 秒后重试")
+                await asyncio.sleep(retry)
+                retry = min(retry * 2, 60)
+                continue
+            try:
+                await asyncio.wait_for(changed.wait(), timeout=batch.delay)
+            except TimeoutError:
+                pass
 
     wake_reconcile = asyncio.Event()
     pending_reconcile: dict[str, str] = {}
@@ -560,7 +570,7 @@ async def apply(ctx: Context) -> None:
         return _emit
 
     devices_tool = PhoneDevicesTool(bridge)
-    events_tool = PhoneEventsTool(event_store, stream_pipeline)
+    events_tool = PhoneEventsTool(event_store, stream_pipeline, bridge)
     pipeline_tool = PhonePipelineTool(event_store, stream_pipeline, watch_emit_getter=_get_watch_emit)
     subscribe_tool = DeviceSubscribeTool(event_store, bridge)
 
@@ -711,7 +721,8 @@ async def apply(ctx: Context) -> None:
     watch_key = WATCH_EVENTS
     if watch_key is not None:
         async def attach_watch(child: Context) -> None:
-            entry = (child, child.require(watch_key))
+            watch = child.require(watch_key)
+            entry = (child, watch)
             watch_port.append(entry)
 
             def detach() -> None:
@@ -719,6 +730,7 @@ async def apply(ctx: Context) -> None:
                     watch_port.remove(entry)
 
             _ = await child.effect(lambda: detach, label="phone-watch-port")
+            _ = await child.spawn(forward(child, watch), name="phone-watch-dispatch")
 
         _ = await ctx.inject((watch_key,), attach_watch, name="phone-watch-events")
 

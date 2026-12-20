@@ -32,6 +32,7 @@ from .events import (
     PhoneSubscriptionRule,
     QueryAdapter,
 )
+from .perception import annotate_state, project
 from .pipeline import (
     BUILTIN_DIGEST_ID,
     BUILTIN_WATCH_SESSIONS_ID,
@@ -396,6 +397,7 @@ class PhoneEventsInput(BaseModel):
         "recent_events",
         "app_sessions",
         "current_state",
+        "life_segments",
         "curated",
         "digest",
         "watch_events",
@@ -403,14 +405,15 @@ class PhoneEventsInput(BaseModel):
     ] = Field(
         default="recent_events",
         description=(
-            "recent_events（查询最近原始事件）、app_sessions（前台应用会话时长）、current_state（最近一次前台/媒体/设备状态）、"
+            "recent_events（查询最近原始事件）、app_sessions（前台应用会话时长）、current_state（最近一次前台/媒体/设备/位置状态与近5分钟联动）、"
+            "life_segments（按设备查媒体曲目、主屏使用、位置变化与设备信号，补传不是实时状态）、"
             "curated（读取已落库保存的过滤/投影事件，未过滤或未落库的新增尾部事件自动回退返回原始 event）、"
             "digest（经已启用 Filter+Adapter 实时降噪压缩后的 Agent 专用视图，附 source_event_ids 血缘）、"
             "watch_events（只读预览 Watch 宽类型事件产出，不投递）、"
             "raw_range（按 start_id/end_id 或 event_ids 回查原始流原文）"
         ),
     )
-    adapter: QueryAdapter | None = Field(default=None, description="按采集适配器过滤：notification / foreground / appops / media / device / interaction（仅归档）")
+    adapter: QueryAdapter | None = Field(default=None, description="按采集适配器过滤：notification / foreground / appops / media / device / location / interaction（仅归档）")
     package_name: str | None = Field(default=None, min_length=1, max_length=256)
     device_id: str | None = Field(default=None, min_length=1, max_length=128)
     since_hours: float = Field(default=24.0, gt=0, le=720.0)
@@ -479,9 +482,15 @@ class PhoneEventsTool:
 
     idempotent = True
 
-    def __init__(self, store: PhoneEventStore, pipeline: StreamPipeline | None = None) -> None:
+    def __init__(
+        self,
+        store: PhoneEventStore,
+        pipeline: StreamPipeline | None = None,
+        bridge: PhoneBridge | None = None,
+    ) -> None:
         self._store = store
         self._pipeline = pipeline
+        self._bridge = bridge
 
     async def prepare(
         self, arguments: Mapping[str, object], source: CallSource | None = None
@@ -605,12 +614,41 @@ class PhoneEventsTool:
                 )
 
             data = await run_file_io(_run_view)
-        else:
+        elif action == "life_segments":
+            online = None if self._bridge is None else {d.device_id for d in self._bridge.list_devices()}
             data = await run_file_io(
+                lambda: project(
+                    self._store,
+                    device_id=device_id,
+                    since_hours=since_hours,
+                    adapter=adapter,
+                    package_name=package_name,
+                    limit=limit,
+                    online=online,
+                )
+            )
+        else:
+            raw_state = await run_file_io(
                 lambda: self._store.query_current_state(
                     device_id=device_id,
                 )
             )
+            online = None if self._bridge is None else {d.device_id for d in self._bridge.list_devices()}
+            view = await run_file_io(
+                lambda: project(
+                    self._store,
+                    device_id=device_id,
+                    since_hours=since_hours,
+                    adapter=adapter,
+                    package_name=package_name,
+                    limit=1,
+                    online=online,
+                )
+            )
+            state_data = dict(raw_state)
+            annotate_state(state_data, view)
+            state_data["perception"] = view
+            data = state_data
         ok = data.get("ok", True) is not False
         return Result(
             "success" if ok else "error",

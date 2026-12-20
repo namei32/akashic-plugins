@@ -14,7 +14,10 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-AdapterKind = Literal["notification", "foreground", "appops", "media", "device"]
+from . import dispatch
+from .perception import report_origin
+
+AdapterKind = Literal["notification", "foreground", "appops", "media", "device", "location"]
 QueryAdapter = AdapterKind | Literal["interaction"]
 DeliveryKind = Literal["realtime", "batch"]
 RedactKind = Literal["full", "summary", "metadata_only"]
@@ -31,6 +34,8 @@ class RuleMatchConfig(BaseModel):
     ignore_ongoing: bool = True
     ops: list[str] | None = None
     min_duration_s: int = Field(default=0, ge=0, le=86_400)
+    min_distance_m: int = Field(default=200, ge=0, le=50_000)
+    max_accuracy_m: int = Field(default=150, ge=0, le=5_000)
 
 
 class RuleActionsConfig(BaseModel):
@@ -43,6 +48,10 @@ class RuleActionsConfig(BaseModel):
     cooldown_s: int = Field(default=0, ge=0, le=86_400)
     delivery: DeliveryKind = "batch"
     inspect_on_exit: bool = False
+    media_mode: Literal["auto", "summary", "live"] = Field(
+        default="auto",
+        description="内置媒体规则默认按片段交给 Watch；live 逐条；summary 按片段。原始记录仍可查询。",
+    )
 
 
 class PhoneSubscriptionRule(BaseModel):
@@ -187,6 +196,21 @@ def default_rules() -> list[PhoneSubscriptionRule]:
                 delivery="batch",
             ),
         ),
+        PhoneSubscriptionRule(
+            id="location-context",
+            enabled=True,
+            adapter="location",
+            package=None,
+            match=RuleMatchConfig(min_distance_m=200, max_accuracy_m=150),
+            actions=RuleActionsConfig(
+                redact="full",
+                emit_watch=True,
+                watch_source="phone.location",
+                watch_state=True,
+                cooldown_s=120,
+                delivery="batch",
+            ),
+        ),
     ]
 
 
@@ -269,6 +293,7 @@ class PhoneEventStore:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self._db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
         return conn
 
     def _init_db(self) -> None:
@@ -354,6 +379,16 @@ class PhoneEventStore:
                 )
                 """
             )
+            dispatch.install(conn)
+
+    def prepare_watch(self) -> dispatch.Dispatch:
+        rules = {r.id: r for r in self._read_rules_state()[1]}
+        with self._connect() as conn:
+            return dispatch.prepare(conn, rules, self.tz)
+
+    def acknowledge_watch(self, ids: tuple[int, ...]) -> None:
+        with self._connect() as conn:
+            conn.executemany("DELETE FROM watch_pending WHERE row_id=?", [(i,) for i in ids])
 
     def _expire_interactions(self) -> None:
         # No periodic wake-up. Only v2 records are subject to this policy.
@@ -497,6 +532,7 @@ class PhoneEventStore:
             return []
         now_ms = int(time.time() * 1000)
         accepted: list[StoredPhoneEvent] = []
+        rules = {r.id: r for r in self._read_rules_state()[1]}
         with self._connect() as conn:
             for item in raw_events:
                 event_id = str(item.get("event_id") or "").strip()[:128]
@@ -504,7 +540,12 @@ class PhoneEventStore:
                 if not event_id or not adapter:
                     continue
                 raw_ts = item.get("ts_ms")
-                ts_ms = int(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) else now_ms
+                if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and 0 < raw_ts < 253402214400000:
+                    ts_ms = int(raw_ts)
+                    known = True
+                else:
+                    ts_ms = now_ms
+                    known = False
                 event_type = str(item.get("event_type") or adapter).strip()[:64]
                 rule_id = str(item.get("rule_id") or "").strip()[:100]
                 package_name = str(item.get("package_name") or "").strip()[:256]
@@ -545,6 +586,13 @@ class PhoneEventStore:
                         )
                         receipts[event_id] = "duplicate" if same else "conflict"
                 if cur.rowcount > 0:
+                    suspect = adapter in ("foreground", "media") and report_origin(payload_dict) == "excluded"
+                    if cur.lastrowid is not None:
+                        if not known:
+                            conn.execute("INSERT INTO missing_clock VALUES (?)", (cur.lastrowid,))
+                        rule = rules.get(rule_id)
+                        if not suspect and rule and dispatch.eligible(rule, package_name, adapter, now_ms):
+                            dispatch.enqueue(conn, cur.lastrowid, rule, known)
                     accepted.append(
                         StoredPhoneEvent(
                             device_id=device_id,
@@ -559,28 +607,28 @@ class PhoneEventStore:
                             payload=payload_dict,
                         )
                     )
-                if adapter in ("foreground", "media", "device"):
-                    slot = adapter
-                    existing = conn.execute(
-                        "SELECT ts_ms FROM device_state WHERE device_id = ? AND slot = ?",
-                        (device_id, slot),
-                    ).fetchone()
-                    if existing is None or int(existing["ts_ms"]) <= ts_ms:
-                        conn.execute(
-                            """
-                            INSERT INTO device_state (
-                                device_id, slot, ts_ms, package_name, title, summary, payload_json, updated_at_ms
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                            ON CONFLICT(device_id, slot) DO UPDATE SET
-                                ts_ms=excluded.ts_ms,
-                                package_name=excluded.package_name,
-                                title=excluded.title,
-                                summary=excluded.summary,
-                                payload_json=excluded.payload_json,
-                                updated_at_ms=excluded.updated_at_ms
-                            """,
-                            (device_id, slot, ts_ms, package_name, title, summary, payload_json, now_ms),
-                        )
+                    if known and not suspect and ts_ms <= now_ms + 5000 and adapter in ("foreground", "media", "device", "location"):
+                        slot = adapter
+                        existing = conn.execute(
+                            "SELECT ts_ms FROM device_state WHERE device_id = ? AND slot = ?",
+                            (device_id, slot),
+                        ).fetchone()
+                        if existing is None or int(existing["ts_ms"]) <= ts_ms:
+                            conn.execute(
+                                """
+                                INSERT INTO device_state (
+                                    device_id, slot, ts_ms, package_name, title, summary, payload_json, updated_at_ms
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                ON CONFLICT(device_id, slot) DO UPDATE SET
+                                    ts_ms=excluded.ts_ms,
+                                    package_name=excluded.package_name,
+                                    title=excluded.title,
+                                    summary=excluded.summary,
+                                    payload_json=excluded.payload_json,
+                                    updated_at_ms=excluded.updated_at_ms
+                                """,
+                                (device_id, slot, ts_ms, package_name, title, summary, payload_json, now_ms),
+                            )
         return accepted
 
     def _iso(self, ts_ms: int) -> str:
@@ -614,7 +662,8 @@ class PhoneEventStore:
         args.append(bounded)
         sql = (
             "SELECT id, device_id, event_id, ts_ms, adapter, event_type, rule_id, "
-            "package_name, title, summary, payload_json, received_at_ms "
+            "package_name, title, summary, payload_json, received_at_ms, "
+            "NOT EXISTS(SELECT 1 FROM missing_clock WHERE row_id=events.id) AS clock_known "
             f"FROM events WHERE {' AND '.join(clauses)} "
             "ORDER BY ts_ms DESC, id DESC LIMIT ?"
         )
@@ -623,10 +672,13 @@ class PhoneEventStore:
         items = [
             {
                 "id": int(row["id"]),
+                "record_id": int(row["id"]),
                 "device_id": row["device_id"],
                 "event_id": row["event_id"],
                 "ts_ms": row["ts_ms"],
                 "received_at_ms": row["received_at_ms"],
+                "clock_known": bool(row["clock_known"]),
+                "clock_delta_ms": int(row["received_at_ms"]) - int(row["ts_ms"]),
                 "received_at_iso": self._iso(int(row["received_at_ms"])),
                 "ts_iso": self._iso(int(row["ts_ms"])),
                 "adapter": row["adapter"],

@@ -203,6 +203,45 @@ class Runtime:
         name = source.strip()[:80]
         return added[0].id if added else self._keys.get((name, key[:300])) or self.state.current[name]
 
+    async def emit_batch(self, items: Sequence[Mapping[str, object]]) -> list[str]:
+        if not items:
+            return []
+        rows: list[tuple[str, Mapping[str, object], bool]] = []
+        meta: list[tuple[str, str, bool]] = []
+        for item in items:
+            source = str(item.get("source") or "").strip()
+            title = str(item.get("title") or "")
+            text = str(item.get("text") or "")
+            if not source or not (title.strip() or text.strip()):
+                raise ValueError("事件需要来源名，以及标题或正文之一")
+            at_val = item.get("at")
+            at_str = at_val.isoformat() if isinstance(at_val, datetime) else (str(at_val) if at_val else "")
+            key = str(item.get("key") or "")
+            state = bool(item.get("state", False))
+            raw: dict[str, object] = {
+                "title": title,
+                "text": text,
+                "url": str(item.get("url") or ""),
+                "at": at_str,
+                "key": key,
+            }
+            rows.append((source, raw, state))
+            meta.append((source[:80], key[:300], state))
+        now = datetime.now(self.zone)
+        added = await self._append(rows, now)
+        by_key = {(event.source, event.key): event.id for event in added if event.key}
+        unkeyed = iter(event.id for event in added if not event.key)
+        receipts: list[str] = []
+        for name, key, state in meta:
+            if key:
+                eid = by_key.get((name, key)) or self._keys.get((name, key)) or (self.state.current.get(name) if state else None)
+            else:
+                eid = next(unkeyed, None) or (self.state.current.get(name) if state else None)
+            if not eid:
+                raise ValueError(f"未能解析事件回执：{name}")
+            receipts.append(eid)
+        return receipts
+
     # 事件落盘和读取游标在同一次保存里前进：中途崩溃最多重读一批，不会丢。
     async def _append(self, rows: Sequence[tuple[str, Mapping[str, object] | str, bool]], now: datetime, *,
                       offsets: dict[str, int] | None = None) -> list[Event]:
