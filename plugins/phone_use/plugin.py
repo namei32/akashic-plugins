@@ -395,7 +395,7 @@ class _PhoneActionTool:
 
 api_version = 3
 name = "phone-use"
-version = "0.5.1"
+version = "0.6.0"
 desc = "连接并后台操作在线的 Android 手机端侧设备（无线调试虚拟屏、多适配器低功耗事件订阅与查询）"
 author = "Akashic"
 inject = (
@@ -438,34 +438,42 @@ async def _open_action(ctx: Context, state: Mapping[str, object]) -> AsyncIterat
 
 async def apply(ctx: Context) -> None:
     """注册按需加载的 Phone 工具组、无线调试 Bridge 监听器、事件订阅存储与 Turn 收尾跟随器。"""
-    from datetime import datetime
     await ctx.require(INSTALLED_ASSETS).register(ctx, "skills", "skills")
     event_store = await run_file_io(lambda: PhoneEventStore(ctx.data_root))
-    watch_port: list[tuple[Context, WatchEvents]] = []
+    changed = asyncio.Event()
 
     async def on_events_ingested(accepted: list[StoredPhoneEvent]) -> None:
-        if not watch_port:
-            return
-        w_ctx, watch = watch_port[0]
-        for ev in accepted:
-            rule = await run_file_io(lambda rid=ev.rule_id: event_store.find_rule(rid)) if ev.rule_id else None
-            if rule is not None:
-                if not rule.actions.emit_watch:
-                    continue
-                source = rule.actions.watch_source or f"phone.{ev.adapter}"
-                is_state = rule.actions.watch_state
-            else:
-                source = f"phone.{ev.adapter}"
-                is_state = ev.adapter in ("media", "device", "location")
-            title = ev.title or f"{ev.adapter}: {ev.package_name or ev.event_type}"
-            text = ev.summary or ev.package_name or ev.event_type
-            at = datetime.fromtimestamp(ev.ts_ms / 1000.0, event_store.tz)
-            key = f"phone:{ev.device_id}:{ev.event_id}"
+        if accepted:
+            changed.set()
+
+    async def forward(child: Context, watch: WatchEvents) -> None:
+        # Watch 子作用域持有唯一消费者。挂载先检查未确认行；空闲且无片段时不轮询。
+        retry = 1
+        while True:
+            changed.clear()
             try:
-                async with w_ctx.runtime_scope():
-                    _ = await watch.emit(source, title=title, text=text, at=at, state=is_state, key=key)
+                async with child.runtime_scope():
+                    batch = await run_file_io(event_store.prepare_watch)
+                    if batch.dropped:
+                        child.report_incident('phone-watch-policy', f'{batch.dropped} 条因订阅变化或积压超过一天取消交接，原始记录保留')
+                    if batch.items:
+                        receipts = await watch.emit_batch(batch.items)
+                        if len(receipts) != len(batch.items) or not all(receipts):
+                            raise ValueError('Watch 未返回完整的事件编号')
+                        await run_file_io(lambda: event_store.acknowledge_watch(batch.ids))
+                retry = 1
+                if batch.items:
+                    continue
             except Exception as error:
-                ctx.report_incident("phone-watch-emit", f"{source}/{key}: {error}")
+                async with child.runtime_scope():
+                    child.report_incident('phone-watch-emit', f'{type(error).__name__}，保留未确认记录，{retry} 秒后重试')
+                await asyncio.sleep(retry)
+                retry = min(retry * 2, 60)
+                continue
+            try:
+                await asyncio.wait_for(changed.wait(), timeout=batch.delay)
+            except TimeoutError:
+                pass
 
     wake_reconcile = asyncio.Event()
     pending_reconcile: dict[str, str] = {}
@@ -488,7 +496,7 @@ async def apply(ctx: Context) -> None:
     )
 
     devices_tool = PhoneDevicesTool(bridge)
-    events_tool = PhoneEventsTool(event_store)
+    events_tool = PhoneEventsTool(event_store, bridge)
     subscribe_tool = DeviceSubscribeTool(event_store, bridge)
 
     @asynccontextmanager
@@ -617,14 +625,7 @@ async def apply(ctx: Context) -> None:
     watch_key = WATCH_EVENTS
     if watch_key is not None:
         async def attach_watch(child: Context) -> None:
-            entry = (child, child.require(watch_key))
-            watch_port.append(entry)
-
-            def detach() -> None:
-                if entry in watch_port:
-                    watch_port.remove(entry)
-
-            _ = await child.effect(lambda: detach, label="phone-watch-port")
+            _ = await child.spawn(forward(child, child.require(watch_key)), name="phone-watch-dispatch")
 
         _ = await ctx.inject((watch_key,), attach_watch, name="phone-watch-events")
 

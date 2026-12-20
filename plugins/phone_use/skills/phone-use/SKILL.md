@@ -91,7 +91,8 @@ pixel-9 后台屏 #3 · com.eg.android.AlipayGphone · MainActivity
 - 自动收尾只释放整个后台虚拟屏。工具不支持 `keep_packages` / `close_packages`，传入会明确报参数错误。收尾不保证应用已保留、关闭、停止发声或从最近任务消失，也不包含恢复静音或原剪贴板。
 
 ## 3. 低功耗事件订阅与按需查询（`phone_events` / `device_subscribe`）
-- **五类系统回调适配器（0 轮询）**：
+- **端侧事件适配器**：
+  - `location`：按既有定位规则上报；缺点、精度差或过期时不判断当前地点。
   - `notification`：`NotificationListenerService` 实时捕获，支持单条规则设 `auto_cancel: true` 读完自动清除通知栏卡片。
   - `foreground`：UID 2000 绑定 `ITaskStackListener` + `IProcessObserver` 实时切入切出记录（附 `UsageStatsManager` 游标断点补齐）。
   - `appops`：`AppOpsManager.startWatchingActive` 监听定位（`FINE_LOCATION`）、相机（`CAMERA`）、麦克风（`RECORD_AUDIO`）激活与结束。
@@ -100,4 +101,7 @@ pixel-9 后台屏 #3 · com.eg.android.AlipayGphone · MainActivity
 - **省电机制**：高价值事件（`delivery: "realtime"`）防抖直传；常规流（`delivery: "batch"`）写端侧 SQLite Outbox，等解锁、切 Wi-Fi 或周期窗口打包上传，不抢 WakeLock。
 - **动态管理与查询**：
   - `device_subscribe`：随时查看、新增/修改（支持 `exclude_packages` 黑名单、`match.title_regex`/`text_regex` 过滤和 `ttl_seconds` 定时过期）、启停或删除订阅规则，改完立即实时推送给在线手机。
-  - `phone_events`：按需查询最近事件、应用前台会话时长或当前已知状态（同时注册进 `userinformation` 并按规则接入 `watch` 事件流）。
+  - 内置 `media-playback` 默认按设备及播放器聚合，15 分钟无新事件或满 90 分钟出摘要，不作实时状态。规则 `actions.media_mode`：`live` 显式逐条，`summary` 显式聚合，`auto` 默认仅内置规则聚合。无需等摘要，随时查 `phone_events`。通知补传不能直接当作现在状态。
+  - `phone_events(action="life_segments", since_hours=3, device_id=...)` 按设备看片段，按需加 `adapter="media"` 查曲目、状态变化与会话跨度（不是实听时长）；`location` 看相邻点的精度、可能停留或离开，不能认定路线。每类最多扫描最近 100 条，`possibly_capped_adapters` 非空时不能报全天总量。
+  - `app_sessions` 原始记录可能含虚拟屏、Agent 和来源不明事件；只用 `perception.devices` 下的 `apps.main_display_seconds` 统计已结束的主屏会话，不当作本人操作。`current_state` 原始槽是最后上报，可能是退出记录；优先核 `perception` 中同设备的 `within_5min`、`device_signals`、`bridge_online`（null 未核）及各自时间。在线不代表事件新鲜，离线不代表人不活跃。用 `recent_events` 同设备、适配器和 `event_id` 回核。
+  - 需要健康或睡眠证据时才用 `user_information_list` 发现已授权来源，再 `user_information_query` 查同一时段的既有记录，对齐采样时间与同步延迟。息屏、充电、静默、音乐或断连都不能证明睡眠。无需开启新订阅或发起同步。
