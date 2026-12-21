@@ -473,9 +473,11 @@ class HostBridgeShellProcessManager:
             return await self._channel.call(method, request, timeout=timeout)
         except transport.RpcError as exc:
             error = HostBridgeRpcError(method, exc.code, exc.detail)
-            if self._opened and error.code in {
-                grpc.StatusCode.NOT_FOUND, grpc.StatusCode.PERMISSION_DENIED,
-                grpc.StatusCode.UNAUTHENTICATED, grpc.StatusCode.FAILED_PRECONDITION,
+            # PERMISSION_DENIED also covers a single operation's host permission failure.
+            # The heartbeat verifies boot identity and the lease without replaying that operation.
+            if lease and error.code in {
+                grpc.StatusCode.NOT_FOUND, grpc.StatusCode.UNAUTHENTICATED,
+                grpc.StatusCode.FAILED_PRECONDITION,
             }:
                 self._lease_error = error
             raise error from exc
