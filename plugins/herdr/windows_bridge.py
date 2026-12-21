@@ -10,12 +10,14 @@ import os
 import re
 import select
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
 import time
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 BINARY, SESSION = sys.argv[1:]
 RPC = frozenset({
@@ -90,12 +92,16 @@ def call(method, params, deadline, request_id):
         raise BridgeError("invalid_response", "Windows Herdr 返回空结果")
     return result
 
-# Only structured Codex rollouts may cross this bridge. Paths returned to the
-# service are root-relative locators, never raw Windows/WSL filesystem paths.
+# Only structured transcripts may cross this bridge. Return typed, root-relative
+# locators, never raw Windows/WSL filesystem paths.
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 ROLLOUT = re.compile(r"rollout-[0-9T:-]+-" + UUID + r"(?:_" + UUID + r")?\.jsonl", re.I)
-LOCATOR = re.compile(r"codex/[0-9]{4}/[0-9]{2}/[0-9]{2}/(?i:" + ROLLOUT.pattern + ")")
+CODEX_LOCATOR = re.compile(r"codex/[0-9]{4}/[0-9]{2}/[0-9]{2}/(?i:" + ROLLOUT.pattern + ")")
+AGY_LOCATOR = re.compile(r"agy/brain/" + UUID + r"/\.system_generated/logs/transcript\.jsonl")
 MAX_READ = 8 * 1024 * 1024
+AGY_MATCH_WINDOW = 256 * 1024
+AGY_MATCH_CHARS = 128
+AGY_MAX_CANDIDATES = 32
 
 
 def wsl_path(raw):
@@ -106,12 +112,19 @@ def wsl_path(raw):
 
 @lru_cache(maxsize=1)
 def codex_root():
+    return windows_root("if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }")
+
+
+@lru_cache(maxsize=1)
+def agy_root():
+    # Antigravity desktop has a separate brain. Never discover from it.
+    return windows_root(r"Join-Path $env:USERPROFILE '.gemini\antigravity-cli'")
+
+
+def windows_root(command):
     ps = shutil.which("powershell.exe") or wsl_path(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
-    # Read Windows variables, not the WSL user's profile. No RPC values enter PowerShell.
-    script = (
-        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; "
-        "if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }"
-    )
+    # Read Windows variables, not the WSL user's profile. The commands are fixed.
+    script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; " + command
     raw = subprocess.check_output([ps, "-NoProfile", "-NonInteractive", "-Command", script], encoding="utf-8", timeout=4)
     return wsl_path(raw.strip()).resolve()
 
@@ -191,12 +204,150 @@ def locate_codex(args):
     return next(iter(matches), None)
 
 
+def agy_locator(sid):
+    return f"agy/brain/{sid}/.system_generated/logs/transcript.jsonl"
+
+
+def workspace_path(uri):
+    parsed = urlsplit(uri)
+    raw = unquote(parsed.path)
+    if parsed.scheme != "file" or parsed.netloc or not re.match(r"^/[a-zA-Z]:/", raw):
+        return ""
+    return ntpath.normcase(ntpath.normpath(raw[1:]))
+
+
+def transcript_tail(path, window):
+    with path.open("rb") as f:
+        end = f.seek(0, os.SEEK_END)
+        start = max(0, end - window)
+        f.seek(max(0, start - 1))
+        partial = start > 0 and f.read(1) != b"\n"
+        data = f.read(end - start)
+    if partial:
+        _, _, data = data.partition(b"\n")
+    return data[:data.rfind(b"\n") + 1].split(b"\n")
+
+
+def agy_record(line):
+    try:
+        record = json.loads(line)
+    except (ValueError, UnicodeError):
+        return {}
+    return record if isinstance(record, dict) else {}
+
+
+def screen_key(text):
+    return re.sub(r"[\W_]+", "", text).casefold()
+
+
+def locate_agy(args, request_id):
+    if args.get("kind", "id") != "id":
+        return None
+    sid = (args.get("value") or "").lower()
+    if sid and not re.fullmatch(UUID, sid):
+        return None
+    if sid:
+        locator = agy_locator(sid)
+        return locator if transcript_file(locator) else None
+
+    # Older Windows Herdr does not report the Agy session ID. CWD is only a
+    # filter: verify a unique match against an actual reply visible in this pane.
+    # The screen never supplies message text to the chat API.
+    cwd, pane_id = args.get("cwd"), args.get("pane_id")
+    if not cwd or not pane_id or args.get("has_cwd_rival"):
+        return None
+    cwd = ntpath.normcase(ntpath.normpath(cwd))
+    root = agy_root()
+    index = checked_file(root, root / "conversation_summaries.db")
+    if not index:
+        return None
+    excluded = {str(x).lower() for x in args.get("excluded_ids") or ()}
+    candidates = []
+    try:
+        db = sqlite3.connect(index.as_uri() + "?mode=ro", uri=True, timeout=0.25)
+        try:
+            for sid, raw_uris in db.execute(
+                "SELECT conversation_id, workspace_uris FROM conversation_summaries "
+                "WHERE step_count > 0 AND nesting_depth = 0"
+            ):
+                if not isinstance(sid, str) or not re.fullmatch(UUID, sid, re.I):
+                    continue
+                sid = sid.lower()
+                if sid in excluded:
+                    continue
+                try:
+                    uris = json.loads(raw_uris)
+                    matches = isinstance(uris, list) and any(
+                        isinstance(uri, str) and workspace_path(uri) == cwd for uri in uris
+                    )
+                except (ValueError, TypeError):
+                    continue
+                if matches:
+                    locator = agy_locator(sid)
+                    candidate = transcript_file(locator)
+                    if candidate:
+                        candidates.append((locator, candidate))
+                        if len(candidates) > AGY_MAX_CANDIDATES:
+                            return None
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return None
+    if not candidates:
+        return None
+    read = call("pane.read", {
+        "pane_id": pane_id, "source": "recent_unwrapped", "lines": 160, "format": "text",
+    }, 4, request_id)
+    screen = screen_key(str((read.get("read") or {}).get("text") or ""))
+    found = None
+    for locator, candidate in candidates:
+        try:
+            lines = transcript_tail(candidate, AGY_MATCH_WINDOW)
+        except FileNotFoundError:
+            continue  # The CLI may delete a conversation after the index read.
+        for line in reversed(lines):
+            record = agy_record(line)
+            content = record.get("content")
+            if record.get("type") != "PLANNER_RESPONSE" or not isinstance(content, str) or not content:
+                continue
+            key = screen_key(content)
+            if len(key) >= AGY_MATCH_CHARS and key[-AGY_MATCH_CHARS:] in screen:
+                if found is not None:
+                    return None
+                found = locator
+                break
+    return found
+
+
+def transcript_file(locator, *, full=False):
+    if CODEX_LOCATOR.fullmatch(locator) and not full:
+        root = codex_root() / "sessions"
+        return checked_file(root, root / locator.removeprefix("codex/"))
+    if AGY_LOCATOR.fullmatch(locator):
+        root = agy_root()
+        path = root / locator.removeprefix("agy/")
+        return checked_file(root, path.with_name("transcript_full.jsonl") if full else path)
+    raise BridgeError("bad_request", "Windows Herdr 只允许读取受支持的会话日志")
+
+
+def read_agy_full(args):
+    path = transcript_file(args.get("path") or "", full=True)
+    steps = {step for step in args.get("steps") or () if type(step) is int}
+    records = {}
+    if path and steps:
+        for line in reversed(transcript_tail(path, MAX_READ)):
+            record = agy_record(line)
+            step = record.get("step_index")
+            if type(step) is int and step in steps:
+                records[str(step)] = record
+                steps.remove(step)
+                if not steps:
+                    break
+    return {"records": records}
+
+
 def read_transcript(args, op):
-    path = args.get("path") or ""
-    if not LOCATOR.fullmatch(path):
-        raise BridgeError("bad_request", "Windows Herdr 只允许读取 Codex 会话日志")
-    root = codex_root() / "sessions"
-    candidate = checked_file(root, root / path.removeprefix("codex/"))
+    candidate = transcript_file(args.get("path") or "")
     out = {"exists": False, "size": 0, "b64": ""}
     if op == "file_stat":
         return {"mtime_ms": candidate.stat().st_mtime_ns // 1000000} if candidate else {}
@@ -255,7 +406,11 @@ def dispatch(request, request_id):
     if op == "model_catalog":
         return {"state": "unsupported", "models": []}
     if op == "locate_transcript":
+        if (args.get("agent") or "").lower() == "agy":
+            return {"path": locate_agy(args, request_id)}
         return {"path": locate_codex(args)}
+    if op == "read_agy_full":
+        return read_agy_full(args)
     if op in {"read_slice", "read_tail", "file_stat"}:
         return read_transcript(args, op)
     raise BridgeError("not_supported", "Windows 宿主暂不支持此文件或集成功能")
@@ -276,6 +431,6 @@ for line in sys.stdin:
     except (TypeError, ValueError, AttributeError):
         response["error"] = {"code": "bad_request", "message": "无效的 Windows Herdr 请求"}
     except (OSError, subprocess.SubprocessError, RuntimeError):
-        response["error"] = {"code": "transcript_unavailable", "message": "无法读取 Windows Codex 会话日志"}
+        response["error"] = {"code": "transcript_unavailable", "message": "无法读取 Windows 会话日志"}
     print(json.dumps(response), flush=True)
 '''
