@@ -180,6 +180,7 @@ jobs:
           fi
           export PATH="$SYNTH_DIR/.venv/bin:$PATH"
           "$SYNTH_DIR/.venv/bin/python" ../extra/scripts/extra_ci.py verify --scope test --core "$CORE_DIR" --synth "$SYNTH_DIR"
+          "$SYNTH_DIR/.venv/bin/python" -m scripts.scenarios.host_bridge_lease_probe
           "$SYNTH_DIR/.venv/bin/python" ../extra/scripts/check_plugin_perf.py --mode python --synth "$SYNTH_DIR" --extra "$GITHUB_WORKSPACE/extra"
 
   # 本仓 npm 锁与脚本：类型检查 + 样式/动效合同 + 构建 release 分支 + 插件 web 产物体积门禁。
