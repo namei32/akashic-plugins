@@ -20,6 +20,7 @@ from .protocol import (
     HerdrTimeoutError,
     HerdrUnavailableError,
     MachineConfig,
+    clean_terminal_title,
 )
 from .windows_bridge import WINDOWS_BRIDGE_SCRIPT
 
@@ -2161,7 +2162,9 @@ class RemoteHerdrClient:
                 "value": value,
                 "cwd": cwd,
                 "pane_id": pane_id,
-                "terminal_title": terminal_title,
+                "terminal_title": (
+                    clean_terminal_title(terminal_title) if self.machine.transport == "windows_host" else terminal_title
+                ),
                 "since_ms": since_ms,
                 "excluded_ids": sorted(excluded_ids) if excluded_ids else [],
                 "has_cwd_rival": has_cwd_rival,
