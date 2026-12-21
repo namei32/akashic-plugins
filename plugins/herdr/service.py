@@ -51,7 +51,7 @@ from .mcp_bridge import (
     herdr_design_session_id,
     sync_local_agent_assets,
 )
-from .protocol import HerdrError, is_valid_image_bytes, normalize_snapshot
+from .protocol import HerdrError, MachineConfig, is_valid_image_bytes, normalize_snapshot
 from .remote_bridge import RemoteHerdrClient
 from .watches import WatchManager, now_ms
 
@@ -71,11 +71,14 @@ def _make_agent_name(kind: str) -> str:
 class HerdrService:
     """统一管理本机与远端多机器 Herdr 生命周期、状态缓存与 Transcript 增量读取。"""
 
-    def __init__(self, data_root: Path, local_session: str = "default", local_socket: str = "") -> None:
+    def __init__(
+        self, data_root: Path, local_session: str = "default", local_socket: str = "",
+        *, windows_host: MachineConfig | None = None,
+    ) -> None:
         self.data_root = data_root
         self.upload_root = data_root / "uploads"
         self.visuals_root = data_root / "visuals"
-        self.registry = MachineRegistry(data_root, default_local_machine(local_session, local_socket))
+        self.registry = MachineRegistry(data_root, default_local_machine(local_session, local_socket), windows_host=windows_host)
         self._clients: dict[str, LocalHerdrClient | RemoteHerdrClient] = {}
         self._visual_renderer: VisualRenderer | None = None
         self._design_bridge: DesignBridge | None = None
@@ -459,7 +462,8 @@ class HerdrService:
                     wake = self._reconcile_wake.setdefault(machine_id, asyncio.Event())
                     while not stop.is_set():
                         wake.clear()
-                        interval = 3.0 if self._has_active_work(machine_id) else 30.0
+                        idle_interval = 10.0 if cfg.transport == "windows_host" else 30.0
+                        interval = 3.0 if self._has_active_work(machine_id) else idle_interval
                         if self._snapshots.get(machine_id, {}).get("online"):
                             interval = self.watches.interval(machine_id, interval)
                         try:
@@ -536,7 +540,8 @@ class HerdrService:
         # 刷新快照时保留已确认设置，并对落定窗格调度非破坏性排队切换排空
         if snap.get("online"):
             if (
-                (self._visual_renderer is not None or self._design_bridge is not None)
+                cfg.transport != "windows_host"
+                and (self._visual_renderer is not None or self._design_bridge is not None)
                 and machine_id not in self._mcp_script_by_machine
                 and machine_id not in self._mcp_sync_tasks
                 and not self._closed
@@ -717,7 +722,7 @@ class HerdrService:
                             native_t = lookup_agy_native_title(str(agent_sess["value"]))
                             if native_t:
                                 self._apply_session_meta(sess, {"title": native_t})
-                    elif not use_local_fs and agent:
+                    elif not use_local_fs and agent and cfg.transport != "windows_host":
                         sess_cwd = str(sess.get("cwd") or proj_cwd)
                         cached_meta = self._remote_meta_cache.get(q_key)
                         if cached_meta:
@@ -766,7 +771,7 @@ class HerdrService:
                         sess["pending_permission"] = None
             if snap.get("online") and remote_meta_items and (need_remote_refresh or refresh):
                 self._schedule_remote_meta_refresh(cfg.id, remote_meta_items)
-            if snap.get("online") and cfg.id not in self._warmed_machines and not self._closed:
+            if snap.get("online") and cfg.transport != "windows_host" and cfg.id not in self._warmed_machines and not self._closed:
                 self._warmed_machines.add(cfg.id)
                 for kind in ("codex", "agy", "claude"):
                     self._schedule_catalog_fetch(cfg.id, kind)
@@ -908,6 +913,8 @@ class HerdrService:
         before_send: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         client = self._client_for(machine_id)
+        if client.machine.transport == "windows_host":
+            raise HerdrError("not_supported", "Windows 宿主请先新建终端，再用终端启动 Agent")
         await client.ensure_server()
         ws_id = workspace_id.strip()
         target_cwd = cwd.strip()
@@ -1792,6 +1799,9 @@ class HerdrService:
 
     async def _validate_workspace_cwd(self, machine_id: str, cwd: str) -> str:
         """校验请求的 cwd 归属于目标机器当前已知的 Herdr 项目/工作区根目录，拒绝任意路径探查。"""
+        cfg = self.registry.get(machine_id)
+        if cfg and cfg.transport == "windows_host":
+            raise HerdrError("not_supported", "Windows 宿主暂不支持网页文件浏览")
         raw = (cwd or "").strip()
         if not raw:
             raise HerdrError("bad_request", "缺少工作区路径 cwd")
@@ -1921,6 +1931,9 @@ class HerdrService:
 
     async def restart_session(self, machine_id: str, pane_id: str) -> dict[str, Any]:
         """原位无损重启 Agent（锁内确认旧进程退出后再以原会话 ID 续接）。"""
+        cfg = self.registry.get(machine_id)
+        if cfg and cfg.transport == "windows_host":
+            raise HerdrError("not_supported", "Windows 宿主暂不支持在网页里重启 Agent 或切换审批模式")
         q_key = f"{machine_id}/{pane_id}"
         lock = self._pane_locks.setdefault(q_key, asyncio.Lock())
         async with lock:
@@ -1964,6 +1977,9 @@ class HerdrService:
     async def set_permission_mode(
         self, machine_id: str, pane_id: str, mode: str, *, queue_if_busy: bool = True
     ) -> dict[str, Any]:
+        cfg = self.registry.get(machine_id)
+        if cfg and cfg.transport == "windows_host":
+            raise HerdrError("not_supported", "Windows 宿主暂不支持在网页里重启 Agent 或切换审批模式")
         q_key = f"{machine_id}/{pane_id}"
         lock = self._pane_locks.setdefault(q_key, asyncio.Lock())
         async with lock:
@@ -2179,6 +2195,9 @@ class HerdrService:
 
     async def ensure_machine_mcp_assets(self, machine_id: str, *, register_mcp: bool = True) -> str:
         """幂等向本机或 SSH 远端同步 mcp-server.py、受管 Skill 及 Agy/Codex MCP 配置。"""
+        cfg = self.registry.get(machine_id)
+        if cfg and cfg.transport == "windows_host":
+            return ""
         cached = self._mcp_script_by_machine.get(machine_id)
         if cached:
             return cached

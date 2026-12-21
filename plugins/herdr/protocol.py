@@ -199,7 +199,7 @@ class MachineConfig:
 
     id: str
     label: str
-    transport: str = "local"  # "local" | "ssh"
+    transport: str = "local"  # "local" | "ssh" | "windows_host"
     ssh_target: str = ""
     session: str = "default"
     socket_path: str = ""

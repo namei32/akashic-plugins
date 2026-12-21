@@ -121,7 +121,7 @@ export interface HerdrProjectMeta {
 export interface HerdrMachineMeta {
   readonly id: string;
   readonly label: string;
-  readonly transport: "local" | "ssh";
+  readonly transport: "local" | "ssh" | "windows_host";
   readonly ssh_target: string;
   readonly session: string;
   readonly online: boolean;

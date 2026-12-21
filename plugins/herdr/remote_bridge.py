@@ -21,6 +21,7 @@ from .protocol import (
     HerdrUnavailableError,
     MachineConfig,
 )
+from .windows_bridge import WINDOWS_BRIDGE_SCRIPT
 
 logger = logging.getLogger(__name__)
 
@@ -1803,6 +1804,7 @@ class RemoteHerdrClient:
         self._callbacks: set[EventCallback] = set()
         self._lock = asyncio.Lock()
         self._write_lock = asyncio.Lock()
+        self._windows_request_lock = asyncio.Lock()
         self.last_sub_error = ""
         self._subscription_ready = False
         self.remote_home: str = ""
@@ -1897,6 +1899,10 @@ class RemoteHerdrClient:
             logger.debug("Reverse reply failed", exc_info=True)
 
     def _build_argv(self) -> tuple[str, ...]:
+        if self.machine.transport == "windows_host":
+            if self._host_streams is None:
+                raise HerdrUnavailableError("Windows 宿主需启用受管宿主进程流")
+            return ("python3", "-u", "-c", WINDOWS_BRIDGE_SCRIPT, self.machine.herdr_bin, self.machine.session)
         script_b64 = base64.b64encode(REMOTE_BRIDGE_SCRIPT.encode("utf-8")).decode("ascii")
         cfg_b64 = base64.b64encode(
             json.dumps(
@@ -2081,6 +2087,12 @@ class RemoteHerdrClient:
             await asyncio.wait_for(proc.stdin.drain(), timeout=min(5.0, timeout))
 
     async def _request(self, op: str, params: dict[str, Any], timeout: float = 15.0) -> dict[str, Any]:
+        if self.machine.transport == "windows_host":
+            async with self._windows_request_lock:
+                return await self._request_once(op, params, timeout)
+        return await self._request_once(op, params, timeout)
+
+    async def _request_once(self, op: str, params: dict[str, Any], timeout: float) -> dict[str, Any]:
         await self._ensure_bridge()
         rid = secrets.token_hex(6)
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()

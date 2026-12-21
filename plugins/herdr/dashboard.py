@@ -38,6 +38,7 @@ def _http_error(exc: Exception) -> HTTPException:
             "model_switch_unavailable": 409,
             "invalid_machine": 400,
             "partial_send": 502,
+            "not_supported": 501,
         }
         return HTTPException(code_map.get(exc.code, 502), str(exc))
     if isinstance(exc, ValueError):

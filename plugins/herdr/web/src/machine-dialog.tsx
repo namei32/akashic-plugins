@@ -63,9 +63,9 @@ export function MachineManagerDialog({
               <span className={`herdr-machine-dot${m.online ? " is-online" : ""}`} />
               <div className="herdr-machine-row-copy">
                 <strong>{m.label}</strong>
-                <span>{m.transport === "local" ? `本机 · ${m.session}` : `ssh ${m.ssh_target} · ${m.session}`}</span>
+                <span>{m.transport === "ssh" ? `ssh ${m.ssh_target} · ${m.session}` : `${m.transport === "windows_host" ? "Windows 宿主" : "本机"} · ${m.session}`}</span>
               </div>
-              {m.id !== "local" && (
+              {m.transport === "ssh" && (
                 <button
                   type="button"
                   className="herdr-text-btn is-danger"

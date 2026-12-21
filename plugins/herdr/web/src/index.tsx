@@ -936,24 +936,10 @@ function HerdrSpaceApp({
     }
   }, []);
 
-  const handleSelectSession = useCallback(
+  const handlePeekScreen = useCallback(
     (machine: HerdrMachineMeta, project: HerdrProjectMeta, session: HerdrSessionMeta) => {
       setOptimistic(null);
       setFindOpen(false);
-      setActive((prev) =>
-        prev &&
-        prev.machineId === machine.id &&
-        prev.workspaceId === project.workspace_id &&
-        prev.paneId === session.pane_id
-          ? prev
-          : { machineId: machine.id, workspaceId: project.workspace_id, paneId: session.pane_id },
-      );
-    },
-    [],
-  );
-
-  const handlePeekScreen = useCallback(
-    (machine: HerdrMachineMeta, project: HerdrProjectMeta, session: HerdrSessionMeta) => {
       const key = `${machine.id}/${session.pane_id}`;
       const prev = readWorkbenchLayout(key);
       const next: WorkbenchLayout = { ...openWorkbenchTool(prev, "terminal", { newInstance: false }), maximized: false };
@@ -969,6 +955,26 @@ function HerdrSpaceApp({
       );
     },
     [],
+  );
+
+  const handleSelectSession = useCallback(
+    (machine: HerdrMachineMeta, project: HerdrProjectMeta, session: HerdrSessionMeta) => {
+      if (machine.transport === "windows_host") {
+        handlePeekScreen(machine, project, session);
+        return;
+      }
+      setOptimistic(null);
+      setFindOpen(false);
+      setActive((prev) =>
+        prev &&
+        prev.machineId === machine.id &&
+        prev.workspaceId === project.workspace_id &&
+        prev.paneId === session.pane_id
+          ? prev
+          : { machineId: machine.id, workspaceId: project.workspace_id, paneId: session.pane_id },
+      );
+    },
+    [handlePeekScreen],
   );
 
   const handleCloseSession = useCallback(
