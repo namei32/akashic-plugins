@@ -270,6 +270,15 @@ class LocalHerdrClient:
             raise ValueError("需要普通文件")
         return info.st_mtime_ns // 1_000_000
 
+    async def file_stat_sig(self, path: str) -> tuple[int, int] | None:
+        try:
+            info = Path(path).stat()
+        except OSError:
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        return (int(info.st_size), int(info.st_mtime_ns))
+
     async def read_file_slice(self, path: str, offset: int = 0, limit: int = 512 * 1024) -> dict[str, Any]:
         target = Path(path)
         if not target.is_file():

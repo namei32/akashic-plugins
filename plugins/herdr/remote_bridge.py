@@ -6,6 +6,7 @@ import base64
 import json
 import logging
 import secrets
+import time
 from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
@@ -993,7 +994,7 @@ def handle(req):
             return {}
         if not stat.S_ISREG(info.st_mode):
             raise ValueError("需要普通文件")
-        return {"mtime_ms": info.st_mtime_ns // 1000000}
+        return {"mtime_ms": info.st_mtime_ns // 1000000, "mtime_ns": info.st_mtime_ns, "size": info.st_size}
     if op == "model_catalog":
         return probe_catalog(p.get("kind"))
     if op == "rpc":
@@ -1810,6 +1811,10 @@ MAX_STREAM_CHUNK = 512 * 1024
 class RemoteHerdrClient:
     """经 SSH 或 Host-Bridge stdio NDJSON 轻桥管理 Herdr 节点，接口与 LocalHerdrClient 保持对称。"""
 
+    _cb_failures: int = 0
+    _cb_open_until: float = 0.0
+    _cb_last_err: str = ""
+
     def __init__(
         self,
         machine: MachineConfig,
@@ -1839,6 +1844,38 @@ class RemoteHerdrClient:
         self._subscription_ready = False
         self.remote_home: str = ""
         self.remote_mcp_socket: str = ""
+        self._cb_failures: int = 0
+        self._cb_open_until: float = 0.0
+        self._cb_last_err: str = ""
+
+    def is_circuit_open(self) -> bool:
+        return self.machine.transport == "ssh" and time.monotonic() < self._cb_open_until
+
+    def circuit_remaining(self) -> float:
+        return max(0.0, self._cb_open_until - time.monotonic())
+
+    def reset_circuit(self) -> None:
+        self._cb_failures = 0
+        self._cb_open_until = 0.0
+        self._cb_last_err = ""
+
+    def _record_ssh_failure(self, message: str) -> None:
+        if self.machine.transport != "ssh":
+            return
+        self._cb_failures += 1
+        delay = min(60.0, 15.0 * (2 ** min(self._cb_failures - 1, 2)))
+        self._cb_open_until = time.monotonic() + delay
+        self._cb_last_err = message
+
+    def _record_ssh_success(self) -> None:
+        if self._cb_failures or self._cb_open_until:
+            self.reset_circuit()
+
+    def _circuit_error(self) -> HerdrUnavailableError:
+        wait_s = int(self.circuit_remaining()) + 1
+        return HerdrUnavailableError(
+            f"SSH 离线冷却中（{wait_s}s 后自动重试，可点刷新立即重连）：{self._cb_last_err}"
+        )
 
     def _owner_key(self) -> str:
         return f"herdr:{self.machine.id}"
@@ -1858,6 +1895,7 @@ class RemoteHerdrClient:
             return
         kind = msg.get("kind")
         if kind == "hello":
+            self._record_ssh_success()
             self.remote_home = str(msg.get("home") or "")
             self.remote_mcp_socket = str(msg.get("mcp_socket") or "")
         elif kind == "reverse_req":
@@ -1882,6 +1920,7 @@ class RemoteHerdrClient:
                     else:
                         fut.set_exception(HerdrError(code, message))
                 else:
+                    self._record_ssh_success()
                     fut.set_result(dict(msg.get("result") or {}))
         elif kind == "sub_error":
             self._subscription_ready = False
@@ -1898,6 +1937,7 @@ class RemoteHerdrClient:
         self._subscription_ready = False
         self._conn_gen += 1
         err = self._disconnect_error()
+        self._record_ssh_failure(str(err))
         for fut in list(self._pending.values()):
             if not fut.done():
                 fut.set_exception(err)
@@ -1968,11 +2008,11 @@ class RemoteHerdrClient:
             "-o",
             "BatchMode=yes",
             "-o",
-            "ConnectTimeout=8",
+            "ConnectTimeout=5",
             "-o",
-            "ServerAliveInterval=15",
+            "ServerAliveInterval=10",
             "-o",
-            "ServerAliveCountMax=3",
+            "ServerAliveCountMax=2",
             "--",
             self.machine.ssh_target,
             remote_cmd,
@@ -2001,7 +2041,11 @@ class RemoteHerdrClient:
             logger.debug("Herdr stderr stream closed", exc_info=True)
 
     async def _ensure_bridge(self) -> None:
+        if self.is_circuit_open():
+            raise self._circuit_error()
         async with self._lock:
+            if self.is_circuit_open():
+                raise self._circuit_error()
             if self._host_streams is not None:
                 if self._stream_id is not None and not self._disconnected.is_set():
                     return
@@ -2120,6 +2164,8 @@ class RemoteHerdrClient:
         return await self._request_once(op, params, timeout)
 
     async def _request_once(self, op: str, params: dict[str, Any], timeout: float) -> dict[str, Any]:
+        if self.is_circuit_open():
+            raise self._circuit_error()
         await self._ensure_bridge()
         rid = secrets.token_hex(6)
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
@@ -2129,7 +2175,11 @@ class RemoteHerdrClient:
             await self._write_payload(payload, timeout)
             return await asyncio.wait_for(fut, timeout=timeout)
         except TimeoutError as exc:
+            self._record_ssh_failure(f"远端操作超时: {op}")
             raise HerdrTimeoutError(f"远端操作超时: {op}") from exc
+        except HerdrUnavailableError as exc:
+            self._record_ssh_failure(str(exc))
+            raise
         finally:
             self._pending.pop(rid, None)
 
@@ -2151,6 +2201,22 @@ class RemoteHerdrClient:
 
     async def subscribe(self, on_event: EventCallback, stop: asyncio.Event) -> None:
         await self._ensure_bridge()
+        if self.machine.transport == "windows_host":
+            try:
+                await self._request(
+                    "start_sub",
+                    {
+                        "event_kinds": list(EVENT_KINDS),
+                        "pane_event_kinds": list(PANE_EVENT_KINDS),
+                        "pane_topology_events": sorted(
+                            PANE_TOPOLOGY_EVENTS | {k.replace(".", "_") for k in PANE_TOPOLOGY_EVENTS}
+                        ),
+                    },
+                    timeout=5.0,
+                )
+            except HerdrError as exc:
+                if exc.code != "not_supported":
+                    logger.debug("Windows event subscription unavailable: %s", exc)
         disconnected = self._disconnected
         self._callbacks.add(on_event)
         stop_task = asyncio.create_task(stop.wait())
@@ -2219,6 +2285,14 @@ class RemoteHerdrClient:
 
     async def file_mtime(self, path: str) -> int | None:
         return (await self._request("file_stat", {"path": path}, timeout=3.0)).get("mtime_ms")
+
+    async def file_stat_sig(self, path: str) -> tuple[int, int] | None:
+        res = await self._request("file_stat", {"path": path}, timeout=3.0)
+        size = res.get("size")
+        mtime_ns = res.get("mtime_ns")
+        if isinstance(size, int) and isinstance(mtime_ns, int):
+            return (size, mtime_ns)
+        return None
 
     async def read_file_slice(self, path: str, offset: int = 0, limit: int = 512 * 1024) -> dict[str, Any]:
         res = await self._request("read_slice", {"path": path, "offset": offset, "limit": limit})

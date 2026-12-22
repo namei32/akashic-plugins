@@ -503,4 +503,14 @@ export class HerdrApi {
     });
     return this.ctx.http.webSocketUrl(`${BASE}/chat-ws?${q.toString()}`);
   }
+
+  screenWsUrl(machineId: string, paneId: string, lines = 200, fmt: "text" | "ansi" = "ansi"): string {
+    const q = new URLSearchParams({
+      machine_id: machineId,
+      pane_id: paneId,
+      lines: String(lines),
+      fmt,
+    });
+    return this.ctx.http.webSocketUrl(`${BASE}/screen-ws?${q.toString()}`);
+  }
 }

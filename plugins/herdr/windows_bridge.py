@@ -527,7 +527,10 @@ def read_transcript(args, op):
     candidate = transcript_file(args.get("path") or "")
     out = {"exists": False, "size": 0, "b64": ""}
     if op == "file_stat":
-        return {"mtime_ms": candidate.stat().st_mtime_ns // 1000000} if candidate else {}
+        if not candidate:
+            return {}
+        st = candidate.stat()
+        return {"mtime_ms": st.st_mtime_ns // 1000000, "mtime_ns": st.st_mtime_ns, "size": st.st_size}
     if op == "read_slice":
         out["offset"] = 0
     else:
@@ -726,9 +729,143 @@ def list_dirs_win(args):
     return {"path": win_cur, "parent": parent_win, "home": home_win, "is_git_repo": is_git, "git_branch": branch, "entries": entries}
 
 
+_SUB_LOCK = threading.Lock()
+_SUB_STARTED = False
+_STOP_SUB = threading.Event()
+
+
+def _extract_sub_topology(snap):
+    pane_ids, seen = [], set()
+    ws_ids, tab_ids = set(), set()
+    for ag in (snap or {}).get("agents") or []:
+        if isinstance(ag, dict) and isinstance(ag.get("pane_id"), str):
+            pid = ag["pane_id"].strip()
+            if pid and pid not in seen:
+                seen.add(pid)
+                pane_ids.append(pid)
+    for pane in (snap or {}).get("panes") or []:
+        if isinstance(pane, dict) and isinstance(pane.get("pane_id"), str):
+            pid = pane["pane_id"].strip()
+            if pid and pid not in seen:
+                seen.add(pid)
+                pane_ids.append(pid)
+    for ws in (snap or {}).get("workspaces") or []:
+        if isinstance(ws, dict) and isinstance(ws.get("workspace_id"), str):
+            ws_ids.add(ws["workspace_id"].strip())
+    for tab in (snap or {}).get("tabs") or []:
+        if isinstance(tab, dict) and isinstance(tab.get("tab_id"), str):
+            tab_ids.add(tab["tab_id"].strip())
+    return pane_ids, seen, ws_ids, tab_ids
+
+
+def start_sub(args):
+    global _SUB_STARTED
+    with _SUB_LOCK:
+        if _SUB_STARTED:
+            return {"ok": True, "already_started": True}
+        _SUB_STARTED = True
+    ev_kinds = [str(k) for k in (args.get("event_kinds") or []) if isinstance(k, str) and k]
+    pane_kinds = [str(k) for k in (args.get("pane_event_kinds") or []) if isinstance(k, str) and k]
+    topo_names = {str(k) for k in (args.get("pane_topology_events") or []) if isinstance(k, str) and k}
+
+    def _loop():
+        include_panes = True
+        while not _STOP_SUB.is_set():
+            proc = None
+            try:
+                pane_ids, sub_panes, sub_ws, sub_tabs = [], set(), set(), set()
+                if include_panes and pane_kinds:
+                    try:
+                        raw_snap = (call("session.snapshot", {}, 5, "sub-snap") or {}).get("snapshot")
+                        pane_ids, sub_panes, sub_ws, sub_tabs = _extract_sub_topology(raw_snap)
+                    except Exception:
+                        include_panes = False
+                subs = [{"type": k} for k in ev_kinds]
+                if include_panes:
+                    for pid in pane_ids:
+                        for k in pane_kinds:
+                            subs.append({"type": k, "pane_id": pid})
+                proc = subprocess.Popen(
+                    [BINARY, "--session", SESSION, "remote-api-bridge"],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                )
+                req = (json.dumps({"id": "sub", "method": "events.subscribe", "params": {"subscriptions": subs}}) + "\n").encode("utf-8")
+                proc.stdin.write(req)
+                proc.stdin.flush()
+                rd = proc.stdout.fileno()
+                rlist, _, _ = select.select([rd], [], [], 5.0)
+                if not rlist:
+                    raise TimeoutError("windows subscribe ack timeout")
+                ack_raw = proc.stdout.readline()
+                if not ack_raw:
+                    raise RuntimeError("windows subscribe ack empty")
+                ack = json.loads(ack_raw.decode("utf-8", errors="replace"))
+                if ack.get("error"):
+                    err = ack["error"]
+                    code = str(err.get("code") or "subscribe_failed")
+                    if include_panes and pane_ids and code in ("pane_not_found", "invalid_request"):
+                        include_panes = False
+                        continue
+                    raise RuntimeError(f"{code}:{err.get('message') or 'subscribe failed'}")
+                retry = None if include_panes else time.monotonic() + 5.0
+                include_panes = True
+                _emit({"kind": "ready"})
+                while not _STOP_SUB.is_set():
+                    wait_s = 1.0 if retry is None else min(1.0, max(0.1, retry - time.monotonic()))
+                    rlist, _, _ = select.select([rd], [], [], wait_s)
+                    if retry is not None and time.monotonic() >= retry:
+                        break
+                    if not rlist:
+                        continue
+                    raw = proc.stdout.readline()
+                    if not raw:
+                        break
+                    try:
+                        ev = json.loads(raw.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        continue
+                    if isinstance(ev, dict) and isinstance(ev.get("event"), str):
+                        _emit({"kind": "event", "payload": ev})
+                        ev_name = ev["event"]
+                        if ev_name in topo_names or ev_name.replace(".", "_") in topo_names:
+                            try:
+                                nxt_snap = (call("session.snapshot", {}, 5, "sub-snap") or {}).get("snapshot")
+                                _, nxt_panes, nxt_ws, nxt_tabs = _extract_sub_topology(nxt_snap)
+                            except Exception:
+                                break
+                            if nxt_panes != sub_panes:
+                                break
+                            sub_ws, sub_tabs = nxt_ws, nxt_tabs
+            except Exception as exc:
+                _emit({"kind": "sub_error", "message": str(exc)})
+                _STOP_SUB.wait(2.0)
+            finally:
+                if proc is not None:
+                    for stream in (proc.stdin, proc.stdout):
+                        if stream is not None:
+                            try:
+                                stream.close()
+                            except OSError:
+                                pass
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=0.5)
+                    except (OSError, subprocess.TimeoutExpired):
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=0.5)
+                        except OSError:
+                            pass
+
+    threading.Thread(target=_loop, daemon=True).start()
+    return {"ok": True}
+
+
 def dispatch(request, request_id):
     args = request.get("params") or {}
     op = request.get("op")
+    if op == "start_sub":
+        return start_sub(args)
     if op == "rpc":
         return call(args.get("method"), args.get("params") or {}, args.get("timeout", 10), request_id)
     if op == "ensure_server":
@@ -773,16 +910,19 @@ def _handle_req(req):
     _emit(response)
 
 
-with ThreadPoolExecutor(max_workers=4) as _pool:
-    for line in sys.stdin:
-        try:
-            req = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(req, dict) or not isinstance(req.get("id"), str):
-            continue
-        if not _INFLIGHT.acquire(blocking=False):
-            _emit({"kind": "res", "id": req["id"], "error": {"code": "busy", "message": "Windows 宿主并发请求过多，请稍后重试"}})
-            continue
-        _pool.submit(_handle_req, req)
+try:
+    with ThreadPoolExecutor(max_workers=4) as _pool:
+        for line in sys.stdin:
+            try:
+                req = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(req, dict) or not isinstance(req.get("id"), str):
+                continue
+            if not _INFLIGHT.acquire(blocking=False):
+                _emit({"kind": "res", "id": req["id"], "error": {"code": "busy", "message": "Windows 宿主并发请求过多，请稍后重试"}})
+                continue
+            _pool.submit(_handle_req, req)
+finally:
+    _STOP_SUB.set()
 '''
