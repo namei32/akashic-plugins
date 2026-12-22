@@ -178,6 +178,7 @@ export function TerminalTabPanel({
   const lastTextRef = useRef("");
   const copyTimerRef = useRef(0);
   const pullNowRef = useRef<(() => void) | null>(null);
+  const screenWsRef = useRef<WebSocket | null>(null);
   const originRef = useRef({ machineId: machine.id, sessionPaneId: session.pane_id });
   const viewportRef = useRef<HTMLDivElement>(null);
   const stickBottomRef = useRef(true);
@@ -236,34 +237,42 @@ export function TerminalTabPanel({
     if (!active || !machine.online || !targetPaneId) return;
     let alive = true;
     let inFlight = false;
+    let ws: WebSocket | null = null;
+    let wsConnected = false;
+    let reconnectTimer = 0;
     const boundKey = `${machine.id}/${targetPaneId}`;
     lastRevRef.current = -1;
     lastTextRef.current = "";
     setRawAnsi("");
     setScreenLoadedFor("");
     setError("");
+    const applyScreen = (rev: number, nextText: string) => {
+      if (!alive) return;
+      if (rev > 0 && rev === lastRevRef.current) {
+        setScreenLoadedFor(boundKey);
+        return;
+      }
+      if (rev <= 0 && lastRevRef.current === 0 && nextText === lastTextRef.current) {
+        setScreenLoadedFor(boundKey);
+        return;
+      }
+      lastRevRef.current = rev;
+      lastTextRef.current = nextText;
+      setRawAnsi(nextText);
+      setScreenLoadedFor(boundKey);
+      setError("");
+    };
     const pull = () => {
       if (!alive || inFlight || document.visibilityState === "hidden") return;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send('{"type":"pull"}');
+        return;
+      }
       inFlight = true;
       void api
         .screen(machine.id, targetPaneId, 200, "ansi")
         .then((res) => {
-          if (!alive) return;
-          const rev = res.revision ?? 0;
-          const nextText = res.text || "";
-          if (rev > 0 && rev === lastRevRef.current) {
-            setScreenLoadedFor(boundKey);
-            return;
-          }
-          if (rev <= 0 && lastRevRef.current === 0 && nextText === lastTextRef.current) {
-            setScreenLoadedFor(boundKey);
-            return;
-          }
-          lastRevRef.current = rev;
-          lastTextRef.current = nextText;
-          setRawAnsi(nextText);
-          setScreenLoadedFor(boundKey);
-          setError("");
+          applyScreen(res.revision ?? 0, res.text || "");
         })
         .catch((err) => {
           if (alive) setError(err instanceof Error ? err.message : String(err));
@@ -272,17 +281,76 @@ export function TerminalTabPanel({
           inFlight = false;
         });
     };
+    const closeWs = () => {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = 0;
+      wsConnected = false;
+      const cur = ws;
+      ws = null;
+      if (screenWsRef.current === cur) screenWsRef.current = null;
+      cur?.close();
+    };
+    const connectWs = () => {
+      if (!alive || document.visibilityState === "hidden" || ws) return;
+      try {
+        const nextWs = new WebSocket(api.screenWsUrl(machine.id, targetPaneId, 200, "ansi"));
+        ws = nextWs;
+        screenWsRef.current = nextWs;
+        nextWs.onopen = () => {
+          if (!alive || ws !== nextWs) return;
+          wsConnected = true;
+        };
+        nextWs.onmessage = (ev) => {
+          if (!alive || ws !== nextWs) return;
+          try {
+            const msg = JSON.parse(String(ev.data)) as { type?: string; text?: string; revision?: number; message?: string };
+            if (msg.type === "ping") return;
+            if (msg.type === "closed") {
+              setError(msg.message || "该窗格已关闭");
+              closeWs();
+              return;
+            }
+            if (msg.type === "screen") {
+              applyScreen(msg.revision ?? 0, msg.text || "");
+            }
+          } catch {
+            // 忽略畸形帧
+          }
+        };
+        nextWs.onclose = () => {
+          if (ws === nextWs) {
+            ws = null;
+            if (screenWsRef.current === nextWs) screenWsRef.current = null;
+          }
+          wsConnected = false;
+          if (alive && document.visibilityState !== "hidden") {
+            reconnectTimer = window.setTimeout(connectWs, 2500);
+          }
+        };
+      } catch {
+        wsConnected = false;
+      }
+    };
     pullNowRef.current = pull;
-    pull();
-    const id = window.setInterval(pull, pollMs);
+    connectWs();
+    if (!ws) pull();
+    const fallbackId = window.setInterval(() => {
+      if (!wsConnected) pull();
+    }, pollMs);
     const onVisibility = () => {
-      if (document.visibilityState !== "hidden") pull();
+      if (document.visibilityState === "hidden") {
+        closeWs();
+      } else {
+        connectWs();
+        if (!wsConnected) pull();
+      }
     };
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       alive = false;
       if (pullNowRef.current === pull) pullNowRef.current = null;
-      window.clearInterval(id);
+      window.clearInterval(fallbackId);
+      closeWs();
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [api, active, machine.id, machine.online, targetPaneId, pollMs]);

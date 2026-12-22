@@ -227,6 +227,13 @@ class HerdrService:
     async def file_mtime(self, machine: str, path: str) -> int | None:
         return await self._client_for(machine).file_mtime(path)
 
+    async def file_stat_sig(self, machine: str, path: str) -> tuple[int, int] | None:
+        try:
+            async with asyncio.timeout(1.5):
+                return await self._client_for(machine).file_stat_sig(path)
+        except (OSError, HerdrError, TimeoutError):
+            return None
+
     async def chat_offset(self, pane: dict[str, Any]) -> int | None:
         machine, pid = pane["machine_id"], pane["pane_id"]
         agent = pane["agent"].lower()
@@ -521,7 +528,13 @@ class HerdrService:
                     wake = self._reconcile_wake.setdefault(machine_id, asyncio.Event())
                     while not stop.is_set():
                         wake.clear()
-                        idle_interval = 10.0 if cfg.transport == "windows_host" else 30.0
+                        idle_interval = (
+                            25.0
+                            if cfg.transport != "windows_host" or getattr(client, "_subscription_ready", False)
+                            else 10.0
+                        )
+                        if cfg.transport != "windows_host":
+                            idle_interval = 30.0
                         interval = 3.0 if self._has_active_work(machine_id) else idle_interval
                         if self._snapshots.get(machine_id, {}).get("online"):
                             interval = self.watches.interval(machine_id, interval)
@@ -547,8 +560,16 @@ class HerdrService:
                     "projects": [],
                 }
                 self._broadcast({"type": "status", "machine_id": machine_id, "online": False})
+                wait_s = backoff
+                cur_client = self._clients.get(machine_id)
+                if (
+                    cfg.transport == "ssh"
+                    and isinstance(cur_client, RemoteHerdrClient)
+                    and cur_client.is_circuit_open()
+                ):
+                    wait_s = max(backoff, cur_client.circuit_remaining())
                 try:
-                    await asyncio.wait_for(stop.wait(), timeout=backoff)
+                    await asyncio.wait_for(stop.wait(), timeout=wait_s)
                 except TimeoutError:
                     backoff = min(15.0, backoff * 1.8)
             finally:
@@ -706,6 +727,10 @@ class HerdrService:
         self._remote_meta_tasks[machine_id] = asyncio.create_task(_run(), name=f"herdr-meta-{machine_id}")
 
     async def machine_snapshot(self, machine_id: str, refresh: bool = False) -> dict[str, Any]:
+        if refresh:
+            existing = self._clients.get(machine_id)
+            if isinstance(existing, RemoteHerdrClient):
+                existing.reset_circuit()
         if refresh or machine_id not in self._snapshots:
             return await self.refresh_machine(machine_id)
         return self._snapshots[machine_id]

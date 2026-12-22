@@ -38,6 +38,7 @@
     "http:herdr:WEBSOCKET /api/dashboard/herdr/chat-ws": {"kind": "transport", "reason": "单会话结构化对话流与审批状态的只读实时增量推送通道；同一会话快照由 herdr.chat 镜像", "decision": ""},
     "http:herdr:WEBSOCKET /api/dashboard/herdr/design/live": {"kind": "transport", "reason": "Herdr 设计侧栏的只出不进实时修订推送通道，按 herdr:* 会话作用域经 DESIGN_BRIDGE 转发，同 design/live", "decision": ""},
     "http:herdr:WEBSOCKET /api/dashboard/herdr/events": {"kind": "transport", "reason": "多机器 Herdr 事件与状态变更的只读实时推送通道；完整拓扑由 herdr.fleet 镜像", "decision": ""},
+    "http:herdr:WEBSOCKET /api/dashboard/herdr/screen-ws": {"kind": "transport", "reason": "单窗格终端屏幕的哈希去重实时推送通道；同一屏幕快照由 herdr.screen 镜像", "decision": ""},
     "http:phone_assist:GET /api/phone-assist/health": {"kind": "transport", "reason": "手机浮层连通性健康探针", "decision": ""},
     "http:phone_assist:GET /api/phone-assist/sheet": {"kind": "view_only", "reason": "半屏浮层 WebView 的静态 HTML 页面", "decision": ""},
     "http:phone_assist:GET /api/phone-assist/stream/{session_id}": {"kind": "transport", "reason": "半屏浮层的会话消息与逐字草稿 SSE 订阅流；同一会话的快照由 phone_assist.history 镜像", "decision": ""},
