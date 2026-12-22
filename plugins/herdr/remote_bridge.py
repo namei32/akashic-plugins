@@ -1741,8 +1741,12 @@ def respond(req):
 start_sub_thread()
 start_mcp_socket_server()
 emit({"kind": "hello", "home": str(Path.home()), "mcp_socket": str(_mcp_sock_path())})
-_ASYNC_OPS = {"model_catalog", "list_files", "browse_workspace", "read_workspace_file", "read_workspace_binary", "git_status", "git_diff", "sync_agent_assets"}
-_ASYNC_SEM = threading.BoundedSemaphore(16)
+_ASYNC_OPS = {
+    "model_catalog", "list_files", "browse_workspace", "read_workspace_file",
+    "read_workspace_binary", "git_status", "git_diff", "sync_agent_assets",
+    "session_metas", "locate_transcript", "read_slice", "read_tail", "read_agy_full", "file_stat",
+}
+_ASYNC_SEM = threading.BoundedSemaphore(24)
 
 def _run_async_req(req):
     try:
@@ -1750,7 +1754,7 @@ def _run_async_req(req):
     finally:
         _ASYNC_SEM.release()
 
-with ThreadPoolExecutor(max_workers=4) as worker_pool:
+with ThreadPoolExecutor(max_workers=6) as worker_pool:
     for raw in sys.stdin:
         if not raw.strip():
             continue
@@ -1805,7 +1809,6 @@ class RemoteHerdrClient:
         self._callbacks: set[EventCallback] = set()
         self._lock = asyncio.Lock()
         self._write_lock = asyncio.Lock()
-        self._windows_request_lock = asyncio.Lock()
         self.last_sub_error = ""
         self._subscription_ready = False
         self.remote_home: str = ""
@@ -2088,9 +2091,6 @@ class RemoteHerdrClient:
             await asyncio.wait_for(proc.stdin.drain(), timeout=min(5.0, timeout))
 
     async def _request(self, op: str, params: dict[str, Any], timeout: float = 15.0) -> dict[str, Any]:
-        if self.machine.transport == "windows_host":
-            async with self._windows_request_lock:
-                return await self._request_once(op, params, timeout)
         return await self._request_once(op, params, timeout)
 
     async def _request_once(self, op: str, params: dict[str, Any], timeout: float) -> dict[str, Any]:

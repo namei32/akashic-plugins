@@ -97,6 +97,9 @@ class HerdrService:
         self._queued_prompts: dict[str, tuple[str, list[str] | None, str]] = {}
         self._transcript_cache: dict[tuple[str, str, str], str] = {}
         self._pane_transcript_cache: dict[tuple[str, str, str], tuple[float, str]] = {}
+        self._pane_transcript_miss: dict[tuple[str, str, str], tuple[float, int, str, str]] = {}
+        self._approval_probe_ts: dict[str, tuple[float, dict[str, Any] | None]] = {}
+        self._bg_refresh_tasks: dict[str, asyncio.Task[None]] = {}
         self._pane_first_seen: dict[str, float] = {}
         self._pane_settings: dict[str, dict[str, str]] = {}
         self._pending_model_switches: dict[str, tuple[str, str]] = {}
@@ -300,6 +303,9 @@ class HerdrService:
         for task in list(self._pending_drain_tasks.values()):
             task.cancel()
         self._pending_drain_tasks.clear()
+        for task in list(self._bg_refresh_tasks.values()):
+            task.cancel()
+        self._bg_refresh_tasks.clear()
         watchers = list(self._watchers.values())
         for stop, task in watchers:
             stop.set()
@@ -414,6 +420,58 @@ class HerdrService:
                 if cid:
                     excluded.add(cid)
         return since_ms, excluded, has_rival
+
+    @staticmethod
+    def _snapshot_broadcast_sig(snap: dict[str, Any] | None) -> str:
+        if not isinstance(snap, dict):
+            return ""
+        slim_projects = [
+            {
+                "workspace_id": p.get("workspace_id"),
+                "label": p.get("label"),
+                "cwd": p.get("cwd"),
+                "sessions": [
+                    {k: v for k, v in s.items() if k != "revision"}
+                    for s in (p.get("sessions") or [])
+                    if isinstance(s, dict)
+                ],
+            }
+            for p in (snap.get("projects") or [])
+            if isinstance(p, dict)
+        ]
+        return json.dumps(
+            {
+                "online": snap.get("online"),
+                "error": snap.get("error"),
+                "projects": slim_projects,
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+
+    def _schedule_machine_refresh(self, machine_id: str) -> None:
+        if self._closed:
+            return
+        existing = self._bg_refresh_tasks.get(machine_id)
+        if existing and not existing.done():
+            return
+
+        async def _run() -> None:
+            try:
+                await self.refresh_machine(machine_id)
+            except Exception:
+                logger.debug("Background machine refresh failed for %s", machine_id, exc_info=True)
+            finally:
+                if self._bg_refresh_tasks.get(machine_id) is asyncio.current_task():
+                    self._bg_refresh_tasks.pop(machine_id, None)
+
+        self._bg_refresh_tasks[machine_id] = asyncio.create_task(_run(), name=f"herdr-bg-refresh-{machine_id}")
+
+    async def _refresh_after_input(self, machine_id: str) -> None:
+        if self.watches.active(machine_id):
+            await self.refresh_machine(machine_id)
+        else:
+            self._schedule_machine_refresh(machine_id)
 
     def _wake(self, machine_id: str) -> None:
         self._reconcile_wake.setdefault(machine_id, asyncio.Event()).set()
@@ -587,7 +645,7 @@ class HerdrService:
         self._snapshots[machine_id] = snap
         if not was_active and self._has_active_work(machine_id):
             self._wake(machine_id)
-        if broadcast and snap != prev:
+        if broadcast and self._snapshot_broadcast_sig(snap) != self._snapshot_broadcast_sig(prev):
             self._broadcast({"type": "snapshot", "machine_id": machine_id})
         return snap
 
@@ -659,8 +717,9 @@ class HerdrService:
         machines: list[dict[str, Any]] = []
         blocked_count = 0
         working_count = 0
-        for cfg in self.registry.list():
-            snap = await self.machine_snapshot(cfg.id, refresh)
+        cfgs = self.registry.list()
+        snaps = await asyncio.gather(*(self.machine_snapshot(cfg.id, refresh) for cfg in cfgs))
+        for cfg, snap in zip(cfgs, snaps, strict=True):
             machines.append(snap)
             use_host_local = (
                 cfg.transport == "local"
@@ -854,7 +913,8 @@ class HerdrService:
         now = time.monotonic()
         if not refresh and key in self._catalog_cache:
             ts, cached = self._catalog_cache[key]
-            ttl = 300.0 if cached.get("state") == "ready" else 15.0
+            state = cached.get("state")
+            ttl = 300.0 if state == "ready" else (60.0 if state == "unsupported" else 15.0)
             if now - ts < ttl:
                 return cached
             # 有已就绪缓存时：先返回并静默刷新，不让用户盯着"正在读取模型…"等待 5 秒。
@@ -1362,7 +1422,8 @@ class HerdrService:
         if target_name:
             try:
                 res = await client.call("agent.prompt", {"target": target_name, "text": full_text}, timeout=15.0)
-                await self.refresh_machine(machine_id)
+                self._pane_transcript_miss = {k: v for k, v in self._pane_transcript_miss.items() if k[0] != machine_id or k[2] != pane_id}
+                await self._refresh_after_input(machine_id)
                 return res
             except HerdrError as exc:
                 if "not an active named agent" not in str(exc) and "unknown variant" not in str(exc):
@@ -1372,7 +1433,8 @@ class HerdrService:
         await client.call("pane.send_text", {"pane_id": pane_id, "text": full_text}, timeout=10.0)
         await asyncio.sleep(0.15)
         res = await client.call("pane.send_keys", {"pane_id": pane_id, "keys": ["enter"]}, timeout=10.0)
-        await self.refresh_machine(machine_id)
+        self._pane_transcript_miss = {k: v for k, v in self._pane_transcript_miss.items() if k[0] != machine_id or k[2] != pane_id}
+        await self._refresh_after_input(machine_id)
         return res
 
     def _find_pane_meta(self, machine_id: str, pane_id: str) -> dict[str, Any] | None:
@@ -1435,12 +1497,18 @@ class HerdrService:
                 pane_cache_key = (machine_id, ag_low, pane_id)
                 now_mono = time.monotonic()
                 cached_entry = self._pane_transcript_cache.get(pane_cache_key)
+                miss_entry = self._pane_transcript_miss.get(pane_cache_key)
+                miss_backoff = 0.0
+                if miss_entry and miss_entry[2] == term_title and miss_entry[3] == status:
+                    miss_backoff = min(12.0, 2.5 * (2 ** min(miss_entry[1] - 1, 2)))
                 if (
                     cached_entry
-                    and now_mono - cached_entry[0] < 4.0
+                    and now_mono - cached_entry[0] < 30.0
                     and (isinstance(client, RemoteHerdrClient) or Path(cached_entry[1]).is_file())
                 ):
                     transcript_path = cached_entry[1]
+                elif miss_entry and now_mono - miss_entry[0] < miss_backoff:
+                    transcript_path = None
                 else:
                     since_ms, excluded_ids, has_cwd_rival = self._pane_discovery_context(
                         machine_id, pane_id, ag_low, cwd
@@ -1472,7 +1540,10 @@ class HerdrService:
                         transcript_path = str(local_p) if local_p else None
                     if transcript_path:
                         self._pane_transcript_cache[pane_cache_key] = (now_mono, transcript_path)
+                        self._pane_transcript_miss.pop(pane_cache_key, None)
                     else:
+                        prev_misses = miss_entry[1] if (miss_entry and miss_entry[2] == term_title and miss_entry[3] == status) else 0
+                        self._pane_transcript_miss[pane_cache_key] = (now_mono, prev_misses + 1, term_title, status)
                         self._pane_transcript_cache.pop(pane_cache_key, None)
             agent = ag or agent
 
@@ -1564,29 +1635,35 @@ class HerdrService:
 
         approval: dict[str, Any] | None = None
         if status == "blocked" or (not transcript_path and status != "working"):
-            try:
-                vis = await client.call("pane.read", {"pane_id": pane_id, "source": "visible", "format": "text"}, timeout=4.0)
-                vis_text = str((vis.get("read") or {}).get("text") or "")
-                approval = parse_blocked_screen(vis_text)
-                if not approval and status == "blocked" and vis_text.strip():
-                    # 防止 herdr 守护进程因 Codex 底部 warning/运行状态误报 blocked 而伪造无法解除的假确认卡
-                    screen_state = classify_visible_screen(vis_text)
-                    if screen_state == "working":
-                        status = "working"
-                        self._patch_snapshot_pane_status(machine_id, pane_id, "working")
-                    elif screen_state == "idle":
-                        status = "idle"
-                        self._patch_snapshot_pane_status(machine_id, pane_id, "idle")
-                        queued = self._queued_prompts.pop(q_key, None)
-                        if queued:
-                            q_text, q_imgs, q_agent = queued
-                            asyncio.create_task(
-                                self.send_prompt(machine_id, pane_id, q_text, image_paths=q_imgs, agent_name=q_agent)
-                            )
-                    else:
-                        approval = raw_fallback_prompt(vis_text)
-            except HerdrError:
-                approval = None
+            now_probe = time.monotonic()
+            cached_probe = self._approval_probe_ts.get(q_key)
+            if status != "blocked" and cached_probe and now_probe - cached_probe[0] < 4.0:
+                approval = cached_probe[1]
+            else:
+                try:
+                    vis = await client.call("pane.read", {"pane_id": pane_id, "source": "visible", "format": "text"}, timeout=4.0)
+                    vis_text = str((vis.get("read") or {}).get("text") or "")
+                    approval = parse_blocked_screen(vis_text)
+                    if not approval and status == "blocked" and vis_text.strip():
+                        # 防止 herdr 守护进程因 Codex 底部 warning/运行状态误报 blocked 而伪造无法解除的假确认卡
+                        screen_state = classify_visible_screen(vis_text)
+                        if screen_state == "working":
+                            status = "working"
+                            self._patch_snapshot_pane_status(machine_id, pane_id, "working")
+                        elif screen_state == "idle":
+                            status = "idle"
+                            self._patch_snapshot_pane_status(machine_id, pane_id, "idle")
+                            queued = self._queued_prompts.pop(q_key, None)
+                            if queued:
+                                q_text, q_imgs, q_agent = queued
+                                asyncio.create_task(
+                                    self.send_prompt(machine_id, pane_id, q_text, image_paths=q_imgs, agent_name=q_agent)
+                                )
+                        else:
+                            approval = raw_fallback_prompt(vis_text)
+                    self._approval_probe_ts[q_key] = (now_probe, approval)
+                except HerdrError:
+                    approval = None
 
         pending_sw = self._pending_model_switches.get(q_key)
         pending_perm = self._pending_permission_switches.get(q_key)
@@ -1685,7 +1762,7 @@ class HerdrService:
         async with lock:
             client = self._client_for(machine_id)
             res = await client.call("pane.send_keys", {"pane_id": pane_id, "keys": keys}, timeout=5.0)
-            await self.refresh_machine(machine_id)
+            await self._refresh_after_input(machine_id)
             return res
 
     async def visible_approval(self, machine_id: str, pane_id: str) -> dict[str, Any]:
