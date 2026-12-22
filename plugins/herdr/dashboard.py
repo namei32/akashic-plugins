@@ -665,19 +665,27 @@ def register(app: FastAPI, context: DashboardContext) -> None:
             while True:
                 try:
                     res = await service.get_chat(machine_id, pane_id, from_offset=cur_offset, mode="since")
+                except HerdrUnavailableError:
+                    await asyncio.sleep(1.5)
+                    continue
                 except HerdrError as exc:
                     if exc.code in {"pane_not_found", "not_found"}:
                         await socket.send_text(json.dumps({"type": "closed", "message": str(exc)}, ensure_ascii=False))
                         return
                     await asyncio.sleep(1.0)
                     continue
+                except Exception:
+                    await asyncio.sleep(1.5)
+                    continue
                 tp = res.get("transcript_path")
-                if tp and last_tp and tp != last_tp:
+                late_large = bool(tp and last_tp is None and cur_offset == 0 and int(res.get("size") or 0) > 512 * 1024)
+                if (tp and last_tp and tp != last_tp) or late_large:
                     res = await service.get_chat(machine_id, pane_id, mode="tail", limit=60)
                     res["reset"] = True
                 if tp:
                     last_tp = str(tp)
-                next_off = int(res.get("offset") or cur_offset)
+                raw_off = res.get("offset")
+                next_off = int(raw_off) if raw_off is not None else cur_offset
                 sig = json.dumps(
                     {
                         "status": res.get("status"),

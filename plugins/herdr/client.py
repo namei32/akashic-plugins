@@ -311,7 +311,7 @@ class LocalHerdrClient:
                 end = read_start + last_nl + 1
                 raw = raw[: last_nl + 1]
             else:
-                return {"exists": True, "size": size, "start_offset": 0, "end_offset": 0, "has_older": False, "data": b""}
+                return {"exists": True, "size": size, "start_offset": end, "end_offset": end, "has_older": read_start > 0, "data": b""}
         # 头部若不在字节 0，跳过首个截断残行
         start = read_start
         if start > 0:

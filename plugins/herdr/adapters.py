@@ -835,12 +835,9 @@ def locate_local_transcript(
     if a == "agy":
         conv_id = value.strip().lower() if value and _SESSION_ID_RE.match(value) else ""
         if not conv_id:
-            proc_hit, pane_seen = _scan_proc_for_pane("agy", pane_id)
+            proc_hit, _pane_seen = _scan_proc_for_pane("agy", pane_id)
             if proc_hit and _SESSION_ID_RE.match(proc_hit):
                 conv_id = proc_hit.lower()
-            elif pane_seen:
-                # 活进程已就位但尚未打开 presence/<uuid>.lock，等待其落盘而非回退到历史会话。
-                return None
         if not conv_id and cwd and not has_cwd_rival:
             conv_id = _locate_agy_by_summaries_db(cwd, since_ms=since_ms, excluded_ids=excluded_ids) or ""
         if not conv_id:
@@ -852,20 +849,60 @@ def locate_local_transcript(
         return None
     if a == "codex":
         if not value or not _SESSION_ID_RE.match(value):
-            # 优先用 Herdr 上报的终端标题精确匹配 ~/.codex/session_index.jsonl（支持 TUI /resume 恢复任意历史会话）
+            excl = {str(x).lower() for x in (excluded_ids or ()) if x}
             cleaned_tt = clean_terminal_title(terminal_title)
             if cleaned_tt:
                 id_by_name, _ = _codex_session_index()
                 matched_id = id_by_name.get(cleaned_tt.lower())
-                if matched_id:
+                if matched_id and matched_id.lower() not in excl:
                     hit = locate_local_transcript("codex", "id", matched_id, cwd)
                     if hit:
                         return hit
-            proc_hit, pane_seen = _scan_proc_for_pane("codex", pane_id)
+                # 兜底查 state_*.sqlite（与远端桥一致，并优先匹配 cwd）
+                codex_home = Path(os.environ.get("CODEX_HOME") or home / ".codex")
+                resolved_cwd = ""
+                if cwd:
+                    try:
+                        resolved_cwd = str(Path(cwd).expanduser().resolve())
+                    except OSError:
+                        resolved_cwd = ""
+                try:
+                    dbs = sorted(codex_home.glob("state_*.sqlite"), key=lambda p: p.stat().st_mtime, reverse=True)
+                except OSError:
+                    dbs = []
+                for dbp in dbs:
+                    con: sqlite3.Connection | None = None
+                    try:
+                        con = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True, timeout=1.0)
+                        rows = con.execute(
+                            "SELECT id, rollout_path, cwd FROM threads WHERE lower(name) = ? ORDER BY updated_at DESC LIMIT 8",
+                            (cleaned_tt.lower(),),
+                        ).fetchall()
+                    except (sqlite3.Error, OSError):
+                        continue
+                    finally:
+                        if con is not None:
+                            con.close()
+                    fallback_hit: Path | None = None
+                    for tid, rpath, rcwd in rows:
+                        if not isinstance(tid, str) or tid.lower() in excl:
+                            continue
+                        cand = Path(rpath) if isinstance(rpath, str) and rpath and Path(rpath).is_file() else locate_local_transcript("codex", "id", tid, cwd)
+                        if not cand:
+                            continue
+                        if resolved_cwd and isinstance(rcwd, str) and rcwd:
+                            try:
+                                if str(Path(rcwd).expanduser().resolve()) == resolved_cwd:
+                                    return cand
+                            except OSError:
+                                pass
+                        if fallback_hit is None:
+                            fallback_hit = cand
+                    if fallback_hit:
+                        return fallback_hit
+            proc_hit, _pane_seen = _scan_proc_for_pane("codex", pane_id)
             if proc_hit and Path(proc_hit).is_file():
                 return Path(proc_hit)
-            if pane_seen:
-                return None
             if has_cwd_rival:
                 return None
             return _locate_codex_by_cwd(cwd, since_ms=since_ms, excluded_ids=excluded_ids)
@@ -885,10 +922,29 @@ def locate_local_transcript(
                     if mtime > best_mtime:
                         best, best_mtime = p, mtime
         return best
-    if not value or not _SESSION_ID_RE.match(value):
-        return None
     if a == "claude":
         proj_root = Path(os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude") / "projects"
+        if not value or not _SESSION_ID_RE.match(value):
+            if not cwd or has_cwd_rival or since_ms <= 0.0:
+                return None
+            slug = re.sub(r"[^A-Za-z0-9]", "-", cwd)
+            proj_dir = proj_root / slug
+            if not proj_dir.is_dir():
+                return None
+            excl = {str(x).lower() for x in (excluded_ids or ()) if x}
+            cutoff_s = (since_ms - 5000.0) / 1000.0
+            best_p: Path | None = None
+            best_mt = -1.0
+            for cand in proj_dir.glob("*.jsonl"):
+                if cand.stem.lower() in excl or not _SESSION_ID_RE.match(cand.stem):
+                    continue
+                try:
+                    mt = cand.stat().st_mtime
+                except OSError:
+                    continue
+                if mt >= cutoff_s and mt > best_mt:
+                    best_p, best_mt = cand, mt
+            return best_p
         if cwd:
             slug = re.sub(r"[^A-Za-z0-9]", "-", cwd)
             cand = proj_root / slug / f"{value}.jsonl"
@@ -1329,11 +1385,14 @@ def parse_codex_chunk(
             if role not in {"user", "assistant"}:
                 continue
             raw_parts = payload.get("content")
-            parts: list[Any] = raw_parts if isinstance(raw_parts, list) else []
+            if isinstance(raw_parts, str):
+                parts: list[Any] = [{"type": "text", "text": raw_parts}]
+            else:
+                parts = raw_parts if isinstance(raw_parts, list) else []
             texts = [
                 str(p.get("text") or "")
                 for p in parts
-                if isinstance(p, dict) and p.get("type") in {"input_text", "output_text"}
+                if isinstance(p, dict) and p.get("type") in {"input_text", "output_text", "text"}
             ]
             body = "\n".join(texts).strip()
             if role == "user":
@@ -1563,14 +1622,18 @@ def _load_agy_full_map(transcript_path: Path | None) -> dict[int, dict[str, Any]
         return {}
     by_step: dict[int, dict[str, Any]] = {}
     try:
-        for line in full_file.read_bytes().splitlines():
-            if not line.strip():
-                continue
+        raw_lines = full_file.read_bytes().splitlines()
+    except OSError:
+        return {}
+    for line in raw_lines:
+        if not line.strip():
+            continue
+        try:
             obj = json.loads(line.decode("utf-8", errors="replace"))
-            if isinstance(obj, dict) and isinstance(obj.get("step_index"), int):
-                by_step[obj["step_index"]] = obj
-    except (OSError, json.JSONDecodeError):
-        pass
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("step_index"), int):
+            by_step[obj["step_index"]] = obj
     return by_step
 
 
@@ -1601,14 +1664,14 @@ def parse_agy_chunk(
             continue
         records.append(rec)
 
-    # Drop superseded steps on rewind (keep latest occurrence of any rewound step_index).
+    # Keep the latest occurrence of each step_index without dropping higher-step replies on async out-of-order updates.
+    seen_steps: set[int] = set()
     kept: list[dict[str, Any]] = []
-    min_step: int | None = None
     for rec in reversed(records):
         st = int(rec["step_index"])
-        if min_step is not None and st >= min_step:
+        if st in seen_steps:
             continue
-        min_step = st
+        seen_steps.add(st)
         kept.append(rec)
     kept.reverse()
 
