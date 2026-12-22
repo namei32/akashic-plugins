@@ -334,6 +334,9 @@ def test_remote_bridge_session_metas_and_service_enrichment(tmp_path: Path, monk
             async def session_metas(self, items: list[dict[str, object]]) -> dict[str, dict[str, object]]:
                 return {"w8:p7Z": {"title": "Alma UI Rendering Analysis", "model": "gemini-4-neon-high", "last_active_ms": 1700000000000}}
 
+            async def call(self, method: str, params: dict[str, object] | None = None, timeout: float = 10.0) -> dict[str, object]:
+                return {}
+
             async def close(self) -> None:
                 pass
 

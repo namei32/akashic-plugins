@@ -195,6 +195,95 @@
   list-style: none;
 }
 
+.herdr-wt-subgroup {
+  list-style: none;
+  margin-top: 2px;
+}
+.herdr-wt-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  border-radius: var(--ak-radius-sm);
+}
+.herdr-wt-open {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 26px;
+  align-items: center;
+  gap: 6px;
+  padding-inline: 8px 54px;
+  border: 0;
+  border-radius: var(--ak-radius-sm);
+  background: transparent;
+  color: var(--ak-ink-secondary);
+  font: inherit;
+  font-size: 0.75rem;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.herdr-wt-open svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  color: var(--ak-ink-muted);
+}
+.herdr-wt-branch {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--ak-type-technical);
+}
+.herdr-wt-new {
+  position: absolute;
+  top: 50%;
+  right: 30px;
+  width: 24px;
+  height: 24px;
+  transform: translateY(-50%);
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ak-radius-sm);
+  background: transparent;
+  color: var(--ak-ink-muted);
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+@media (hover: hover) {
+  .herdr-wt-row:hover .herdr-wt-open {
+    background: color-mix(in oklab, var(--ak-ink-primary) 5%, transparent);
+    color: var(--ak-ink-primary);
+  }
+  .herdr-wt-row:hover .herdr-wt-new,
+  .herdr-wt-row:hover .herdr-row-menu-btn { opacity: 1; }
+  .herdr-wt-new:hover {
+    background: color-mix(in oklab, var(--ak-ink-primary) 7%, transparent);
+    color: var(--ak-ink-primary);
+  }
+}
+@media (hover: none) {
+  .herdr-wt-new { opacity: 1; }
+}
+.herdr-wt-row:focus-within .herdr-wt-new,
+.herdr-wt-row:focus-within .herdr-row-menu-btn { opacity: 1; }
+.herdr-wt-sessions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: 1px;
+  margin: 1px 0 2px 14px;
+  padding: 0 0 0 8px;
+  border-inline-start: 1px solid var(--ak-rule-subtle);
+  list-style: none;
+}
+
 .herdr-session-item { list-style: none; }
 .herdr-group-more-item { list-style: none; margin-top: 2px; }
 .herdr-group-more-btn {

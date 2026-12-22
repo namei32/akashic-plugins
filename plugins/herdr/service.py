@@ -109,6 +109,7 @@ class HerdrService:
         self._pending_permission_switches: dict[str, str] = {}
         self._pending_drain_tasks: dict[str, asyncio.Task[None]] = {}
         self._pr_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        self._wt_cache: dict[str, tuple[float, dict[str, dict[str, Any]]]] = {}
         self._ui_state: dict[str, Any] = {
             "pins": [],
             "mutes": [],
@@ -289,6 +290,7 @@ class HerdrService:
         if task and not task.done():
             task.cancel()
         self._remote_meta_last_fetch.pop(machine_id, None)
+        self._wt_cache.pop(machine_id, None)
         prefix = f"{machine_id}/"
         keys = (
             {k for k in self._queued_prompts if k.startswith(prefix)}
@@ -530,6 +532,9 @@ class HerdrService:
                 client = self._client_for(machine_id)
 
                 async def on_event(ev: dict[str, Any]) -> None:
+                    ev_name = str(ev.get("event") or "")
+                    if ev_name.startswith(("worktree.", "workspace.")):
+                        self._wt_cache.pop(machine_id, None)
                     await self.refresh_machine(machine_id, broadcast=False)
                     self._broadcast({"type": "event", "machine_id": machine_id, "event": ev.get("event")})
 
@@ -780,8 +785,75 @@ class HerdrService:
 
         self._remote_meta_tasks[machine_id] = asyncio.create_task(_run(), name=f"herdr-meta-{machine_id}")
 
+    async def _apply_worktree_links(self, machine_id: str, snap: dict[str, Any], *, force: bool = False) -> None:
+        """通过 worktree.list 识别仓库主检出与 linked worktree 父子关系，按 repo_key 去重并缓存 30s。"""
+        now = time.monotonic()
+        cached = self._wt_cache.get(machine_id)
+        if not force and cached and now - cached[0] < 30.0:
+            links = cached[1]
+        else:
+            client = self._client_for(machine_id)
+            links = {}
+            seen_repos: set[str] = set()
+            seen_ws: set[str] = set()
+            for proj in snap.get("projects") or []:
+                ws_id = str(proj.get("workspace_id") or "")
+                if not ws_id or ws_id in seen_ws:
+                    continue
+                seen_ws.add(ws_id)
+                try:
+                    res = await client.call("worktree.list", {"workspace_id": ws_id}, timeout=3.0)
+                except (HerdrError, TimeoutError, OSError):
+                    continue
+                if not isinstance(res, dict):
+                    continue
+                raw_src = res.get("source")
+                source: dict[str, Any] = raw_src if isinstance(raw_src, dict) else {}
+                repo_key = str(source.get("repo_key") or source.get("repo_root") or "")
+                if repo_key and repo_key in seen_repos:
+                    continue
+                if repo_key:
+                    seen_repos.add(repo_key)
+                repo_root = str(source.get("repo_root") or "")
+                repo_name = str(source.get("repo_name") or "")
+                raw_wts = res.get("worktrees")
+                wts: list[Any] = raw_wts if isinstance(raw_wts, list) else []
+                main_ws_id = ""
+                for w in wts:
+                    if isinstance(w, dict) and not w.get("is_linked_worktree") and w.get("open_workspace_id"):
+                        main_ws_id = str(w["open_workspace_id"])
+                        break
+                for w in wts:
+                    if not isinstance(w, dict):
+                        continue
+                    ow_id = str(w.get("open_workspace_id") or "")
+                    if not ow_id:
+                        continue
+                    is_linked = bool(w.get("is_linked_worktree"))
+                    links[ow_id] = {
+                        "is_worktree": is_linked,
+                        "parent_workspace_id": main_ws_id if (is_linked and main_ws_id and main_ws_id != ow_id) else "",
+                        "repo_root": repo_root,
+                        "repo_name": repo_name,
+                        "worktree_path": str(w.get("path") or ""),
+                        "branch": str(w.get("branch") or ""),
+                    }
+                    seen_ws.add(ow_id)
+            self._wt_cache[machine_id] = (now, links)
+        for proj in snap.get("projects") or []:
+            ws_id = str(proj.get("workspace_id") or "")
+            meta = links.get(ws_id) or {}
+            proj["is_worktree"] = bool(meta.get("is_worktree", False))
+            proj["parent_workspace_id"] = str(meta.get("parent_workspace_id") or "")
+            proj["repo_root"] = str(meta.get("repo_root") or "")
+            proj["repo_name"] = str(meta.get("repo_name") or "")
+            proj["worktree_path"] = str(meta.get("worktree_path") or "")
+            if not proj.get("branch") and meta.get("branch"):
+                proj["branch"] = str(meta["branch"])
+
     async def machine_snapshot(self, machine_id: str, refresh: bool = False) -> dict[str, Any]:
         if refresh:
+            self._wt_cache.pop(machine_id, None)
             existing = self._clients.get(machine_id)
             if isinstance(existing, RemoteHerdrClient):
                 existing.reset_circuit()
@@ -802,6 +874,8 @@ class HerdrService:
         snaps = await asyncio.gather(*(self.machine_snapshot(cfg.id, refresh) for cfg in cfgs))
         for cfg, snap in zip(cfgs, snaps, strict=True):
             machines.append(snap)
+            if snap.get("online") and snap.get("projects"):
+                await self._apply_worktree_links(cfg.id, snap, force=refresh)
             use_host_local = (
                 cfg.transport == "local"
                 and self._host_streams is not None
@@ -1065,6 +1139,7 @@ class HerdrService:
         wt_pane = str((wt.get("root_pane") or {}).get("pane_id") or "")
         wt_info = wt.get("worktree") if isinstance(wt.get("worktree"), dict) else {}
         wt_path = str((wt_info or {}).get("path") or "")
+        self._wt_cache.pop(machine_id, None)
         await self.refresh_machine(machine_id)
         return {"machine_id": machine_id, "workspace_id": wt_ws, "pane_id": wt_pane, "branch": br, "path": wt_path}
 
@@ -1084,6 +1159,7 @@ class HerdrService:
         if not params:
             raise HerdrError("bad_request", "移除 worktree 需提供 workspace_id 或 path")
         res = await client.call("worktree.remove", params, timeout=20.0)
+        self._wt_cache.pop(machine_id, None)
         await self.refresh_machine(machine_id)
         return {"ok": True, "result": res}
 
@@ -1484,6 +1560,8 @@ class HerdrService:
                 "last_branch": resolved_branch,
             }
             self._save_ui_state()
+        if resolved_branch:
+            self._wt_cache.pop(machine_id, None)
         await self.refresh_machine(machine_id)
         return {
             "machine_id": machine_id,

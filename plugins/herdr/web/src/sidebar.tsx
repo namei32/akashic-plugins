@@ -217,6 +217,8 @@ export interface SidebarProps {
   onRestartSession?: (machineId: string, paneId: string) => void;
   onForkSession?: (machine: HerdrMachineMeta, project: HerdrProjectMeta, session: HerdrSessionMeta, withWorktree: boolean) => void;
   onCreateWorktree?: (machine: HerdrMachineMeta, project: HerdrProjectMeta) => void;
+  onOpenProjectDiff?: (machine: HerdrMachineMeta, project: HerdrProjectMeta) => void;
+  onRemoveWorktree?: (machine: HerdrMachineMeta, project: HerdrProjectMeta, force: boolean) => Promise<void>;
   onPeekScreen: (machine: HerdrMachineMeta, project: HerdrProjectMeta, session: HerdrSessionMeta) => void;
   onOpenNewProject: (machine: HerdrMachineMeta) => void;
   onOpenMachines: () => void;
@@ -250,6 +252,8 @@ export const HerdrSidebar = memo(function HerdrSidebar(props: SidebarProps) {
     onRestartSession,
     onForkSession,
     onCreateWorktree,
+    onOpenProjectDiff,
+    onRemoveWorktree,
     onPeekScreen,
     onOpenNewProject,
     onOpenMachines,
@@ -272,6 +276,8 @@ export const HerdrSidebar = memo(function HerdrSidebar(props: SidebarProps) {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [expandedAllProjects, setExpandedAllProjects] = useState<Record<string, boolean>>({});
   const [armedCloseKey, setArmedCloseKey] = useState<string | null>(null);
+  const [armedWtKey, setArmedWtKey] = useState<string | null>(null);
+  const [forceWtKeys, setForceWtKeys] = useState<Record<string, boolean>>({});
   const [renamingKey, setRenamingKey] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [archiveOpen, setArchiveOpen] = useState(false);
@@ -284,6 +290,7 @@ export const HerdrSidebar = memo(function HerdrSidebar(props: SidebarProps) {
     window.clearTimeout(confirmTimerRef.current);
     confirmTimerRef.current = 0;
     setArmedCloseKey(null);
+    setArmedWtKey(null);
   }, []);
 
   const clearHoverCard = useCallback(() => {
@@ -893,128 +900,276 @@ export const HerdrSidebar = memo(function HerdrSidebar(props: SidebarProps) {
                       <p className="herdr-machine-hint">{machine.error || "离线或 Herdr 未启动"}</p>
                     ) : null}
 
-                    {machine.projects.map((proj) => {
-                      const projKey = `${machine.id}:${proj.workspace_id}`;
-                      const activeSessions = proj.sessions.filter((s) => !s.archived);
-                      const isOpen = !collapsed[projKey];
-                      const prs = prMap?.[`${machine.id}:${proj.cwd}`] ?? [];
-                      const topPr = prs[0];
-                      // 与 Akashic GroupNavigationRow 同一口径：超过 6 条默认截断为 5 条，若当前活跃会话在截断外则自动顶入第 5 位。
-                      const truncated = !searching && activeSessions.length > GROUP_SESSION_LIMIT + 1;
-                      const showAll = Boolean(expandedAllProjects[projKey]);
-                      const shownSessions = (() => {
-                        if (!truncated || showAll) return activeSessions;
-                        const head = activeSessions.slice(0, GROUP_SESSION_LIMIT);
-                        const activeHit = activeSessions.find((s) => `${machine.id}/${s.pane_id}` === selectedKey);
-                        if (activeHit && !head.includes(activeHit)) {
-                          return [...head.slice(0, GROUP_SESSION_LIMIT - 1), activeHit];
+                    {(() => {
+                      const openWsIds = new Set(machine.projects.map((x) => x.workspace_id));
+                      const childrenByParent = new Map<string, HerdrProjectMeta[]>();
+                      const topProjects: HerdrProjectMeta[] = [];
+                      for (const item of machine.projects) {
+                        if (item.is_worktree && item.parent_workspace_id && openWsIds.has(item.parent_workspace_id)) {
+                          const list = childrenByParent.get(item.parent_workspace_id) ?? [];
+                          list.push(item);
+                          childrenByParent.set(item.parent_workspace_id, list);
+                        } else {
+                          topProjects.push(item);
                         }
-                        return head;
-                      })();
-                      const hiddenCount = activeSessions.length - shownSessions.length;
+                      }
 
-                      const projectActions: NavigationRowAction[] = [
-                        {
-                          label: "新建会话",
-                          icon: <MenuActionIcon kind="new" />,
-                          onSelect: () => {
-                            onNewSession(machine.id, proj);
-                            onCloseDrawer();
+                      const buildWorktreeActions = (wt: HerdrProjectMeta, wtKey: string): NavigationRowAction[] => {
+                        const isArmed = armedWtKey === wtKey;
+                        const needsForce = Boolean(forceWtKeys[wtKey]);
+                        const acts: NavigationRowAction[] = [
+                          {
+                            label: "新建会话",
+                            icon: <MenuActionIcon kind="new" />,
+                            onSelect: () => {
+                              onNewSession(machine.id, wt);
+                              onCloseDrawer();
+                            },
                           },
-                        },
-                        ...(onCreateWorktree
-                          ? [
-                              {
-                                label: "新建 Worktree 分支",
-                                icon: <MenuActionIcon kind="branch" />,
-                                onSelect: () => {
-                                  onCreateWorktree(machine, proj);
-                                  onCloseDrawer();
+                          ...(onOpenProjectDiff && machine.transport !== "windows_host"
+                            ? [
+                                {
+                                  label: "查看改动 Diff",
+                                  icon: <MenuActionIcon kind="peek" />,
+                                  onSelect: () => {
+                                    onOpenProjectDiff(machine, wt);
+                                    onCloseDrawer();
+                                  },
                                 },
-                              },
-                            ]
-                          : []),
-                        {
-                          label: "刷新状态",
-                          icon: <MenuActionIcon kind="refresh" />,
-                          onSelect: () => onRefresh(),
-                        },
-                      ];
+                              ]
+                            : []),
+                          ...(onRemoveWorktree
+                            ? [
+                                {
+                                  label: isArmed
+                                    ? needsForce
+                                      ? "确认强制清理 Worktree"
+                                      : "确认清理 Worktree"
+                                    : needsForce
+                                      ? "强制清理 Worktree"
+                                      : "清理 Worktree",
+                                  danger: true,
+                                  icon: <MenuActionIcon kind="close" />,
+                                  onSelect: (ev: { preventDefault: () => void }) => {
+                                    if (!isArmed) {
+                                      ev.preventDefault();
+                                      window.clearTimeout(confirmTimerRef.current);
+                                      setArmedWtKey(wtKey);
+                                      confirmTimerRef.current = window.setTimeout(() => {
+                                        confirmTimerRef.current = 0;
+                                        setArmedWtKey(null);
+                                      }, 3000);
+                                      return;
+                                    }
+                                    disarmClose();
+                                    void onRemoveWorktree(machine, wt, needsForce)
+                                      .then(() => {
+                                        setForceWtKeys((prev) => {
+                                          if (!prev[wtKey]) return prev;
+                                          const next = { ...prev };
+                                          delete next[wtKey];
+                                          return next;
+                                        });
+                                      })
+                                      .catch(() => {
+                                        if (!needsForce) {
+                                          setForceWtKeys((prev) => ({ ...prev, [wtKey]: true }));
+                                        }
+                                      });
+                                  },
+                                },
+                              ]
+                            : []),
+                        ];
+                        return acts;
+                      };
 
-                      return (
-                        <SidebarDisclosure
-                          key={projKey}
-                          open={isOpen && activeSessions.length > 0}
-                          instant={searching}
-                          className="herdr-group"
-                          header={
-                            <NavigationRowMenu
-                              title={proj.label}
-                              actions={projectActions}
-                              className={`herdr-group-row${isOpen ? " is-open" : ""}`}
-                              onOpenChange={(open) => {
-                                rowMenuOpenRef.current = open;
-                                if (open) clearHoverCard();
-                              }}
-                            >
-                              <button
-                                type="button"
-                                className="herdr-group-open"
-                                data-row-primary=""
-                                aria-expanded={isOpen}
-                                onClick={() => toggleProject(projKey)}
-                                onPointerEnter={(ev) => scheduleHoverCard(ev, machine, proj, activeSessions.length)}
-                                onPointerLeave={clearHoverCard}
-                              >
-                                <FolderGlyph open={isOpen} />
-                                <span className="herdr-group-name">{proj.label}</span>
-                                {proj.branch ? <span className="herdr-group-branch">{proj.branch}</span> : null}
-                                {topPr ? (
-                                  <span
-                                    className={`herdr-pr-badge${topPr.checks === "fail" ? " is-fail" : topPr.checks === "pass" ? " is-pass" : ""}`}
-                                    title={`PR #${topPr.number}: ${topPr.title}`}
-                                  >
-                                    #{topPr.number}
-                                    {topPr.checks === "pass" ? " ✓" : topPr.checks === "fail" ? " ✗" : ""}
-                                  </span>
-                                ) : null}
-                              </button>
-                              <button
-                                type="button"
-                                className="herdr-group-new"
-                                tabIndex={-1}
-                                onClick={() => {
-                                  clearHoverCard();
-                                  onNewSession(machine.id, proj);
-                                  onCloseDrawer();
-                                }}
-                                title={`在 ${proj.label} 新建会话`}
-                                aria-label={`在 ${proj.label} 新建会话`}
-                              >
-                                <PlusGlyph />
-                              </button>
-                            </NavigationRowMenu>
+                      return topProjects.map((proj) => {
+                        const projKey = `${machine.id}:${proj.workspace_id}`;
+                        const activeSessions = proj.sessions.filter((s) => !s.archived);
+                        const childWorktrees = childrenByParent.get(proj.workspace_id) ?? [];
+                        const isOpen = !collapsed[projKey];
+                        const prs = prMap?.[`${machine.id}:${proj.cwd}`] ?? [];
+                        const topPr = prs[0];
+                        // 与 Akashic GroupNavigationRow 同一口径：超过 6 条默认截断为 5 条，若当前活跃会话在截断外则自动顶入第 5 位。
+                        const truncated = !searching && activeSessions.length > GROUP_SESSION_LIMIT + 1;
+                        const showAll = Boolean(expandedAllProjects[projKey]);
+                        const shownSessions = (() => {
+                          if (!truncated || showAll) return activeSessions;
+                          const head = activeSessions.slice(0, GROUP_SESSION_LIMIT);
+                          const activeHit = activeSessions.find((s) => `${machine.id}/${s.pane_id}` === selectedKey);
+                          if (activeHit && !head.includes(activeHit)) {
+                            return [...head.slice(0, GROUP_SESSION_LIMIT - 1), activeHit];
                           }
-                        >
-                          <ul className="herdr-group-sessions">
-                            {shownSessions.map((sess) => renderSessionRow(machine, proj, sess, "tree:", false))}
-                            {truncated ? (
-                              <li className="herdr-group-more-item">
+                          return head;
+                        })();
+                        const hiddenCount = activeSessions.length - shownSessions.length;
+
+                        const projectActions: NavigationRowAction[] = [
+                          {
+                            label: "新建会话",
+                            icon: <MenuActionIcon kind="new" />,
+                            onSelect: () => {
+                              onNewSession(machine.id, proj);
+                              onCloseDrawer();
+                            },
+                          },
+                          ...(onOpenProjectDiff && machine.transport !== "windows_host"
+                            ? [
+                                {
+                                  label: "查看改动 Diff",
+                                  icon: <MenuActionIcon kind="peek" />,
+                                  onSelect: () => {
+                                    onOpenProjectDiff(machine, proj);
+                                    onCloseDrawer();
+                                  },
+                                },
+                              ]
+                            : []),
+                          ...(onCreateWorktree
+                            ? [
+                                {
+                                  label: "新建 Worktree 分支",
+                                  icon: <MenuActionIcon kind="branch" />,
+                                  onSelect: () => {
+                                    onCreateWorktree(machine, proj);
+                                    onCloseDrawer();
+                                  },
+                                },
+                              ]
+                            : []),
+                          {
+                            label: "刷新状态",
+                            icon: <MenuActionIcon kind="refresh" />,
+                            onSelect: () => onRefresh(),
+                          },
+                        ];
+
+                        return (
+                          <SidebarDisclosure
+                            key={projKey}
+                            open={isOpen && (activeSessions.length > 0 || childWorktrees.length > 0)}
+                            instant={searching}
+                            className="herdr-group"
+                            header={
+                              <NavigationRowMenu
+                                title={proj.label}
+                                actions={proj.is_worktree ? buildWorktreeActions(proj, projKey) : projectActions}
+                                className={`herdr-group-row${isOpen ? " is-open" : ""}`}
+                                onOpenChange={(open) => {
+                                  rowMenuOpenRef.current = open;
+                                  if (open) clearHoverCard();
+                                  if (!open && armedWtKey === projKey) disarmClose();
+                                }}
+                              >
                                 <button
                                   type="button"
-                                  className="herdr-group-more-btn"
-                                  onClick={() =>
-                                    setExpandedAllProjects((prev) => ({ ...prev, [projKey]: !prev[projKey] }))
-                                  }
+                                  className="herdr-group-open"
+                                  data-row-primary=""
+                                  aria-expanded={isOpen}
+                                  onClick={() => toggleProject(projKey)}
+                                  onPointerEnter={(ev) => scheduleHoverCard(ev, machine, proj, activeSessions.length)}
+                                  onPointerLeave={clearHoverCard}
                                 >
-                                  {showAll ? "收起部分会话" : `展开更多 (${hiddenCount})`}
+                                  {proj.is_worktree ? <MenuActionIcon kind="branch" /> : <FolderGlyph open={isOpen} />}
+                                  <span className="herdr-group-name">{proj.label}</span>
+                                  {proj.branch ? <span className="herdr-group-branch">{proj.branch}</span> : null}
+                                  {topPr ? (
+                                    <span
+                                      className={`herdr-pr-badge${topPr.checks === "fail" ? " is-fail" : topPr.checks === "pass" ? " is-pass" : ""}`}
+                                      title={`PR #${topPr.number}: ${topPr.title}`}
+                                    >
+                                      #{topPr.number}
+                                      {topPr.checks === "pass" ? " ✓" : topPr.checks === "fail" ? " ✗" : ""}
+                                    </span>
+                                  ) : null}
                                 </button>
-                              </li>
-                            ) : null}
-                          </ul>
-                        </SidebarDisclosure>
-                      );
-                    })}
+                                <button
+                                  type="button"
+                                  className="herdr-group-new"
+                                  tabIndex={-1}
+                                  onClick={() => {
+                                    clearHoverCard();
+                                    onNewSession(machine.id, proj);
+                                    onCloseDrawer();
+                                  }}
+                                  title={`在 ${proj.label} 新建会话`}
+                                  aria-label={`在 ${proj.label} 新建会话`}
+                                >
+                                  <PlusGlyph />
+                                </button>
+                              </NavigationRowMenu>
+                            }
+                          >
+                            <ul className="herdr-group-sessions">
+                              {shownSessions.map((sess) => renderSessionRow(machine, proj, sess, "tree:", false))}
+                              {truncated ? (
+                                <li className="herdr-group-more-item">
+                                  <button
+                                    type="button"
+                                    className="herdr-group-more-btn"
+                                    onClick={() =>
+                                      setExpandedAllProjects((prev) => ({ ...prev, [projKey]: !prev[projKey] }))
+                                    }
+                                  >
+                                    {showAll ? "收起部分会话" : `展开更多 (${hiddenCount})`}
+                                  </button>
+                                </li>
+                              ) : null}
+                              {childWorktrees.map((wt) => {
+                                const wtKey = `${machine.id}:${wt.workspace_id}`;
+                                const wtSessions = wt.sessions.filter((s) => !s.archived);
+                                const wtOpen = !collapsed[wtKey];
+                                const wtLabel = wt.branch || wt.label;
+                                return (
+                                  <li key={wtKey} className="herdr-wt-subgroup">
+                                    <NavigationRowMenu
+                                      title={wtLabel}
+                                      actions={buildWorktreeActions(wt, wtKey)}
+                                      className="herdr-wt-row"
+                                      onOpenChange={(open) => {
+                                        rowMenuOpenRef.current = open;
+                                        if (!open && armedWtKey === wtKey) disarmClose();
+                                      }}
+                                    >
+                                      <button
+                                        type="button"
+                                        className="herdr-wt-open"
+                                        data-row-primary=""
+                                        aria-expanded={wtOpen}
+                                        title={`Worktree: ${wt.worktree_path || wt.cwd}`}
+                                        onClick={() => toggleProject(wtKey)}
+                                      >
+                                        <MenuActionIcon kind="branch" />
+                                        <span className="herdr-wt-branch">{wtLabel}</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="herdr-wt-new"
+                                        tabIndex={-1}
+                                        onClick={() => {
+                                          onNewSession(machine.id, wt);
+                                          onCloseDrawer();
+                                        }}
+                                        title={`在 ${wtLabel} 新建会话`}
+                                        aria-label={`在 ${wtLabel} 新建会话`}
+                                      >
+                                        <PlusGlyph />
+                                      </button>
+                                    </NavigationRowMenu>
+                                    {wtOpen && wtSessions.length > 0 ? (
+                                      <ul className="herdr-wt-sessions">
+                                        {wtSessions.map((sess) => renderSessionRow(machine, wt, sess, "wt:", false))}
+                                      </ul>
+                                    ) : null}
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          </SidebarDisclosure>
+                        );
+                      });
+                    })()}
                   </section>
                 ))
               )}
