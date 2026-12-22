@@ -161,12 +161,58 @@ async def register_operations(ctx: Context, service: HerdrService) -> None:
             ),
         ),
         OperationSpec(
-            operation_id="herdr.session.model", path=("herdr", "session", "model"), summary="选择空闲 Codex 会话接下来使用的模型（不修改默认设置）",
-            options=(m_opt, p_opt, OptionSpec("model", "模型 ID", required=True), OptionSpec("effort", "推理强度", default="")),
+            operation_id="herdr.session.model", path=("herdr", "session", "model"), summary="切换当前会话使用的模型或推理强度（不修改全局默认）",
+            options=(m_opt, p_opt, OptionSpec("model", "模型 ID（留空仅切强度）", default=""), OptionSpec("effort", "推理强度", default="")),
             mirrors=("http:herdr:POST /api/dashboard/herdr/session-model",),
-            handler=_wrap(lambda d: f"当前会话已切换到 {d['model']} ({d['effort']})", lambda r: service.set_session_model(
+            handler=_wrap(lambda d: f"当前会话已切换到 {d.get('model') or '默认模型'} ({d.get('effort') or '默认'})", lambda r: service.set_session_model(
                 _opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"), _opt_str(r, "model"), _opt_str(r, "effort"),
             )),
+        ),
+        OperationSpec(
+            operation_id="herdr.session.fork", path=("herdr", "session", "fork"), summary="从现有会话分叉出独立对话分支（可选同时新建 Git Worktree）",
+            options=(
+                m_opt, p_opt,
+                OptionSpec("worktree_branch", "新 Worktree 分支名（可选）", default=""),
+                OptionSpec("create_worktree", "是否同时创建新 Worktree（留空分支名自动命名）", "bool", default=False),
+                OptionSpec("model", "覆盖模型 ID", default=""),
+                OptionSpec("effort", "覆盖推理强度", default=""),
+                OptionSpec("permission", "覆盖权限模式", default=""),
+                OptionSpec("title", "新标签页标题", default=""),
+                OptionSpec("prompt", "可选首条指令", default=""),
+            ),
+            mirrors=("http:herdr:POST /api/dashboard/herdr/sessions/fork",),
+            handler=_wrap(
+                lambda d: f"已分叉会话 {d.get('pane_id', '')}（{d.get('fork_mode', '')}）",
+                lambda r: service.fork_session(
+                    machine_id=_opt_str(r, "machine_id", "local"),
+                    pane_id=_opt_str(r, "pane_id"),
+                    worktree_branch=_opt_str(r, "worktree_branch"),
+                    create_worktree=_opt_bool(r, "create_worktree", False),
+                    model=_opt_str(r, "model"),
+                    effort=_opt_str(r, "effort"),
+                    permission=_opt_str(r, "permission"),
+                    title=_opt_str(r, "title"),
+                    prompt=_opt_str(r, "prompt"),
+                ),
+            ),
+        ),
+        OperationSpec(
+            operation_id="herdr.worktree.create", path=("herdr", "worktree", "create"), summary="在指定项目 workspace 上独立创建 Git Worktree",
+            options=(m_opt, OptionSpec("workspace_id", "项目 workspace ID", required=True), OptionSpec("branch", "分支名（留空自动生成）", default="")),
+            mirrors=("http:herdr:POST /api/dashboard/herdr/worktrees",),
+            handler=_wrap(
+                lambda d: f"已创建 Worktree {d.get('branch', '')}",
+                lambda r: service.create_worktree(_opt_str(r, "machine_id", "local"), _opt_str(r, "workspace_id"), _opt_str(r, "branch")),
+            ),
+        ),
+        OperationSpec(
+            operation_id="herdr.worktree.remove", path=("herdr", "worktree", "remove"), summary="移除已创建的 Git Worktree",
+            options=(m_opt, OptionSpec("workspace_id", "Worktree workspace ID", default=""), OptionSpec("path", "Worktree 路径", default=""), OptionSpec("force", "强制移除", "bool", default=False)),
+            mirrors=("http:herdr:DELETE /api/dashboard/herdr/worktrees",),
+            handler=_wrap(
+                lambda _: "已移除 Worktree",
+                lambda r: service.remove_worktree(_opt_str(r, "machine_id", "local"), _opt_str(r, "workspace_id"), _opt_str(r, "path"), force=_opt_bool(r, "force", False)),
+            ),
         ),
         OperationSpec(
             operation_id="herdr.prompt", path=("herdr", "prompt"), summary="向正在运行的 Agent 会话发送新消息",

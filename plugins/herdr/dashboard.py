@@ -281,6 +281,7 @@ def register(app: FastAPI, context: DashboardContext) -> None:
                 cwd=str(payload.get("cwd") or ""),
                 workspace_id=str(payload.get("workspace_id") or ""),
                 worktree_branch=str(payload.get("worktree_branch") or ""),
+                create_worktree=_parse_bool(payload.get("create_worktree"), default=False, field="create_worktree"),
                 agent_kind=str(payload.get("agent_kind") or "codex"),
                 model=str(payload.get("model") or ""),
                 effort=str(payload.get("effort") or ""),
@@ -289,6 +290,46 @@ def register(app: FastAPI, context: DashboardContext) -> None:
                 prompt=str(payload.get("prompt") or ""),
                 image_paths=imgs,
             )
+        except Exception as exc:
+            raise _http_error(exc) from exc
+
+    @app.post("/api/dashboard/herdr/sessions/fork")
+    async def fork_session(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            return await svc().fork_session(
+                machine_id=str(payload.get("machine_id") or "local"),
+                pane_id=str(payload.get("pane_id") or ""),
+                worktree_branch=str(payload.get("worktree_branch") or ""),
+                create_worktree=_parse_bool(payload.get("create_worktree"), default=False, field="create_worktree"),
+                model=str(payload.get("model") or ""),
+                effort=str(payload.get("effort") or ""),
+                permission=str(payload.get("permission") or ""),
+                title=str(payload.get("title") or ""),
+                prompt=str(payload.get("prompt") or ""),
+            )
+        except Exception as exc:
+            raise _http_error(exc) from exc
+
+    @app.post("/api/dashboard/herdr/worktrees")
+    async def create_worktree(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            return await svc().create_worktree(
+                str(payload.get("machine_id") or "local"),
+                str(payload.get("workspace_id") or ""),
+                str(payload.get("branch") or ""),
+            )
+        except Exception as exc:
+            raise _http_error(exc) from exc
+
+    @app.delete("/api/dashboard/herdr/worktrees")
+    async def remove_worktree(
+        machine_id: str = Query(default="local", min_length=1, max_length=64),
+        workspace_id: str = Query(default="", max_length=128),
+        path: str = Query(default="", max_length=1024),
+        force: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        try:
+            return await svc().remove_worktree(machine_id, workspace_id, path, force=force)
         except Exception as exc:
             raise _http_error(exc) from exc
 
