@@ -39,6 +39,7 @@ export interface CreateSessionPayload {
   workspace_id?: string;
   cwd?: string;
   worktree_branch?: string;
+  create_worktree?: boolean;
   agent_kind: string;
   model?: string;
   effort?: string;
@@ -46,6 +47,39 @@ export interface CreateSessionPayload {
   title?: string;
   prompt?: string;
   image_paths?: string[];
+}
+
+export interface ForkSessionPayload {
+  machine_id: string;
+  pane_id: string;
+  worktree_branch?: string;
+  create_worktree?: boolean;
+  model?: string;
+  effort?: string;
+  permission?: string;
+  title?: string;
+  prompt?: string;
+}
+
+export interface ForkSessionResult {
+  machine_id: string;
+  workspace_id: string;
+  pane_id: string;
+  agent: string;
+  agent_name: string;
+  fork_mode: "native" | "context_handoff" | string;
+  source_session_id?: string;
+  worktree_branch?: string;
+  cwd?: string;
+  handoff_draft?: string;
+}
+
+export interface CreateWorktreeResult {
+  machine_id: string;
+  workspace_id: string;
+  pane_id: string;
+  branch: string;
+  path: string;
 }
 
 export interface CreateSessionResult {
@@ -170,12 +204,30 @@ export class HerdrApi {
     return this.json("/dirs", { method: "POST", body: { machine_id: machineId, parent, name } });
   }
 
-  createProject(machineId: string, cwd: string, label = ""): Promise<unknown> {
+  createProject(machineId: string, cwd: string, label = ""): Promise<{ workspace_id?: string; pane_id?: string }> {
     return this.json("/projects", { method: "POST", body: { machine_id: machineId, cwd, label } });
   }
 
   createSession(payload: CreateSessionPayload): Promise<CreateSessionResult> {
     return this.json("/sessions", { method: "POST", body: payload });
+  }
+
+  forkSession(payload: ForkSessionPayload): Promise<ForkSessionResult> {
+    return this.json("/sessions/fork", { method: "POST", body: payload });
+  }
+
+  createWorktree(machineId: string, workspaceId: string, branch = ""): Promise<CreateWorktreeResult> {
+    return this.json("/worktrees", { method: "POST", body: { machine_id: machineId, workspace_id: workspaceId, branch } });
+  }
+
+  removeWorktree(machineId: string, workspaceId = "", path = "", force = false): Promise<{ ok: boolean }> {
+    const q = new URLSearchParams({
+      machine_id: machineId,
+      ...(workspaceId ? { workspace_id: workspaceId } : {}),
+      ...(path ? { path } : {}),
+      ...(force ? { force: "1" } : {}),
+    });
+    return this.json(`/worktrees?${q.toString()}`, { method: "DELETE" });
   }
 
   closeSession(machineId: string, paneId: string): Promise<unknown> {

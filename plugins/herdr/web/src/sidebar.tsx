@@ -58,7 +58,18 @@ function PlusGlyph() {
   );
 }
 
-function MenuActionIcon({ kind }: { kind: "new" | "pin" | "rename" | "restart" | "mute" | "peek" | "archive" | "close" | "refresh" }) {
+function MenuActionIcon({ kind }: { kind: "new" | "fork" | "branch" | "pin" | "rename" | "restart" | "mute" | "peek" | "archive" | "close" | "refresh" }) {
+  if (kind === "fork" || kind === "branch") {
+    return (
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <circle cx="12" cy="18" r="3" />
+        <circle cx="6" cy="6" r="3" />
+        <circle cx="18" cy="6" r="3" />
+        <path d="M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9" />
+        <path d="M12 12v3" />
+      </svg>
+    );
+  }
   if (kind === "new") {
     return (
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
@@ -191,6 +202,8 @@ export interface SidebarProps {
   onRenameSession?: (machineId: string, paneId: string, title: string) => void;
   onArchiveSession?: (machineId: string, paneId: string, archived: boolean) => void;
   onRestartSession?: (machineId: string, paneId: string) => void;
+  onForkSession?: (machine: HerdrMachineMeta, project: HerdrProjectMeta, session: HerdrSessionMeta, withWorktree: boolean) => void;
+  onCreateWorktree?: (machine: HerdrMachineMeta, project: HerdrProjectMeta) => void;
   onPeekScreen: (machine: HerdrMachineMeta, project: HerdrProjectMeta, session: HerdrSessionMeta) => void;
   onOpenNewProject: (machine: HerdrMachineMeta) => void;
   onOpenMachines: () => void;
@@ -220,6 +233,8 @@ export const HerdrSidebar = memo(function HerdrSidebar(props: SidebarProps) {
     onRenameSession,
     onArchiveSession,
     onRestartSession,
+    onForkSession,
+    onCreateWorktree,
     onPeekScreen,
     onOpenNewProject,
     onOpenMachines,
@@ -463,6 +478,18 @@ export const HerdrSidebar = memo(function HerdrSidebar(props: SidebarProps) {
   ): NavigationRowAction[] => {
     const isArmed = armedCloseKey === sKey;
     const list: NavigationRowAction[] = [];
+    if (onForkSession && sess.agent) {
+      list.push({
+        label: "分叉对话 (Fork)",
+        icon: <MenuActionIcon kind="fork" />,
+        onSelect: () => runAfterClose(() => onForkSession(machine, proj, sess, false)),
+      });
+      list.push({
+        label: "分叉到新 Worktree…",
+        icon: <MenuActionIcon kind="branch" />,
+        onSelect: () => runAfterClose(() => onForkSession(machine, proj, sess, true)),
+      });
+    }
     if (onPinSession) {
       list.push({
         label: sess.pinned ? "取消置顶" : "置顶会话",
@@ -869,6 +896,18 @@ export const HerdrSidebar = memo(function HerdrSidebar(props: SidebarProps) {
                             onCloseDrawer();
                           },
                         },
+                        ...(onCreateWorktree
+                          ? [
+                              {
+                                label: "新建 Worktree 分支",
+                                icon: <MenuActionIcon kind="branch" />,
+                                onSelect: () => {
+                                  onCreateWorktree(machine, proj);
+                                  onCloseDrawer();
+                                },
+                              },
+                            ]
+                          : []),
                         {
                           label: "刷新状态",
                           icon: <MenuActionIcon kind="refresh" />,
