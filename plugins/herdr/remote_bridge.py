@@ -1108,7 +1108,31 @@ def handle(req):
                     entries.append({"name": c.name, "path": str(c)})
             except OSError:
                 continue
-        return {"path": str(r), "home": str(Path.home()), "entries": entries}
+        is_git, branch = False, ""
+        cur_p = r
+        for _ in range(12):
+            gd = cur_p / ".git"
+            if gd.exists():
+                is_git = True
+                try:
+                    head_p = gd / "HEAD" if gd.is_dir() else None
+                    if head_p is None and gd.is_file():
+                        gd_txt = gd.read_text(encoding="utf-8", errors="replace").strip()
+                        if gd_txt.startswith("gitdir:"):
+                            gdir = Path(gd_txt[7:].strip())
+                            if not gdir.is_absolute():
+                                gdir = (cur_p / gdir).resolve()
+                            head_p = gdir / "HEAD"
+                    if head_p and head_p.is_file():
+                        htxt = head_p.read_text(encoding="utf-8", errors="replace").strip()
+                        branch = htxt[16:].strip() if htxt.startswith("ref: refs/heads/") else htxt[:12]
+                except OSError:
+                    pass
+                break
+            if cur_p.parent == cur_p:
+                break
+            cur_p = cur_p.parent
+        return {"path": str(r), "home": str(Path.home()), "is_git_repo": is_git, "git_branch": branch, "entries": entries}
     if op == "mkdir":
         raw_name = str(p.get("name") or "").strip()
         name = Path(raw_name).name

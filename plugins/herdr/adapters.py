@@ -444,7 +444,7 @@ def build_launch_args(
     if k == "codex":
         if m:
             args.extend(["-m", m])
-        if eff in {"low", "medium", "high", "xhigh", "max", "ultra"}:
+        if eff in {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}:
             args.extend(["-c", f'model_reasoning_effort="{eff}"'])
         if mcp_script_path.strip():
             args.extend([
@@ -464,7 +464,7 @@ def build_launch_args(
     elif k == "agy":
         if m:
             args.extend(["--model", m])
-        if eff in {"low", "medium", "high", "xhigh", "max"}:
+        if eff in {"none", "low", "medium", "high", "xhigh", "max"}:
             args.extend(["--effort", eff])
         if perm == "bypass":
             args.append("--dangerously-skip-permissions")
