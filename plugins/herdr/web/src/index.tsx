@@ -246,6 +246,7 @@ function HerdrSpaceApp({
   const [focusFile, setFocusFile] = useState<string | null>(null);
   const [focusDiffFile, setFocusDiffFile] = useState<string | null>(null);
   const [findOpen, setFindOpen] = useState(false);
+  const [chatWsNonce, setChatWsNonce] = useState(0);
   const workspaceRef = useRef<HTMLDivElement>(null);
   const [prMap, setPrMap] = useState<Record<string, readonly PrInfo[]>>({});
   const [archivedItems, setArchivedItems] = useState<readonly ArchivedSessionItem[]>([]);
@@ -647,14 +648,27 @@ function HerdrSpaceApp({
       try {
         ws = new WebSocket(api.eventsUrl());
         ws.onmessage = (ev) => {
+          let parsed: { type?: string; machine_id?: string; online?: boolean } = {};
           try {
-            const msg = JSON.parse(String(ev.data)) as { type?: string };
-            if (msg.type === "ping") return;
+            parsed = JSON.parse(String(ev.data)) as { type?: string; machine_id?: string; online?: boolean };
+            if (parsed.type === "ping") return;
           } catch {
             return;
           }
           if (!isSpaceActiveRef.current) return;
           scheduleFleet();
+          if (
+            parsed.type === "status" &&
+            parsed.online === true &&
+            activeRef.current &&
+            parsed.machine_id === activeRef.current.machineId &&
+            paneClosedRef.current
+          ) {
+            paneClosedRef.current = false;
+            setActionErr("");
+            setChatWsNonce((n) => n + 1);
+            return;
+          }
           if (activeRef.current && !paneClosedRef.current && !wsConnectedRef.current) {
             void pollChat(activeRef.current, false);
           }
@@ -737,6 +751,7 @@ function HerdrSpaceApp({
             if (msg.type === "closed") {
               paneClosedRef.current = true;
               setApproval(null);
+              setActionErr("该窗格已关闭，如为瞬时断连请点击刷新恢复同步。");
               return;
             }
             if (msg.type === "delta" || msg.type === "state") {
@@ -774,7 +789,7 @@ function HerdrSpaceApp({
       window.clearInterval(fallbackInterval);
       chatWs?.close();
     };
-  }, [active, api, applyChatDelta, isSpaceActive, pollChat]);
+  }, [active, api, applyChatDelta, chatWsNonce, isSpaceActive, pollChat]);
 
   const updateWorkbenchLayout = useCallback((next: WorkbenchLayout) => {
     const key = activeKeyRef.current;
@@ -1372,8 +1387,10 @@ function HerdrSpaceApp({
               onSelect: () => {
                 const cur = activeRef.current;
                 if (cur) {
+                  paneClosedRef.current = false;
+                  setActionErr("");
                   paneCacheRef.current.delete(`${cur.machineId}/${cur.paneId}`);
-                  void pollChat(cur, true);
+                  setChatWsNonce((n) => n + 1);
                 }
               },
             },

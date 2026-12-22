@@ -599,11 +599,9 @@ def locate_transcript(agent, kind, value, cwd, pane_id="", terminal_title="", si
     if agent == "agy":
         conv_id = value.strip().lower() if value and _SESS_ID_RE.match(value) else ""
         if not conv_id:
-            proc_hit, pane_seen = _scan_proc("agy", pane_id)
+            proc_hit, _pane_seen = _scan_proc("agy", pane_id)
             if proc_hit:
                 conv_id = proc_hit
-            elif pane_seen:
-                return None
         if not conv_id and cwd and not has_cwd_rival:
             conv_id = _locate_agy_by_summaries_db(cwd, since_ms=since_ms, excluded_ids=excluded_ids) or ""
         if not conv_id:
@@ -620,10 +618,10 @@ def locate_transcript(agent, kind, value, cwd, pane_id="", terminal_title="", si
                 title_hit = _locate_codex_by_title(cleaned_tt, cwd=cwd, excluded_ids=excluded_ids)
                 if title_hit:
                     return title_hit
-            proc_hit, pane_seen = _scan_proc("codex", pane_id)
+            proc_hit, _pane_seen = _scan_proc("codex", pane_id)
             if proc_hit and Path(proc_hit).is_file():
                 return proc_hit
-            if pane_seen or has_cwd_rival:
+            if has_cwd_rival:
                 return None
             if cwd:
                 resolved_cwd = str(Path(cwd).expanduser().resolve())
@@ -1025,14 +1023,18 @@ def handle(req):
         records = {}
         if t.is_file() and want_steps:
             try:
-                for line in t.read_bytes().splitlines():
-                    if not line.strip():
-                        continue
+                raw_lines = t.read_bytes().splitlines()
+            except OSError:
+                raw_lines = []
+            for line in raw_lines:
+                if not line.strip():
+                    continue
+                try:
                     obj = json.loads(line.decode("utf-8", errors="replace"))
-                    if isinstance(obj, dict) and isinstance(obj.get("step_index"), int) and obj["step_index"] in want_steps:
-                        records[str(obj["step_index"])] = obj
-            except Exception:
-                pass
+                except Exception:
+                    continue
+                if isinstance(obj, dict) and isinstance(obj.get("step_index"), int) and obj["step_index"] in want_steps:
+                    records[str(obj["step_index"])] = obj
         return {"records": records}
     if op == "read_slice":
         t = Path(p["path"])
@@ -1076,7 +1078,7 @@ def handle(req):
                 end = read_start + last_nl + 1
                 raw = raw[: last_nl + 1]
             else:
-                return {"exists": True, "size": sz, "start_offset": 0, "end_offset": 0, "has_older": False, "b64": ""}
+                return {"exists": True, "size": sz, "start_offset": end, "end_offset": end, "has_older": read_start > 0, "b64": ""}
         start = read_start
         if start > 0:
             first_nl = raw.find(b"\n")

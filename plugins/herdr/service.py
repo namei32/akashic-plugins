@@ -51,7 +51,7 @@ from .mcp_bridge import (
     herdr_design_session_id,
     sync_local_agent_assets,
 )
-from .protocol import HerdrError, MachineConfig, is_valid_image_bytes, normalize_snapshot
+from .protocol import HerdrError, HerdrUnavailableError, MachineConfig, is_valid_image_bytes, normalize_snapshot
 from .remote_bridge import RemoteHerdrClient
 from .watches import WatchManager, now_ms
 
@@ -119,6 +119,7 @@ class HerdrService:
         self._catalog_inflight: dict[tuple[str, str], asyncio.Task[dict[str, object]]] = {}
         self._warmed_machines: set[str] = set()
         self._pane_locks: dict[str, asyncio.Lock] = {}
+        self._chat_locks: dict[str, asyncio.Lock] = {}
         self._remote_meta_cache: dict[str, dict[str, Any]] = {}
         self._remote_meta_tasks: dict[str, asyncio.Task[None]] = {}
         self._remote_meta_last_fetch: dict[str, float] = {}
@@ -396,7 +397,7 @@ class HerdrService:
                 proj_cwd = str(proj.get("cwd") or "")
                 for sess in proj.get("sessions") or []:
                     other_pid = str(sess.get("pane_id") or "")
-                    if not other_pid or other_pid == pane_id:
+                    if not other_pid or other_pid == pane_id or sess.get("exited"):
                         continue
                     other_sess = sess.get("agent_session") if isinstance(sess.get("agent_session"), dict) else None
                     other_ag = str((other_sess or {}).get("agent") or sess.get("agent") or "").lower()
@@ -1464,6 +1465,9 @@ class HerdrService:
             await self.refresh_machine(machine_id, broadcast=False)
             pane = self._find_pane_meta(machine_id, pane_id)
         if not pane:
+            snap = self._snapshots.get(machine_id)
+            if isinstance(snap, dict) and not snap.get("online"):
+                raise HerdrUnavailableError(str(snap.get("error") or f"机器 {machine_id} 暂时离线"))
             raise HerdrError("pane_not_found", f"未找到窗格 {machine_id}/{pane_id}")
 
         client = self._client_for(machine_id)
@@ -1477,7 +1481,7 @@ class HerdrService:
         kind = str((sess_info or {}).get("kind") or "id")
         val = str((sess_info or {}).get("value") or "")
         term_title = str(pane.get("terminal_title") or "")
-        if val or (ag.lower() in {"agy", "codex"} and (cwd or pane_id or term_title)):
+        if val or (ag.lower() in {"agy", "codex", "claude"} and (cwd or pane_id or term_title)):
             ag_low = ag.lower()
             if val:
                 cache_key = (machine_id, ag_low, val)
@@ -1507,7 +1511,7 @@ class HerdrService:
                     and (isinstance(client, RemoteHerdrClient) or Path(cached_entry[1]).is_file())
                 ):
                     transcript_path = cached_entry[1]
-                elif miss_entry and now_mono - miss_entry[0] < miss_backoff:
+                elif not cached_entry and miss_entry and now_mono - miss_entry[0] < miss_backoff:
                     transcript_path = None
                 else:
                     since_ms, excluded_ids, has_cwd_rival = self._pane_discovery_context(
@@ -1541,6 +1545,10 @@ class HerdrService:
                     if transcript_path:
                         self._pane_transcript_cache[pane_cache_key] = (now_mono, transcript_path)
                         self._pane_transcript_miss.pop(pane_cache_key, None)
+                    elif cached_entry and (isinstance(client, RemoteHerdrClient) or Path(cached_entry[1]).is_file()):
+                        # 已成功绑定的日志不因单次重探失败而被驱逐，避免滚动或标题变化导致中途丢回复
+                        transcript_path = cached_entry[1]
+                        self._pane_transcript_cache[pane_cache_key] = (now_mono, transcript_path)
                     else:
                         prev_misses = miss_entry[1] if (miss_entry and miss_entry[2] == term_title and miss_entry[3] == status) else 0
                         self._pane_transcript_miss[pane_cache_key] = (now_mono, prev_misses + 1, term_title, status)
@@ -1586,46 +1594,52 @@ class HerdrService:
 
         if transcript_path:
             key = f"{machine_id}/{pane_id}:{transcript_path}"
+            chat_lock = self._chat_locks.setdefault(q_key, asyncio.Lock())
             use_tail = mode == "tail" or before >= 0
-            if use_tail:
-                # 尾部优先自适应倍增读取（参考 Alma ET.readBefore）：122MB 长会话毫秒级只读尾窗！
-                target_before = before if before >= 0 else -1
-                win = max(256 * 1024, min(2 * 1024 * 1024, limit * 12 * 1024))
-                chosen_sl: dict[str, Any] = {}
-                chosen_items: list[dict[str, Any]] = []
-                temp_pending: dict[str, dict[str, Any]] = {}
-                for _ in range(4):
-                    temp_pending = {}
-                    sl = await client.read_file_tail(transcript_path, before_offset=target_before, max_bytes=win)
-                    chosen_sl = sl
-                    chosen_items = await _parse_data(sl.get("data") or b"", temp_pending)
-                    if len(chosen_items) >= limit or not sl.get("has_older") or win >= 8 * 1024 * 1024:
-                        break
-                    win = min(8 * 1024 * 1024, win * 4)
-                file_size = int(chosen_sl.get("size") or 0)
-                start_offset = int(chosen_sl.get("start_offset") or 0)
-                next_offset = int(chosen_sl.get("end_offset") or 0)
-                has_older = bool(chosen_sl.get("has_older"))
-                items = chosen_items
-                if before < 0:
-                    # 首次尾读完成后把 pending_tools 对齐到文件末尾供后续增量 WS 使用
-                    self._pending_tools[key] = temp_pending
-            else:
-                if from_offset <= 0:
-                    self._pending_tools[key] = {}
-                pending = self._pending_tools.setdefault(key, {})
-                sl = await client.read_file_slice(transcript_path, offset=from_offset, limit=1024 * 1024)
-                file_size = int(sl.get("size") or 0)
-                if from_offset > file_size:
-                    self._pending_tools[key] = {}
-                    pending = self._pending_tools[key]
-                    sl = await client.read_file_slice(transcript_path, offset=0, limit=1024 * 1024)
+            async with chat_lock:
+                if use_tail:
+                    # 尾部优先自适应倍增读取（参考 Alma ET.readBefore）：122MB 长会话毫秒级只读尾窗！
+                    target_before = before if before >= 0 else -1
+                    win = max(256 * 1024, min(2 * 1024 * 1024, limit * 12 * 1024))
+                    chosen_sl: dict[str, Any] = {}
+                    chosen_items: list[dict[str, Any]] = []
+                    temp_pending: dict[str, dict[str, Any]] = {}
+                    for _ in range(4):
+                        temp_pending = {}
+                        sl = await client.read_file_tail(transcript_path, before_offset=target_before, max_bytes=win)
+                        chosen_sl = sl
+                        chosen_items = await _parse_data(sl.get("data") or b"", temp_pending)
+                        if len(chosen_items) >= limit or not sl.get("has_older") or win >= 8 * 1024 * 1024:
+                            break
+                        win = min(8 * 1024 * 1024, win * 4)
+                    if chosen_sl.get("exists") is False:
+                        self._pane_transcript_cache.pop((machine_id, agent.lower(), pane_id), None)
+                    file_size = int(chosen_sl.get("size") or 0)
+                    start_offset = int(chosen_sl.get("start_offset") or 0)
+                    next_offset = int(chosen_sl.get("end_offset") or 0)
+                    has_older = bool(chosen_sl.get("has_older"))
+                    items = chosen_items
+                    if before < 0:
+                        # 首次尾读完成后把 pending_tools 对齐到文件末尾供后续增量 WS 使用
+                        self._pending_tools[key] = temp_pending
+                else:
+                    if from_offset <= 0:
+                        self._pending_tools[key] = {}
+                    pending = self._pending_tools.setdefault(key, {})
+                    sl = await client.read_file_slice(transcript_path, offset=from_offset, limit=1024 * 1024)
+                    if sl.get("exists") is False:
+                        self._pane_transcript_cache.pop((machine_id, agent.lower(), pane_id), None)
                     file_size = int(sl.get("size") or 0)
-                    reset_stream = True
-                start_offset = 0 if reset_stream else max(0, from_offset)
-                next_offset = int(sl.get("offset") or 0)
-                has_older = False
-                items = await _parse_data(sl.get("data") or b"", pending)
+                    if from_offset > file_size:
+                        self._pending_tools[key] = {}
+                        pending = self._pending_tools[key]
+                        sl = await client.read_file_slice(transcript_path, offset=0, limit=1024 * 1024)
+                        file_size = int(sl.get("size") or 0)
+                        reset_stream = True
+                    start_offset = 0 if reset_stream else max(0, from_offset)
+                    next_offset = int(sl.get("offset") or 0)
+                    has_older = False
+                    items = await _parse_data(sl.get("data") or b"", pending)
 
         # 读接口不直接 pop 队列，仅在空闲时触发单实例锁内排空
         if status in ("idle", "done") and (

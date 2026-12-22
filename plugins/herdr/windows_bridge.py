@@ -101,14 +101,29 @@ CODEX_LOCATOR = re.compile(r"codex/[0-9]{4}/[0-9]{2}/[0-9]{2}/(?i:" + ROLLOUT.pa
 AGY_LOCATOR = re.compile(r"agy/brain/" + UUID + r"/\.system_generated/logs/transcript\.jsonl")
 MAX_READ = 8 * 1024 * 1024
 AGY_MATCH_WINDOW = 256 * 1024
-AGY_MATCH_CHARS = 128
+AGY_MATCH_CHARS = 24
 AGY_MAX_CANDIDATES = 32
 
 
+def strip_win_verbatim(raw):
+    s = str(raw or "")
+    if s.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + s[8:]
+    if s.startswith("\\\\?\\"):
+        return s[4:]
+    return s
+
+
+def norm_win_cwd(raw):
+    s = strip_win_verbatim(raw).strip()
+    return ntpath.normcase(ntpath.normpath(s)) if s else ""
+
+
 def wsl_path(raw):
-    if not re.match(r"^[a-zA-Z]:[\\/]", raw):
+    clean = strip_win_verbatim(raw)
+    if not re.match(r"^[a-zA-Z]:[\\/]", clean):
         raise ValueError("需要 Windows 本地绝对路径")
-    return Path(subprocess.check_output(["wslpath", "-a", "-u", raw], text=True, timeout=2).strip())
+    return Path(subprocess.check_output(["wslpath", "-a", "-u", clean], text=True, timeout=2).strip())
 
 
 _ROOT_LOCK = threading.Lock()
@@ -154,69 +169,194 @@ def checked_file(root, path):
     return None
 
 
-def locate_codex(args):
+def _open_ro_sqlite(index_path):
+    try:
+        return sqlite3.connect(index_path.as_uri() + "?mode=ro", uri=True, timeout=0.4)
+    except sqlite3.Error:
+        return sqlite3.connect(index_path.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=0.4)
+
+
+def _match_fragments_in_screen(text, screen):
+    key = screen_key(text)
+    if len(key) < AGY_MATCH_CHARS:
+        return len(key) >= 8 and key in screen
+    if key[-min(len(key), 64):] in screen or key[:min(len(key), 48)] in screen or key[-AGY_MATCH_CHARS:] in screen:
+        return True
+    for raw_line in reversed(text.splitlines()):
+        lk = screen_key(raw_line)
+        if len(lk) >= 16 and lk[-min(len(lk), 48):] in screen:
+            return True
+    return False
+
+
+def _codex_tail_matches_screen(candidate, screen):
+    try:
+        lines = transcript_tail(candidate, 128 * 1024)
+    except OSError:
+        return False
+    checked = 0
+    for line in reversed(lines):
+        rec = agy_record(line)
+        if rec.get("type") != "response_item":
+            continue
+        pl = rec.get("payload")
+        if not isinstance(pl, dict) or pl.get("type") != "message" or pl.get("role") not in {"assistant", "user"}:
+            continue
+        parts = pl.get("content")
+        if isinstance(parts, str):
+            body = parts
+        elif isinstance(parts, list):
+            body = "\n".join(str(p.get("text") or "") for p in parts if isinstance(p, dict) and p.get("text"))
+        else:
+            body = ""
+        if body.strip():
+            checked += 1
+            if _match_fragments_in_screen(body, screen):
+                return True
+            if checked >= 4:
+                break
+    return False
+
+
+def _codex_title_variants(title):
+    cleaned = re.sub(r"^[\s⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏●○•·▸▹◆◇]+", "", str(title or "")).strip()
+    if not cleaned:
+        return set()
+    variants = {cleaned.casefold()}
+    if "|" in cleaned:
+        head = cleaned.split("|", 1)[0].strip()
+        if head:
+            variants.add(head.casefold())
+    return variants
+
+
+def _codex_sqlite_candidates(home, root, ids, excluded, norm_cwd):
+    paths = []
+    seen = set()
+    for dbp in sorted(home.glob("state_*.sqlite"), reverse=True):
+        checked_db = checked_file(home, dbp)
+        if checked_db is None:
+            continue
+        try:
+            with _open_ro_sqlite(checked_db) as con:
+                rows = con.execute(
+                    "SELECT id, cwd, rollout_path FROM threads ORDER BY updated_at DESC LIMIT 200"
+                ).fetchall()
+        except sqlite3.Error:
+            continue
+        for row_id, row_cwd, rollout_raw in rows:
+            sid = str(row_id or "").strip().lower()
+            if not sid or not rollout_raw or sid in excluded:
+                continue
+            if ids and sid not in ids:
+                continue
+            if not ids and norm_cwd and norm_win_cwd(row_cwd) != norm_cwd:
+                continue
+            try:
+                cand = checked_file(root, wsl_path(str(rollout_raw)))
+            except (ValueError, subprocess.SubprocessError, OSError):
+                continue
+            if cand is not None and ROLLOUT.fullmatch(cand.name) and cand not in seen:
+                seen.add(cand)
+                paths.append(cand)
+        if paths:
+            break
+    return paths
+
+
+def locate_codex(args, request_id=""):
     if args.get("agent", "").lower() != "codex" or args.get("kind", "id") != "id":
         return None
     value = args.get("value") or ""
-    title, cwd = args.get("terminal_title") or "", args.get("cwd") or ""
+    title, cwd, pane_id = args.get("terminal_title") or "", args.get("cwd") or "", args.get("pane_id") or ""
     if value and not re.fullmatch(UUID, value, re.I):
         return None
-    # CWD is a check, not a session identifier. An unrelated desktop session
-    # can share the same CWD or be more recent than the pane we are reading.
-    if not value and (not title or not cwd or args.get("has_cwd_rival")):
+    if not value and not cwd:
         return None
     home = codex_root()
     root = home / "sessions"
     ids = {value.lower()} if value else set()
     excluded = {str(x).lower() for x in args.get("excluded_ids") or ()}
-    if not value:
+    want_titles = _codex_title_variants(title)
+    if not value and want_titles:
         index = checked_file(home, home / "session_index.jsonl")
-        if index is None:
+        if index is not None:
+            names = {}
+            with index.open("rb") as f:
+                for line in f:
+                    try:
+                        entry = json.loads(line)
+                    except (ValueError, UnicodeError):
+                        continue
+                    if isinstance(entry, dict) and re.fullmatch(UUID, str(entry.get("id") or ""), re.I):
+                        names[entry["id"].lower()] = str(entry.get("thread_name") or "").strip()
+            ids = {
+                sid for sid, name in names.items()
+                if sid not in excluded and (
+                    name.casefold() in want_titles
+                    or re.sub(r"\s*\(\d+\)$", "", name.casefold()).strip() in want_titles
+                )
+            }
+    norm_cwd = norm_win_cwd(cwd) if cwd else ""
+    candidates = _codex_sqlite_candidates(home, root, ids, excluded, norm_cwd)
+    used_cwd_fallback = bool(not value and not ids and candidates)
+    if not candidates:
+        if not ids and not value:
             return None
-        # Latest title per ID; an earlier title for a subsequently renamed
-        # thread should not continue to match this pane.
-        names = {}
-        with index.open("rb") as f:
-            for line in f:
-                try:
-                    entry = json.loads(line)
-                except (ValueError, UnicodeError):
-                    continue
-                if isinstance(entry, dict) and re.fullmatch(UUID, str(entry.get("id") or ""), re.I):
-                    names[entry["id"].lower()] = entry.get("thread_name")
-        ids = {sid for sid, name in names.items() if name == title}
-    if not ids:
-        return None
-    norm_cwd = ntpath.normcase(ntpath.normpath(cwd))
-    matches = set()
-    for path in root.glob("[0-9][0-9][0-9][0-9]/[0-9][0-9]/[0-9][0-9]/rollout-*.jsonl"):
-        if not ROLLOUT.fullmatch(path.name) or path.stem[-36:].lower() not in ids:
-            continue
-        candidate = checked_file(root, path)
-        if candidate is None:
-            continue
+        for path in root.glob("[0-9][0-9][0-9][0-9]/[0-9][0-9]/[0-9][0-9]/rollout-*.jsonl"):
+            if not ROLLOUT.fullmatch(path.name):
+                continue
+            cand = checked_file(root, path)
+            if cand is not None and (path.stem[-36:].lower() in ids or any(sid in path.stem.lower() for sid in ids)):
+                candidates.append(cand)
+    matches = []
+    for candidate in candidates:
         try:
             with candidate.open("rb") as f:
                 meta = json.loads(f.readline(64 * 1024))
             if not isinstance(meta, dict) or meta.get("type") != "session_meta":
                 continue
             payload = meta.get("payload")
-            sid = path.stem[-36:].lower()
-            if not isinstance(payload, dict) or str(payload.get("id") or "").lower() != sid:
+            if not isinstance(payload, dict):
+                continue
+            sid = str(payload.get("id") or "").lower()
+            if not re.fullmatch(UUID, sid) or sid not in candidate.stem.lower():
+                continue
+            if ids and sid not in ids:
                 continue
             if not value and sid in excluded:
-                return None
+                continue
             if not value:
                 actual = payload.get("cwd") or ""
-                if (payload.get("originator") != "codex-tui" or not isinstance(actual, str)
-                        or not actual or ntpath.normcase(ntpath.normpath(actual)) != norm_cwd):
+                orig = str(payload.get("originator") or "")
+                if (orig not in {"codex-tui", "codex_cli_rs"} or not isinstance(actual, str)
+                        or not actual or norm_win_cwd(actual) != norm_cwd):
                     continue
-            matches.add("codex/" + path.relative_to(root).as_posix())
-            if len(matches) > 1:
-                return None
+            mt = candidate.stat().st_mtime
+            matches.append((mt, "codex/" + candidate.relative_to(root).as_posix(), candidate))
         except (OSError, ValueError, UnicodeError):
             continue
-    return next(iter(matches), None)
+    if not matches:
+        return None
+    if len(matches) == 1 and not used_cwd_fallback:
+        return matches[0][1]
+    # 重名标题或纯 cwd 回落时，先用当前窗格屏幕核对，再按最近修改消歧
+    matches.sort(key=lambda item: item[0], reverse=True)
+    if pane_id and request_id:
+        try:
+            read = call("pane.read", {
+                "pane_id": pane_id, "source": "recent_unwrapped", "lines": 160, "format": "text",
+            }, 4, request_id)
+            screen = screen_key(str((read.get("read") or {}).get("text") or ""))
+            if screen:
+                screen_hits = [loc for _, loc, cand in matches[:8] if _codex_tail_matches_screen(cand, screen)]
+                if screen_hits:
+                    return screen_hits[0]
+        except BridgeError:
+            pass
+    if used_cwd_fallback and args.get("has_cwd_rival"):
+        return None
+    return matches[0][1]
 
 
 def agy_locator(sid):
@@ -266,10 +406,10 @@ def locate_agy(args, request_id):
         return locator if transcript_file(locator) else None
 
     # Older Windows Herdr does not report the Agy session ID. CWD is only a
-    # filter: verify a unique match against an actual reply visible in this pane.
+    # filter: verify against replies visible in this pane and active presence locks.
     # The screen never supplies message text to the chat API.
     cwd, pane_id = args.get("cwd"), args.get("pane_id")
-    if not cwd or not pane_id or args.get("has_cwd_rival"):
+    if not cwd or not pane_id:
         return None
     cwd = ntpath.normcase(ntpath.normpath(cwd))
     root = agy_root()
@@ -277,13 +417,21 @@ def locate_agy(args, request_id):
     if not index:
         return None
     excluded = {str(x).lower() for x in args.get("excluded_ids") or ()}
+    pres_dir = root / "presence"
+    active_locks = set()
+    if pres_dir.is_dir():
+        try:
+            active_locks = {p.stem.lower() for p in pres_dir.iterdir() if p.suffix == ".lock"}
+        except OSError:
+            active_locks = set()
     candidates = []
     try:
-        db = sqlite3.connect(index.as_uri() + "?mode=ro", uri=True, timeout=0.25)
+        db = _open_ro_sqlite(index)
         try:
             for sid, raw_uris in db.execute(
                 "SELECT conversation_id, workspace_uris FROM conversation_summaries "
-                "WHERE step_count > 0 AND nesting_depth = 0"
+                "WHERE step_count > 0 AND nesting_depth = 0 "
+                "ORDER BY last_modified_time DESC"
             ):
                 if not isinstance(sid, str) or not re.fullmatch(UUID, sid, re.I):
                     continue
@@ -301,37 +449,50 @@ def locate_agy(args, request_id):
                     locator = agy_locator(sid)
                     candidate = transcript_file(locator)
                     if candidate:
-                        candidates.append((locator, candidate))
-                        if len(candidates) > AGY_MAX_CANDIDATES:
-                            return None
+                        candidates.append((sid in active_locks, locator, candidate))
+                        if len(candidates) >= AGY_MAX_CANDIDATES:
+                            break
         finally:
             db.close()
     except sqlite3.Error:
         return None
     if not candidates:
         return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
     read = call("pane.read", {
-        "pane_id": pane_id, "source": "recent_unwrapped", "lines": 160, "format": "text",
+        "pane_id": pane_id, "source": "recent_unwrapped", "lines": 200, "format": "text",
     }, 4, request_id)
     screen = screen_key(str((read.get("read") or {}).get("text") or ""))
-    found = None
-    for locator, candidate in candidates:
+    hits = []
+    for has_lock, locator, candidate in candidates:
         try:
             lines = transcript_tail(candidate, AGY_MATCH_WINDOW)
         except FileNotFoundError:
-            continue  # The CLI may delete a conversation after the index read.
+            continue
+        checked = 0
         for line in reversed(lines):
             record = agy_record(line)
+            rtype = record.get("type")
             content = record.get("content")
-            if record.get("type") != "PLANNER_RESPONSE" or not isinstance(content, str) or not content:
+            if rtype not in {"PLANNER_RESPONSE", "USER_INPUT"} or not isinstance(content, str) or not content.strip():
                 continue
-            key = screen_key(content)
-            if len(key) >= AGY_MATCH_CHARS and key[-AGY_MATCH_CHARS:] in screen:
-                if found is not None:
-                    return None
-                found = locator
+            checked += 1
+            if _match_fragments_in_screen(content, screen):
+                hits.append((has_lock, locator))
                 break
-    return found
+            if checked >= 6:
+                break
+    if len(hits) == 1:
+        return hits[0][1]
+    lock_hits = [loc for has_lock, loc in hits if has_lock]
+    if len(lock_hits) == 1:
+        return lock_hits[0]
+    if hits:
+        return hits[0][1]
+    lock_only = [loc for has_lock, loc, _ in candidates if has_lock]
+    if len(lock_only) == 1 and not args.get("has_cwd_rival"):
+        return lock_only[0]
+    return None
 
 
 def transcript_file(locator, *, full=False):
@@ -386,7 +547,19 @@ def read_transcript(args, op):
                 elif len(data) == limit:
                     # Allow a large record to straddle the ordinary slice limit.
                     rest = f.readline(min(size - f.tell(), MAX_READ - len(data)))
-                    data = data + rest if rest.endswith(b"\n") else b""
+                    if rest.endswith(b"\n"):
+                        data = data + rest
+                    elif f.tell() < size:
+                        # Skip past oversized single record instead of wedging offset forever.
+                        while True:
+                            skip = f.readline(256 * 1024)
+                            if not skip or skip.endswith(b"\n"):
+                                break
+                        out["offset"] = f.tell()
+                        out.update(exists=True, size=size, b64="")
+                        return out
+                    else:
+                        data = b""
                 else:
                     data = b""
                 out["offset"] = start + len(data)
@@ -402,7 +575,11 @@ def read_transcript(args, op):
                     first = data.find(b"\n") + 1 or len(data)
                     start += first
                     data = data[first:]
-                data = data[:data.rfind(b"\n") + 1]
+                last_nl = data.rfind(b"\n")
+                if last_nl < 0:
+                    out.update(start_offset=end, end_offset=end, has_older=start > 0, exists=True, size=size, b64="")
+                    return out
+                data = data[:last_nl + 1]
                 out.update(start_offset=start, end_offset=start + len(data), has_older=start > 0)
             out.update(exists=True, size=size, b64=base64.b64encode(data).decode("ascii"))
     except FileNotFoundError:
@@ -423,7 +600,7 @@ def dispatch(request, request_id):
     if op == "locate_transcript":
         if (args.get("agent") or "").lower() == "agy":
             return {"path": locate_agy(args, request_id)}
-        return {"path": locate_codex(args)}
+        return {"path": locate_codex(args, request_id)}
     if op == "read_agy_full":
         return read_agy_full(args)
     if op in {"read_slice", "read_tail", "file_stat"}:
