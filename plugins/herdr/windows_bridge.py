@@ -22,8 +22,9 @@ from urllib.parse import unquote, urlsplit
 
 BINARY, SESSION = sys.argv[1:]
 RPC = frozenset({
-    "ping", "session.snapshot", "workspace.create", "tab.create", "pane.read",
-    "pane.send_text", "pane.send_keys", "pane.close", "agent.list", "agent.prompt",
+    "ping", "session.snapshot", "workspace.create", "workspace.close", "tab.create", "pane.read",
+    "pane.send_text", "pane.send_keys", "pane.close", "agent.list", "agent.prompt", "agent.start",
+    "worktree.create", "worktree.list", "worktree.remove",
 })
 
 class BridgeError(Exception):
@@ -587,6 +588,144 @@ def read_transcript(args, op):
     return out
 
 
+def user_home_win():
+    with _ROOT_LOCK:
+        cached = _ROOT_CACHE.get("home_win")
+        if cached is not None:
+            return cached
+        ps = shutil.which("powershell.exe") or wsl_path(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+        raw = subprocess.check_output(
+            [ps, "-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $env:USERPROFILE"],
+            encoding="utf-8",
+            timeout=5,
+        ).strip()
+        _ROOT_CACHE["home_win"] = raw
+        return raw
+
+
+def find_win_cli(name):
+    if name not in {"codex", "agy", "claude", "opencode"}:
+        return None
+    key = f"cli:{name}"
+    with _ROOT_LOCK:
+        if key in _ROOT_CACHE:
+            return _ROOT_CACHE[key]
+    ps = shutil.which("powershell.exe") or wsl_path(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+    cmd = f"[Console]::OutputEncoding=[Text.Encoding]::UTF8; $c=Get-Command {name} -ErrorAction SilentlyContinue; if($c){{$c.Source}}"
+    try:
+        raw = subprocess.check_output([ps, "-NoProfile", "-NonInteractive", "-Command", cmd], encoding="utf-8", timeout=5).strip()
+    except (OSError, subprocess.SubprocessError):
+        raw = ""
+    found = str(wsl_path(raw)) if raw and re.match(r"^[a-zA-Z]:[\\/]", raw) else None
+    with _ROOT_LOCK:
+        _ROOT_CACHE[key] = found
+    return found
+
+
+def probe_model_catalog(kind):
+    k = str(kind or "").strip().lower()
+    if k == "codex":
+        try:
+            cache = checked_file(codex_root(), codex_root() / "models_cache.json")
+            if cache is None:
+                return {"state": "unavailable", "models": []}
+            raw = json.loads(cache.read_text(encoding="utf-8", errors="replace"))
+            models = []
+            for m in (raw.get("models") if isinstance(raw, dict) else []) or []:
+                if not isinstance(m, dict) or not m.get("slug") or m.get("visibility") == "hide":
+                    continue
+                effs = [
+                    e["effort"] for e in (m.get("supported_reasoning_levels") or [])
+                    if isinstance(e, dict) and e.get("effort")
+                ]
+                models.append({
+                    "id": str(m["slug"]),
+                    "label": str(m.get("display_name") or m["slug"]),
+                    "note": str(m.get("description") or "")[:80],
+                    "efforts": effs,
+                    "default_effort": str(m.get("default_reasoning_level") or ""),
+                })
+            return {"state": "ready" if models else "unavailable", "models": models}
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return {"state": "unavailable", "models": []}
+    if k == "agy":
+        binary = find_win_cli("agy")
+        if not binary:
+            return {"state": "not_installed", "models": []}
+        try:
+            res = subprocess.run([binary, "models"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=18)
+        except (OSError, subprocess.SubprocessError):
+            return {"state": "unavailable", "models": []}
+        combined = (res.stdout or "") + "\n" + (res.stderr or "")
+        if res.returncode:
+            return {"state": "login_required" if re.search(r"sign in|log in|authenticat", combined, re.I) else "unavailable", "models": []}
+        models, seen = [], set()
+        for raw_line in (res.stdout or "").splitlines():
+            line = raw_line.rsplit("\r", 1)[-1].strip()
+            if not line or line.startswith(("Fetching", "Available", "Usage", "─", "—")):
+                continue
+            if "\t" in line:
+                mid, label = line.split("\t", 1)
+                mid, label = mid.strip(), label.strip()
+            else:
+                parts = re.split(r"\s{2,}", line, maxsplit=1)
+                mid = parts[0].lstrip("-*• ").strip()
+                label = parts[1].strip() if len(parts) > 1 else mid
+            if not re.match(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{2,}$", mid) or mid in seen:
+                continue
+            seen.add(mid)
+            models.append({"id": mid, "label": label or mid, "note": "", "efforts": ["low", "medium", "high", "xhigh", "max"]})
+        return {"state": "ready" if models else "unavailable", "models": models}
+    if k == "claude":
+        if not find_win_cli("claude"):
+            return {"state": "not_installed", "models": []}
+        return {"state": "ready", "models": [
+            {"id": "sonnet", "label": "Claude Sonnet", "note": "Claude Code 当前默认 Sonnet 别名", "efforts": ["low", "medium", "high", "max"]},
+            {"id": "opus", "label": "Claude Opus", "note": "Claude Code 当前 Opus 别名", "efforts": ["low", "medium", "high", "max"]},
+            {"id": "haiku", "label": "Claude Haiku", "note": "Claude Code 当前 Haiku 别名", "efforts": ["low", "medium", "high", "max"]},
+        ]}
+    return {"state": "unsupported", "models": []}
+
+
+def list_dirs_win(args):
+    home_win = user_home_win()
+    raw_path = str(args.get("path") or "").strip() or home_win
+    if not re.match(r"^[a-zA-Z]:[\\/]", raw_path):
+        raise BridgeError("bad_request", "Windows 宿主需要盘符绝对路径（如 E:\\project）")
+    win_cur = ntpath.normpath(raw_path)
+    p = wsl_path(win_cur)
+    if not p.is_dir():
+        raise BridgeError("not_found", f"目录不存在：{win_cur}")
+    entries = []
+    for child in sorted(p.iterdir(), key=lambda x: x.name.lower()):
+        if child.name.startswith("."):
+            continue
+        try:
+            if child.is_dir():
+                entries.append({"name": child.name, "path": ntpath.join(win_cur, child.name)})
+        except OSError:
+            continue
+    is_git, branch = False, ""
+    cur_p = p
+    for _ in range(10):
+        gd = cur_p / ".git"
+        if gd.exists():
+            is_git = True
+            try:
+                head_p = gd / "HEAD" if gd.is_dir() else None
+                if head_p and head_p.is_file():
+                    htxt = head_p.read_text(encoding="utf-8", errors="replace").strip()
+                    branch = htxt[16:].strip() if htxt.startswith("ref: refs/heads/") else htxt[:12]
+            except OSError:
+                pass
+            break
+        if cur_p.parent == cur_p or str(cur_p).startswith("/mnt/") and len(cur_p.parts) <= 3:
+            break
+        cur_p = cur_p.parent
+    parent_win = ntpath.dirname(win_cur) or win_cur
+    return {"path": win_cur, "parent": parent_win, "home": home_win, "is_git_repo": is_git, "git_branch": branch, "entries": entries}
+
+
 def dispatch(request, request_id):
     args = request.get("params") or {}
     op = request.get("op")
@@ -596,7 +735,9 @@ def dispatch(request, request_id):
         # 仅核验明确指定的既有会话，不会启动或替换服务。
         return call("ping", {}, 3, request_id)
     if op == "model_catalog":
-        return {"state": "unsupported", "models": []}
+        return probe_model_catalog(args.get("kind"))
+    if op == "list_dirs":
+        return list_dirs_win(args)
     if op == "locate_transcript":
         if (args.get("agent") or "").lower() == "agy":
             return {"path": locate_agy(args, request_id)}
