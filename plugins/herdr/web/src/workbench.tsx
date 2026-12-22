@@ -4,6 +4,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type RefObject,
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -49,6 +50,7 @@ export interface HerdrWorkbenchProps {
   onChangeLayout: (next: WorkbenchLayout) => void;
   visualsEnabled?: boolean;
   designEnabled?: boolean;
+  isSpaceActive?: boolean;
   onRevealDesign?: (turnKey: string) => void;
   focusFile?: string | null;
   focusDiffFile?: string | null;
@@ -60,7 +62,7 @@ export interface HerdrWorkbenchProps {
   onNarrowChange?: (narrow: boolean) => void;
 }
 
-export function HerdrWorkbench({
+export const HerdrWorkbench = memo(function HerdrWorkbench({
   api,
   workspaceRef,
   machine,
@@ -70,6 +72,7 @@ export function HerdrWorkbench({
   onChangeLayout,
   visualsEnabled = true,
   designEnabled = true,
+  isSpaceActive = true,
   onRevealDesign,
   focusFile,
   focusDiffFile,
@@ -83,7 +86,7 @@ export function HerdrWorkbench({
   const panelRef = useRef<HTMLElement>(null);
   const splitterRef = useRef<HTMLDivElement>(null);
   const dividerRef = useRef<HTMLDivElement>(null);
-  const [panelWidthPx, setPanelWidthPx] = useState(520);
+  const [wide, setWide] = useState(false);
   const [upperRatio, setUpperRatio] = useState(50);
   const [dividing, setDividing] = useState(false);
   const [dragTab, setDragTab] = useState<{ fromGroup: 0 | 1; tabId: WorkbenchTabId } | null>(null);
@@ -131,13 +134,16 @@ export function HerdrWorkbench({
     };
   }, [workspaceRef, onNarrowChange, splitter.applyInitialWidth]);
 
-  // 观测面板实际宽度决定文件视图双栏/单栏
+  // 观测面板实际宽度决定文件视图双栏/单栏（仅跨阈值切换布尔，避免拖拽每帧重渲染）
   useEffect(() => {
     const el = panelRef.current;
     if (!el || !layout.open) return;
     const ro = new ResizeObserver((entries) => {
       const w = entries[0]?.contentRect.width;
-      if (w && Number.isFinite(w)) setPanelWidthPx(w);
+      if (w && Number.isFinite(w)) {
+        const nextWide = w >= 640;
+        setWide((prev) => (prev === nextWide ? prev : nextWide));
+      }
     });
     ro.observe(el);
     return () => ro.disconnect();
@@ -184,7 +190,7 @@ export function HerdrWorkbench({
 
   // 工作台收起时同样保持轻量 Design live WS 连接：有序排队事件，Agent 一调用 design_* 立即展开右侧「设计」标签。
   useEffect(() => {
-    if (!designEnabled || !designSession) return;
+    if (!designEnabled || !designSession || !isSpaceActive) return;
     let disposed = false;
     let ws: WebSocket | null = null;
     let retryTimer = 0;
@@ -233,7 +239,7 @@ export function HerdrWorkbench({
       ws?.close();
       ws = null;
     };
-  }, [api, designEnabled, designSession]);
+  }, [api, designEnabled, designSession, isSpaceActive]);
 
   const handlePublishToDesign = useCallback(
     async (relPath: string, title?: string) => {
@@ -253,12 +259,13 @@ export function HerdrWorkbench({
     try { divider.setPointerCapture(ev.pointerId); } catch { /* ignore */ }
     setDividing(true);
     const pid = ev.pointerId;
+    let lastPct = upperRatio;
     const onMove = (mEv: PointerEvent) => {
       if (mEv.pointerId !== pid) return;
       const box = panel.getBoundingClientRect();
       if (box.height <= 0) return;
-      const pct = Math.min(80, Math.max(20, ((mEv.clientY - box.top) / box.height) * 100));
-      setUpperRatio(pct);
+      lastPct = Math.min(80, Math.max(20, ((mEv.clientY - box.top) / box.height) * 100));
+      panel.style.setProperty("--herdr-tools-upper", `${lastPct}%`);
     };
     const onUp = (uEv: PointerEvent) => {
       if (uEv.pointerId !== pid) return;
@@ -267,6 +274,7 @@ export function HerdrWorkbench({
       window.removeEventListener("pointercancel", onUp);
       if (divider.hasPointerCapture(pid)) divider.releasePointerCapture(pid);
       setDividing(false);
+      setUpperRatio(lastPct);
     };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
@@ -275,7 +283,6 @@ export function HerdrWorkbench({
 
   if (!layout.open) return null;
 
-  const wide = panelWidthPx >= 640;
   const split = layout.groups.length > 1;
   const allOpenTabs = layout.groups.flatMap((g) => g.tabs);
   const terminalCount = allOpenTabs.filter(isTerminalTabId).length;
@@ -397,7 +404,7 @@ export function HerdrWorkbench({
           api={api}
           machine={machine}
           cwd={cwd}
-          active={active}
+          active={active && isSpaceActive}
           initialFile={focusDiffFile}
           onClearInitialFile={onClearFocusDiffFile}
           onOpenInFiles={openFileFromGit}
@@ -411,7 +418,7 @@ export function HerdrWorkbench({
           machine={machine}
           project={project}
           session={session}
-          active={active}
+          active={active && isSpaceActive}
           onFleetChanged={onFleetChanged}
         />
       );
@@ -673,4 +680,4 @@ export function HerdrWorkbench({
       </aside>
     </>
   );
-}
+});

@@ -77,13 +77,21 @@ function timeOfDayGreeting(): string {
 const SharedConversation = memo(function SharedConversation({
   state,
   navigation,
-  headerActions,
+  buildHeaderActions,
+  compact,
+  railCollapsed,
 }: {
   state: ConversationSurfaceState;
   navigation?: ReactNode;
-  headerActions?: ReactNode;
+  buildHeaderActions: (compact: boolean, railCollapsed: boolean) => ReactNode;
+  compact: boolean;
+  railCollapsed: boolean;
 }) {
   const { ConversationContent } = useSpaceFactories();
+  const headerActions = useMemo(
+    () => buildHeaderActions(compact, railCollapsed),
+    [buildHeaderActions, compact, railCollapsed],
+  );
   const mergedState = useMemo(
     () => ({
       ...state,
@@ -170,7 +178,7 @@ function mergeChatItems(prev: ChatItem[], incoming: readonly ChatItem[], prepend
 }
 
 function fleetSignature(snap: FleetSnapshot): string {
-  return JSON.stringify(snap);
+  return JSON.stringify(snap, (key, value) => (key === "revision" ? undefined : value));
 }
 
 function HerdrSpaceApp({
@@ -1666,6 +1674,10 @@ function HerdrSpaceApp({
     ],
   );
 
+  const handleClearFocusFile = useCallback(() => setFocusFile(null), []);
+  const handleClearFocusDiffFile = useCallback(() => setFocusDiffFile(null), []);
+  const handleWorkbenchFleetChanged = useCallback(() => void loadFleet(true), [loadFleet]);
+
   return (
     <ChatSpaceShell
       className="herdr-root"
@@ -1706,7 +1718,9 @@ function HerdrSpaceApp({
             <SharedConversation
               state={surfaceState}
               navigation={navigationTrigger}
-              headerActions={buildHeaderActions(compact, rail.collapsed)}
+              buildHeaderActions={buildHeaderActions}
+              compact={compact}
+              railCollapsed={rail.collapsed}
             />
 
             {active && activeMeta ? (
@@ -1719,15 +1733,16 @@ function HerdrSpaceApp({
                 session={activeMeta.session}
                 layout={workbenchLayout}
                 onChangeLayout={updateWorkbenchLayout}
-                visualsEnabled={caps.visuals}
-                designEnabled={caps.design}
+                visualsEnabled={caps.visuals && activeMeta.machine.transport !== "windows_host"}
+                designEnabled={caps.design && activeMeta.machine.transport !== "windows_host"}
+                isSpaceActive={isSpaceActive}
                 onRevealDesign={handleRevealDesign}
                 focusFile={focusFile}
                 focusDiffFile={focusDiffFile}
-                onClearFocusFile={() => setFocusFile(null)}
-                onClearFocusDiffFile={() => setFocusDiffFile(null)}
+                onClearFocusFile={handleClearFocusFile}
+                onClearFocusDiffFile={handleClearFocusDiffFile}
                 onOpenImage={openLightbox}
-                onFleetChanged={() => void loadFleet(true)}
+                onFleetChanged={handleWorkbenchFleetChanged}
                 onSendRef={handleInsertRefToComposer}
                 onNarrowChange={setWorkbenchNarrow}
               />

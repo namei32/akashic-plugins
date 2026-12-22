@@ -1,8 +1,143 @@
 import type { HerdrApi } from "./api";
 import type { HerdrMachineMeta, HerdrProjectMeta, HerdrSessionMeta } from "./types";
-import { type KeyboardEvent as ReactKeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
-import { parseAnsiLines } from "./ansi";
+import { type KeyboardEvent as ReactKeyboardEvent, type RefObject, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { parseAnsiLines, type AnsiSegment } from "./ansi";
 import { copyText } from "./workbench-file-utils";
+
+const TerminalScreenViewport = memo(function TerminalScreenViewport({
+  viewportRef,
+  wrap,
+  fontSize,
+  ready,
+  parsedLines,
+  onKeyDown,
+  onStickBottomChange,
+}: {
+  viewportRef: RefObject<HTMLDivElement | null>;
+  wrap: boolean;
+  fontSize: number;
+  ready: boolean;
+  parsedLines: readonly (readonly AnsiSegment[])[];
+  onKeyDown: (ev: ReactKeyboardEvent<HTMLDivElement>) => void;
+  onStickBottomChange: (stick: boolean) => void;
+}) {
+  return (
+    <div
+      ref={viewportRef}
+      tabIndex={0}
+      className={`herdr-wb-term-viewport${wrap ? " is-wrap" : ""}`}
+      style={{ fontSize: `${fontSize}px` }}
+      aria-label="Herdr 终端屏幕镜像（聚焦后可用 Esc、Ctrl+C、Tab、方向键直接控制）"
+      onKeyDown={onKeyDown}
+      onScroll={(ev) => {
+        const el = ev.currentTarget;
+        onStickBottomChange(el.scrollHeight - el.scrollTop - el.clientHeight < 36);
+      }}
+    >
+      {!ready ? (
+        <span className="herdr-wb-term-empty">正在读取窗格屏幕…</span>
+      ) : parsedLines.length === 0 ? (
+        <span className="herdr-wb-term-empty">（终端暂无输出）</span>
+      ) : (
+        parsedLines.map((segs, lineIdx) => (
+          <div key={lineIdx} className="herdr-wb-term-line">
+            {segs.length === 0
+              ? "\u00a0"
+              : segs.map((seg, segIdx) => (
+                  <span
+                    key={segIdx}
+                    style={{
+                      color: seg.fg,
+                      backgroundColor: seg.bg,
+                      fontWeight: seg.bold ? 600 : undefined,
+                      opacity: seg.dim ? 0.65 : undefined,
+                      fontStyle: seg.italic ? "italic" : undefined,
+                      textDecoration: seg.underline ? "underline" : undefined,
+                    }}
+                  >
+                    {seg.text}
+                  </span>
+                ))}
+          </div>
+        ))
+      )}
+    </div>
+  );
+});
+
+const TerminalInputBar = memo(function TerminalInputBar({
+  paneKey,
+  isMainPane,
+  disabled,
+  sending,
+  onSendKeys,
+  onSubmitText,
+}: {
+  paneKey: string;
+  isMainPane: boolean;
+  disabled: boolean;
+  sending: boolean;
+  onSendKeys: (keys: string[]) => void;
+  onSubmitText: (text: string) => Promise<boolean>;
+}) {
+  const [draftsByPane, setDraftsByPane] = useState<Record<string, string>>({});
+  const inputText = draftsByPane[paneKey] ?? "";
+
+  return (
+    <footer className="herdr-wb-term-footer">
+      <div className="herdr-wb-term-keys" role="toolbar" aria-label="快捷控制键">
+        {[
+          { label: "Esc", keys: ["esc"] },
+          { label: "Ctrl+C", keys: ["ctrl+c"] },
+          { label: "Tab", keys: ["tab"] },
+          { label: "⇧Tab", keys: ["shift+tab"] },
+          { label: "↑", keys: ["up"] },
+          { label: "↓", keys: ["down"] },
+          { label: "Enter", keys: ["enter"] },
+        ].map((item) => (
+          <button
+            key={item.label}
+            type="button"
+            className="herdr-wb-key-btn"
+            disabled={sending}
+            onClick={() => onSendKeys(item.keys)}
+          >
+            {item.label}
+          </button>
+        ))}
+      </div>
+      <form
+        className="herdr-wb-term-form"
+        onSubmit={(ev) => {
+          ev.preventDefault();
+          if (disabled || sending) return;
+          const boundKey = paneKey;
+          const text = inputText;
+          setDraftsByPane((prev) => ({ ...prev, [boundKey]: "" }));
+          void onSubmitText(text).then((ok) => {
+            if (!ok) setDraftsByPane((prev) => ({ ...prev, [boundKey]: text }));
+          });
+        }}
+      >
+        <input
+          type="text"
+          value={inputText}
+          placeholder={
+            isMainPane
+              ? "Herdr 屏幕镜像 · 向当前 Agent 窗格发送单行输入并回车…"
+              : "Herdr 辅助 Shell · 输入命令并回车（支持上方控制键）…"
+          }
+          aria-label="终端输入"
+          disabled={disabled}
+          onChange={(ev) => setDraftsByPane((prev) => ({ ...prev, [paneKey]: ev.target.value }))}
+        />
+        <button type="submit" className="herdr-wb-term-send" disabled={disabled || sending}>
+          发送
+        </button>
+      </form>
+    </footer>
+  );
+});
 
 export function TerminalTabIcon() {
   return (
@@ -35,7 +170,6 @@ export function TerminalTabPanel({
   const [screenLoadedFor, setScreenLoadedFor] = useState("");
   const [wrap, setWrap] = useState(true);
   const [fontSize, setFontSize] = useState(12);
-  const [draftsByPane, setDraftsByPane] = useState<Record<string, string>>({});
   const [sending, setSending] = useState(false);
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState("");
@@ -43,6 +177,7 @@ export function TerminalTabPanel({
   const lastRevRef = useRef(-1);
   const lastTextRef = useRef("");
   const copyTimerRef = useRef(0);
+  const pullNowRef = useRef<(() => void) | null>(null);
   const originRef = useRef({ machineId: machine.id, sessionPaneId: session.pane_id });
   const viewportRef = useRef<HTMLDivElement>(null);
   const stickBottomRef = useRef(true);
@@ -93,10 +228,9 @@ export function TerminalTabPanel({
   }, [shellPanes, targetPaneId, session.pane_id]);
 
   const paneKey = `${machine.id}/${targetPaneId}`;
-  const inputText = draftsByPane[paneKey] ?? "";
-  const setCurrentDraft = (next: string) => {
-    setDraftsByPane((prev) => ({ ...prev, [paneKey]: next }));
-  };
+  const isBusyPane =
+    targetPaneId === session.pane_id && (session.agent_status === "working" || session.agent_status === "blocked");
+  const pollMs = isBusyPane ? 650 : 1500;
 
   useEffect(() => {
     if (!active || !machine.online || !targetPaneId) return;
@@ -109,7 +243,7 @@ export function TerminalTabPanel({
     setScreenLoadedFor("");
     setError("");
     const pull = () => {
-      if (inFlight) return;
+      if (!alive || inFlight || document.visibilityState === "hidden") return;
       inFlight = true;
       void api
         .screen(machine.id, targetPaneId, 200, "ansi")
@@ -138,13 +272,20 @@ export function TerminalTabPanel({
           inFlight = false;
         });
     };
+    pullNowRef.current = pull;
     pull();
-    const id = window.setInterval(pull, 650);
+    const id = window.setInterval(pull, pollMs);
+    const onVisibility = () => {
+      if (document.visibilityState !== "hidden") pull();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       alive = false;
+      if (pullNowRef.current === pull) pullNowRef.current = null;
       window.clearInterval(id);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [api, active, machine.id, machine.online, targetPaneId]);
+  }, [api, active, machine.id, machine.online, targetPaneId, pollMs]);
 
   const parsedLines = useMemo(() => parseAnsiLines(rawAnsi), [rawAnsi]);
 
@@ -154,37 +295,35 @@ export function TerminalTabPanel({
     el.scrollTop = el.scrollHeight;
   }, [parsedLines]);
 
-  const sendKeys = async (keys: string[]) => {
+  const sendKeys = useCallback(async (keys: string[]) => {
     if (!machine.online || !targetPaneId) return;
     setSending(true);
     try {
       await api.sendKeys(machine.id, targetPaneId, keys);
       lastRevRef.current = -1;
+      window.setTimeout(() => pullNowRef.current?.(), 120);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSending(false);
     }
-  };
+  }, [api, machine.id, machine.online, targetPaneId]);
 
-  const handleSendInput = async () => {
-    if (!machine.online || !targetPaneId || sending) return;
-    const boundKey = paneKey;
-    const boundPane = targetPaneId;
-    const boundMachine = machine.id;
-    const text = inputText;
+  const handleSendInput = useCallback(async (text: string): Promise<boolean> => {
+    if (!machine.online || !targetPaneId || sending) return false;
     setSending(true);
-    setDraftsByPane((prev) => ({ ...prev, [boundKey]: "" }));
     try {
-      await api.sendTerminalInput(boundMachine, boundPane, text, true);
+      await api.sendTerminalInput(machine.id, targetPaneId, text, true);
       lastRevRef.current = -1;
+      window.setTimeout(() => pullNowRef.current?.(), 120);
+      return true;
     } catch (err) {
-      setDraftsByPane((prev) => ({ ...prev, [boundKey]: text }));
       setError(err instanceof Error ? err.message : String(err));
+      return false;
     } finally {
       setSending(false);
     }
-  };
+  }, [api, machine.id, machine.online, sending, targetPaneId]);
 
   const handleNewShell = async () => {
     if (!machine.online || creating) return;
@@ -219,11 +358,6 @@ export function TerminalTabPanel({
     try {
       await api.closeSession(machine.id, paneId);
       setPendingShells((prev) => prev.filter((p) => p.pane_id !== paneId));
-      setDraftsByPane((prev) => {
-        const next = { ...prev };
-        delete next[`${machine.id}/${paneId}`];
-        return next;
-      });
       if (targetPaneId === paneId) setTargetPaneId(session.pane_id);
       onFleetChanged();
     } catch (err) {
@@ -231,7 +365,7 @@ export function TerminalTabPanel({
     }
   };
 
-  const handleViewportKeyDown = (ev: ReactKeyboardEvent<HTMLDivElement>) => {
+  const handleViewportKeyDown = useCallback((ev: ReactKeyboardEvent<HTMLDivElement>) => {
     if (sending) return;
     if (ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key.toLowerCase() === "c") {
       if (window.getSelection()?.toString()) return;
@@ -251,7 +385,15 @@ export function TerminalTabPanel({
       ev.preventDefault();
       void sendKeys([mapped]);
     }
-  };
+  }, [sending, sendKeys]);
+
+  const handleStickBottomChange = useCallback((stick: boolean) => {
+    stickBottomRef.current = stick;
+  }, []);
+
+  const handleSendKeysCb = useCallback((keys: string[]) => {
+    void sendKeys(keys);
+  }, [sendKeys]);
 
   if (!machine.online) {
     return <p className="herdr-wb-state is-error">机器「{machine.label}」离线，无法连接终端。</p>;
@@ -349,93 +491,24 @@ export function TerminalTabPanel({
 
       {error ? <p className="herdr-wb-state is-error">{error}</p> : null}
 
-      <div
-        ref={viewportRef}
-        tabIndex={0}
-        className={`herdr-wb-term-viewport${wrap ? " is-wrap" : ""}`}
-        style={{ fontSize: `${fontSize}px` }}
-        aria-label="Herdr 终端屏幕镜像（聚焦后可用 Esc、Ctrl+C、Tab、方向键直接控制）"
+      <TerminalScreenViewport
+        viewportRef={viewportRef}
+        wrap={wrap}
+        fontSize={fontSize}
+        ready={isCurrentScreenReady}
+        parsedLines={parsedLines}
         onKeyDown={handleViewportKeyDown}
-        onScroll={(ev) => {
-          const el = ev.currentTarget;
-          stickBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 36;
-        }}
-      >
-        {!isCurrentScreenReady ? (
-          <span className="herdr-wb-term-empty">正在读取窗格屏幕…</span>
-        ) : parsedLines.length === 0 ? (
-          <span className="herdr-wb-term-empty">（终端暂无输出）</span>
-        ) : (
-          parsedLines.map((segs, lineIdx) => (
-            <div key={lineIdx} className="herdr-wb-term-line">
-              {segs.length === 0
-                ? "\u00a0"
-                : segs.map((seg, segIdx) => (
-                    <span
-                      key={segIdx}
-                      style={{
-                        color: seg.fg,
-                        backgroundColor: seg.bg,
-                        fontWeight: seg.bold ? 600 : undefined,
-                        opacity: seg.dim ? 0.65 : undefined,
-                        fontStyle: seg.italic ? "italic" : undefined,
-                        textDecoration: seg.underline ? "underline" : undefined,
-                      }}
-                    >
-                      {seg.text}
-                    </span>
-                  ))}
-            </div>
-          ))
-        )}
-      </div>
+        onStickBottomChange={handleStickBottomChange}
+      />
 
-      <footer className="herdr-wb-term-footer">
-        <div className="herdr-wb-term-keys" role="toolbar" aria-label="快捷控制键">
-          {[
-            { label: "Esc", keys: ["esc"] },
-            { label: "Ctrl+C", keys: ["ctrl+c"] },
-            { label: "Tab", keys: ["tab"] },
-            { label: "⇧Tab", keys: ["shift+tab"] },
-            { label: "↑", keys: ["up"] },
-            { label: "↓", keys: ["down"] },
-            { label: "Enter", keys: ["enter"] },
-          ].map((item) => (
-            <button
-              key={item.label}
-              type="button"
-              className="herdr-wb-key-btn"
-              disabled={sending}
-              onClick={() => void sendKeys(item.keys)}
-            >
-              {item.label}
-            </button>
-          ))}
-        </div>
-        <form
-          className="herdr-wb-term-form"
-          onSubmit={(ev) => {
-            ev.preventDefault();
-            void handleSendInput();
-          }}
-        >
-          <input
-            type="text"
-            value={inputText}
-            placeholder={
-              targetPaneId === session.pane_id
-                ? "Herdr 屏幕镜像 · 向当前 Agent 窗格发送单行输入并回车…"
-                : "Herdr 辅助 Shell · 输入命令并回车（支持上方控制键）…"
-            }
-            aria-label="终端输入"
-            disabled={sending || !isCurrentScreenReady}
-            onChange={(ev) => setCurrentDraft(ev.target.value)}
-          />
-          <button type="submit" className="herdr-wb-term-send" disabled={sending || !isCurrentScreenReady}>
-            发送
-          </button>
-        </form>
-      </footer>
+      <TerminalInputBar
+        paneKey={paneKey}
+        isMainPane={targetPaneId === session.pane_id}
+        disabled={!isCurrentScreenReady}
+        sending={sending}
+        onSendKeys={handleSendKeysCb}
+        onSubmitText={handleSendInput}
+      />
     </div>
   );
 }

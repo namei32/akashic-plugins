@@ -14,8 +14,9 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
 import time
-from functools import lru_cache
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -110,15 +111,29 @@ def wsl_path(raw):
     return Path(subprocess.check_output(["wslpath", "-a", "-u", raw], text=True, timeout=2).strip())
 
 
-@lru_cache(maxsize=1)
+_ROOT_LOCK = threading.Lock()
+_ROOT_CACHE = {}
+
+
 def codex_root():
-    return windows_root("if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }")
+    with _ROOT_LOCK:
+        cached = _ROOT_CACHE.get("codex")
+        if cached is not None:
+            return cached
+        val = windows_root("if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }")
+        _ROOT_CACHE["codex"] = val
+        return val
 
 
-@lru_cache(maxsize=1)
 def agy_root():
     # Antigravity desktop has a separate brain. Never discover from it.
-    return windows_root(r"Join-Path $env:USERPROFILE '.gemini\antigravity-cli'")
+    with _ROOT_LOCK:
+        cached = _ROOT_CACHE.get("agy")
+        if cached is not None:
+            return cached
+        val = windows_root(r"Join-Path $env:USERPROFILE '.gemini\antigravity-cli'")
+        _ROOT_CACHE["agy"] = val
+        return val
 
 
 def windows_root(command):
@@ -415,13 +430,16 @@ def dispatch(request, request_id):
         return read_transcript(args, op)
     raise BridgeError("not_supported", "Windows 宿主暂不支持此文件或集成功能")
 
-for line in sys.stdin:
-    try:
-        req = json.loads(line)
-    except ValueError:
-        continue
-    if not isinstance(req, dict) or not isinstance(req.get("id"), str):
-        continue
+_EMIT_LOCK = threading.Lock()
+_INFLIGHT = threading.BoundedSemaphore(16)
+
+
+def _emit(payload):
+    with _EMIT_LOCK:
+        print(json.dumps(payload), flush=True)
+
+
+def _handle_req(req):
     rid = req["id"]
     response = {"kind": "res", "id": rid}
     try:
@@ -432,5 +450,21 @@ for line in sys.stdin:
         response["error"] = {"code": "bad_request", "message": "无效的 Windows Herdr 请求"}
     except (OSError, subprocess.SubprocessError, RuntimeError):
         response["error"] = {"code": "transcript_unavailable", "message": "无法读取 Windows 会话日志"}
-    print(json.dumps(response), flush=True)
+    finally:
+        _INFLIGHT.release()
+    _emit(response)
+
+
+with ThreadPoolExecutor(max_workers=4) as _pool:
+    for line in sys.stdin:
+        try:
+            req = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(req, dict) or not isinstance(req.get("id"), str):
+            continue
+        if not _INFLIGHT.acquire(blocking=False):
+            _emit({"kind": "res", "id": req["id"], "error": {"code": "busy", "message": "Windows 宿主并发请求过多，请稍后重试"}})
+            continue
+        _pool.submit(_handle_req, req)
 '''

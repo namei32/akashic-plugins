@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 import json
+import time
 from typing import Any
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
@@ -636,6 +637,15 @@ def register(app: FastAPI, context: DashboardContext) -> None:
         except Exception as exc:
             raise _http_error(exc) from exc
 
+    async def _wait_ws_disconnect(socket: WebSocket) -> None:
+        try:
+            while True:
+                msg = await socket.receive()
+                if msg.get("type") == "websocket.disconnect":
+                    return
+        except (WebSocketDisconnect, RuntimeError):
+            return
+
     @app.websocket("/api/dashboard/herdr/chat-ws")
     async def chat_stream_ws(
         socket: WebSocket,
@@ -643,20 +653,22 @@ def register(app: FastAPI, context: DashboardContext) -> None:
         pane_id: str = Query(min_length=1, max_length=128),
         from_offset: int = Query(default=0, ge=0),
     ) -> None:
-        """单会话专用字节偏移增量流（每 400ms 仅推新增行与状态/审批差异，避免全量轮询跳动）。"""
+        """单会话专用字节偏移增量流（并发监听断连 + 20s 心跳，避免僵尸协程泄漏）。"""
         await socket.accept()
         service = svc()
-        cur_offset = from_offset
-        last_sig = ""
-        last_tp: str | None = None
-        try:
+
+        async def _stream() -> None:
+            cur_offset = from_offset
+            last_sig = ""
+            last_tp: str | None = None
+            last_send = time.monotonic()
             while True:
                 try:
                     res = await service.get_chat(machine_id, pane_id, from_offset=cur_offset, mode="since")
                 except HerdrError as exc:
                     if exc.code in {"pane_not_found", "not_found"}:
                         await socket.send_text(json.dumps({"type": "closed", "message": str(exc)}, ensure_ascii=False))
-                        break
+                        return
                     await asyncio.sleep(1.0)
                     continue
                 tp = res.get("transcript_path")
@@ -678,16 +690,38 @@ def register(app: FastAPI, context: DashboardContext) -> None:
                     sort_keys=True,
                     ensure_ascii=False,
                 )
+                now = time.monotonic()
                 if res.get("reset") or res.get("items") or sig != last_sig or next_off != cur_offset:
                     cur_offset = next_off
                     last_sig = sig
                     await socket.send_text(json.dumps({"type": "delta", **res}, ensure_ascii=False))
+                    last_send = now
+                elif now - last_send >= 20.0:
+                    await socket.send_text('{"type":"ping"}')
+                    last_send = now
                 st = str(res.get("status") or "")
                 delay = 0.45 if st == "working" else (1.0 if st == "blocked" else 2.5)
                 await asyncio.sleep(delay)
-        except (WebSocketDisconnect, RuntimeError):
+
+        stream_task = asyncio.create_task(_stream())
+        disc_task = asyncio.create_task(_wait_ws_disconnect(socket))
+        try:
+            done, pending = await asyncio.wait({stream_task, disc_task}, return_when=asyncio.FIRST_COMPLETED)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            for task in done:
+                if task.cancelled():
+                    continue
+                exc = task.exception()
+                if exc and not isinstance(exc, (WebSocketDisconnect, RuntimeError, asyncio.CancelledError)):
+                    raise exc
+        except (WebSocketDisconnect, RuntimeError, asyncio.CancelledError):
             pass
         finally:
+            for task in (stream_task, disc_task):
+                if not task.done():
+                    task.cancel()
             if socket.client_state is WebSocketState.CONNECTED:
                 with suppress(Exception):
                     await socket.close(code=1000)
@@ -697,16 +731,34 @@ def register(app: FastAPI, context: DashboardContext) -> None:
         await socket.accept()
         service = svc()
         queue = service.subscribe_updates()
-        try:
+
+        async def _pump() -> None:
             while True:
                 try:
                     event = await asyncio.wait_for(queue.get(), timeout=25.0)
                     await socket.send_text(json.dumps(event, ensure_ascii=False))
                 except asyncio.TimeoutError:
                     await socket.send_text('{"type":"ping"}')
-        except (WebSocketDisconnect, RuntimeError):
+
+        pump_task = asyncio.create_task(_pump())
+        disc_task = asyncio.create_task(_wait_ws_disconnect(socket))
+        try:
+            done, pending = await asyncio.wait({pump_task, disc_task}, return_when=asyncio.FIRST_COMPLETED)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            for task in done:
+                if task.cancelled():
+                    continue
+                exc = task.exception()
+                if exc and not isinstance(exc, (WebSocketDisconnect, RuntimeError, asyncio.CancelledError)):
+                    raise exc
+        except (WebSocketDisconnect, RuntimeError, asyncio.CancelledError):
             pass
         finally:
+            for task in (pump_task, disc_task):
+                if not task.done():
+                    task.cancel()
             service.unsubscribe_updates(queue)
             if socket.client_state is WebSocketState.CONNECTED:
                 with suppress(RuntimeError):
