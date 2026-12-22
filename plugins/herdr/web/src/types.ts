@@ -101,6 +101,7 @@ export interface HerdrSessionMeta {
   readonly effort?: string;
   readonly pinned?: boolean;
   readonly muted?: boolean;
+  readonly unread_done?: boolean;
   readonly archived?: boolean;
   readonly sleeping?: boolean;
   readonly last_active_ms?: number;
@@ -134,6 +135,7 @@ export interface FleetSnapshot {
   readonly harnesses: readonly HarnessDescriptor[];
   readonly blocked_count: number;
   readonly working_count: number;
+  readonly done_count?: number;
   readonly archived_count?: number;
   readonly recent_dirs?: Record<string, readonly string[]>;
   readonly worktree_prefs?: Record<string, { enabled?: boolean; branch?: string }>;

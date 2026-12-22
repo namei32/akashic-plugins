@@ -144,8 +144,18 @@ function ServerGlyph() {
   );
 }
 
-/** 复用 Core SessionStatusMark：空闲完全静默，运行中是 Core 原生 3×3 呼吸旋涡，等待确认用警示点。 */
-function SessionStatusTail({ status }: { status: string }) {
+function BellGlyph({ active }: { active: boolean }) {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" />
+      <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" />
+      {!active ? <path d="m2 2 20 20" /> : null}
+    </svg>
+  );
+}
+
+/** 复用 Core SessionStatusMark：空闲完全静默，运行中是 Core 原生 3×3 呼吸旋涡，等待确认用警示点，已完成未读用绿点。 */
+function SessionStatusTail({ status, unreadDone }: { status: string; unreadDone?: boolean }) {
   const { SessionStatusMark } = useSpaceFactories();
 
   if (status === "working") {
@@ -153,6 +163,9 @@ function SessionStatusTail({ status }: { status: string }) {
   }
   if (status === "blocked") {
     return <span className="herdr-session-alert-dot" role="status" aria-label="等待确认" />;
+  }
+  if (unreadDone) {
+    return <span className="herdr-session-done-dot" role="status" aria-label="已完成（未读）" />;
   }
   return null;
 }
@@ -207,6 +220,8 @@ export interface SidebarProps {
   onPeekScreen: (machine: HerdrMachineMeta, project: HerdrProjectMeta, session: HerdrSessionMeta) => void;
   onOpenNewProject: (machine: HerdrMachineMeta) => void;
   onOpenMachines: () => void;
+  desktopNotifyEnabled?: boolean;
+  onToggleDesktopNotify?: () => void;
   onRefresh: () => void;
   onCloseDrawer: () => void;
   /** 抽屉模式弹窗排队（先撤抽屉再开二级框，对齐 CompactNavigation.afterClose）。 */
@@ -238,6 +253,8 @@ export const HerdrSidebar = memo(function HerdrSidebar(props: SidebarProps) {
     onPeekScreen,
     onOpenNewProject,
     onOpenMachines,
+    desktopNotifyEnabled = false,
+    onToggleDesktopNotify,
     onRefresh,
     onCloseDrawer,
     onAfterCloseDrawer,
@@ -388,6 +405,8 @@ export const HerdrSidebar = memo(function HerdrSidebar(props: SidebarProps) {
     if (fleet.blocked_count > 0) return `${fleet.blocked_count} 个会话等待确认`;
     const offline = fleet.machines.filter((m) => !m.online).length;
     if (offline > 0) return `${offline} 台机器离线`;
+    const doneCount = fleet.done_count ?? 0;
+    if (doneCount > 0) return `${doneCount} 个会话已完成`;
     if (fleet.working_count > 0) return `${fleet.working_count} 个会话运行中`;
     const totalSessions = fleet.machines.reduce(
       (sum, m) => sum + m.projects.reduce((ps, p) => ps + p.sessions.filter((s) => !s.archived).length, 0),
@@ -422,19 +441,26 @@ export const HerdrSidebar = memo(function HerdrSidebar(props: SidebarProps) {
   }, [allEntries]);
 
   const blockedEntries = useMemo(
-    () => allEntries.filter((e) => e.session.agent_status === "blocked"),
+    () => allEntries.filter((e) => e.session.agent_status === "blocked" && !e.session.muted),
     [allEntries],
   );
   const pinnedEntries = useMemo(
-    () => allEntries.filter((e) => e.session.pinned && e.session.agent_status !== "blocked"),
+    () => allEntries.filter((e) => e.session.pinned && !(e.session.agent_status === "blocked" && !e.session.muted)),
     [allEntries],
   );
   const recentEntries = useMemo(
     () =>
       [...allEntries].sort((a, b) => {
-        const aScore = (a.session.agent_status === "blocked" ? 2 : a.session.agent_status === "working" ? 1 : 0);
-        const bScore = (b.session.agent_status === "blocked" ? 2 : b.session.agent_status === "working" ? 1 : 0);
-        if (bScore !== aScore) return bScore - aScore;
+        const score = (s: HerdrSessionMeta) =>
+          s.agent_status === "blocked" && !s.muted
+            ? 3
+            : s.unread_done && !s.muted
+              ? 2
+              : s.agent_status === "working"
+                ? 1
+                : 0;
+        const diff = score(b.session) - score(a.session);
+        if (diff !== 0) return diff;
         return (b.session.last_active_ms ?? 0) - (a.session.last_active_ms ?? 0);
       }),
     [allEntries],
@@ -652,9 +678,9 @@ export const HerdrSidebar = memo(function HerdrSidebar(props: SidebarProps) {
                 ) : null}
               </span>
               {sess.muted ? <span className="herdr-session-muted" title="已静音">静</span> : null}
-              {sess.agent_status === "working" || sess.agent_status === "blocked" ? (
+              {sess.agent_status === "working" || sess.agent_status === "blocked" || sess.unread_done ? (
                 <span className="herdr-session-tail">
-                  <SessionStatusTail status={sess.agent_status} />
+                  <SessionStatusTail status={sess.agent_status} unreadDone={sess.unread_done} />
                 </span>
               ) : null}
             </button>
@@ -1044,6 +1070,18 @@ export const HerdrSidebar = memo(function HerdrSidebar(props: SidebarProps) {
         >
           <ServerGlyph />
         </button>
+        {onToggleDesktopNotify ? (
+          <button
+            type="button"
+            className={`herdr-sidebar__icon-action${desktopNotifyEnabled ? " is-active" : ""}`}
+            onClick={onToggleDesktopNotify}
+            aria-pressed={desktopNotifyEnabled}
+            title={desktopNotifyEnabled ? "桌面提醒已开启（点击关闭）" : "开启桌面提醒（待确认与已完成）"}
+            aria-label={desktopNotifyEnabled ? "关闭桌面提醒" : "开启桌面提醒"}
+          >
+            <BellGlyph active={desktopNotifyEnabled} />
+          </button>
+        ) : null}
         {primaryRail ? (
           <button
             type="button"

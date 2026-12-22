@@ -427,6 +427,19 @@ def register(app: FastAPI, context: DashboardContext) -> None:
         except Exception as exc:
             raise _http_error(exc) from exc
 
+    @app.post("/api/dashboard/herdr/ack")
+    async def ack_session(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            pane_id = str(payload.get("pane_id") or "").strip()
+            if not pane_id:
+                raise HerdrError("bad_request", "pane_id 不能为空")
+            return svc().ack_session(
+                str(payload.get("machine_id") or "local"),
+                pane_id,
+            )
+        except Exception as exc:
+            raise _http_error(exc) from exc
+
     @app.post("/api/dashboard/herdr/rename")
     async def rename_session(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         try:

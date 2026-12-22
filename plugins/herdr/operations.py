@@ -312,6 +312,15 @@ async def register_operations(ctx: Context, service: HerdrService) -> None:
             ),
         ),
         OperationSpec(
+            operation_id="herdr.session.ack", path=("herdr", "session", "ack"), summary="将已完成未读的 Herdr 会话标记为已读",
+            options=(m_opt, p_opt),
+            mirrors=("http:herdr:POST /api/dashboard/herdr/ack",),
+            handler=_wrap(
+                lambda _: "已标记为已读",
+                lambda r: _sync_call(lambda: service.ack_session(_opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"))),
+            ),
+        ),
+        OperationSpec(
             operation_id="herdr.session.rename", path=("herdr", "session", "rename"), summary="重命名 Herdr 会话展示标题",
             options=(m_opt, p_opt, OptionSpec("title", "新标题（留空恢复默认）", default="")),
             mirrors=("http:herdr:POST /api/dashboard/herdr/rename",),
