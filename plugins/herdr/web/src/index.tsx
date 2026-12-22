@@ -1299,6 +1299,42 @@ function HerdrSpaceApp({
     },
     [api, handleStartNew, loadFleet],
   );
+  const handleOpenProjectDiff = useCallback(
+    (m: HerdrMachineMeta, p: HerdrProjectMeta) => {
+      const target =
+        p.sessions.find((s) => !s.archived && activeRef.current?.machineId === m.id && activeRef.current?.paneId === s.pane_id) ??
+        p.sessions.find((s) => !s.archived);
+      if (!target) {
+        handleStartNew(m.id, p);
+        setActionErr("该工作区暂无会话，请先启动会话后查看 Diff");
+        return;
+      }
+      const key = `${m.id}/${target.pane_id}`;
+      const prev = readWorkbenchLayout(key);
+      const next: WorkbenchLayout = { ...openWorkbenchTool(prev, "git", { newInstance: false }), maximized: false };
+      saveWorkbenchLayout(key, next);
+      setWorkbenchLayoutsByKey((prevMap) => ({ ...prevMap, [key]: next }));
+      setActive({ machineId: m.id, workspaceId: p.workspace_id, paneId: target.pane_id });
+    },
+    [handleStartNew],
+  );
+  const handleRemoveWorktree = useCallback(
+    async (m: HerdrMachineMeta, p: HerdrProjectMeta, force: boolean) => {
+      setActionErr("");
+      try {
+        await api.removeWorktree(m.id, p.workspace_id, p.worktree_path || p.cwd, force);
+        if (activeRef.current?.machineId === m.id && p.sessions.some((s) => s.pane_id === activeRef.current?.paneId)) {
+          handleStartNew(m.id);
+        }
+        await loadFleet(true);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        setActionErr(force ? msg : `${msg}（如确认丢弃未提交改动，可在菜单中选择「强制清理 Worktree」）`);
+        throw e;
+      }
+    },
+    [api, handleStartNew, loadFleet],
+  );
   const applyPaneModel = useCallback(
     async (machineId: string, paneId: string, model: string, effort: string) => {
       const reqKey = `${machineId}/${paneId}`;
@@ -1990,6 +2026,8 @@ function HerdrSpaceApp({
           onRestartSession={handleRestartSession}
           onForkSession={handleOpenFork}
           onCreateWorktree={handleCreateWorktree}
+          onOpenProjectDiff={handleOpenProjectDiff}
+          onRemoveWorktree={handleRemoveWorktree}
           onPeekScreen={handlePeekScreen}
           onOpenNewProject={handleOpenNewProject}
           onOpenMachines={handleOpenMachines}

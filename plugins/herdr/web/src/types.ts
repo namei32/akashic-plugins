@@ -116,6 +116,11 @@ export interface HerdrProjectMeta {
   readonly cwd: string;
   readonly branch: string;
   readonly active: boolean;
+  readonly is_worktree?: boolean;
+  readonly parent_workspace_id?: string;
+  readonly repo_root?: string;
+  readonly repo_name?: string;
+  readonly worktree_path?: string;
   readonly sessions: readonly HerdrSessionMeta[];
 }
 
