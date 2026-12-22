@@ -857,7 +857,6 @@ export function HerdrPaneModel({
   refresh(): void;
   apply(model: string, effort: string): Promise<void>;
   onChangePermission?: (mode: string) => Promise<void>;
-  onCompact?: () => Promise<void>;
 }) {
   const { ModelCapsulePicker } = useSpaceFactories();
   const normalizedRunner = runner.trim().toLowerCase();

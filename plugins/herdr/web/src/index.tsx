@@ -3,7 +3,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExterna
 import { createRoot } from "react-dom/client";
 import type { WebHostContextV1, WebUiDisposer } from "@akashic/web-ui-v1";
 import "./style.css";
-import { HerdrApi, machineImagePath } from "./api";
+import { HerdrApi, machineImagePath, type ForkSessionResult } from "./api";
 import { bindSpaceFactories, SpaceFactories, useSpaceFactories } from "./factories";
 import type { ConversationSurfaceState, SurfaceSuggestProvider } from "@akashic/conversation-ui-v1";
 import type { SpaceHeaderActionItem } from "@akashic/space-ui-v1";
@@ -18,7 +18,7 @@ import {
   runnerDisplayName,
   type NewSessionSelection,
 } from "./composer";
-import { MachineManagerDialog, NewProjectDialog } from "./machine-dialog";
+import { ForkSessionDialog, MachineManagerDialog, NewProjectDialog } from "./machine-dialog";
 import { HERDR_ICON_SVG, HerdrSidebar } from "./sidebar";
 import {
   defaultWorkbenchLayout,
@@ -73,6 +73,17 @@ function timeOfDayGreeting(): string {
   if (hour < 18) return "下午好";
   return "晚上好";
 }
+
+const EFFORT_ALIASES: Record<string, string> = {
+  none: "none", 无: "none",
+  minimal: "minimal", 极低: "minimal",
+  low: "low", 低: "low",
+  medium: "medium", med: "medium", 中: "medium",
+  high: "high", 高: "high",
+  xhigh: "xhigh", 极高: "xhigh",
+  max: "max", 最高: "max",
+  ultra: "ultra", 极致: "ultra",
+};
 
 const SharedConversation = memo(function SharedConversation({
   state,
@@ -213,6 +224,13 @@ function HerdrSpaceApp({
   const [busyAnswer, setBusyAnswer] = useState(false);
   const [machinesModalOpen, setMachinesModalOpen] = useState(false);
   const [newProjectMachine, setNewProjectMachine] = useState<HerdrMachineMeta | null>(null);
+  const [forkTarget, setForkTarget] = useState<{
+    machine: HerdrMachineMeta;
+    project: HerdrProjectMeta;
+    session: HerdrSessionMeta;
+    defaultWorktree: boolean;
+  } | null>(null);
+  const pendingDraftRef = useRef<{ key: string; text: string } | null>(null);
   const [actionErr, setActionErr] = useState("");
   const [previewLightbox, setPreviewLightbox] = useState<{ url: string; revokeOnClose: boolean } | null>(null);
   const openLightbox = useCallback((url: string, revokeOnClose = false) => {
@@ -299,6 +317,8 @@ function HerdrSpaceApp({
     }
     return null;
   }, [active, fleet]);
+  const activeMetaRef = useRef(activeMeta);
+  activeMetaRef.current = activeMeta;
 
   const modelMachine = active?.machineId ?? selection.machineId;
   const modelRunner = active ? activeMeta?.session.agent || "" : selection.agentKind;
@@ -370,7 +390,10 @@ function HerdrSpaceApp({
         setSelection((prev) => {
           const m = snap.machines.find((x) => x.id === prev.machineId) ?? snap.machines[0];
           if (!m) return prev;
-          const p = m.projects.find((x) => x.workspace_id === prev.workspaceId) ?? m.projects[0];
+          const p =
+            m.projects.find((x) => x.workspace_id === prev.workspaceId) ??
+            (prev.cwd ? m.projects.find((x) => x.cwd === prev.cwd) : undefined) ??
+            m.projects[0];
           const nextWorkspaceId = p?.workspace_id ?? "";
           const nextCwd = p?.cwd ?? prev.cwd;
           if (prev.machineId === m.id && prev.workspaceId === nextWorkspaceId && prev.cwd === nextCwd) {
@@ -648,14 +671,28 @@ function HerdrSpaceApp({
       try {
         ws = new WebSocket(api.eventsUrl());
         ws.onmessage = (ev) => {
-          let parsed: { type?: string; machine_id?: string; online?: boolean } = {};
+          let parsed: { type?: string; machine_id?: string; pane_id?: string; online?: boolean; error?: string; kind?: string } = {};
           try {
-            parsed = JSON.parse(String(ev.data)) as { type?: string; machine_id?: string; online?: boolean };
+            parsed = JSON.parse(String(ev.data)) as typeof parsed;
             if (parsed.type === "ping") return;
           } catch {
             return;
           }
           if (!isSpaceActiveRef.current) return;
+          if (
+            parsed.type === "switch_failed" &&
+            activeRef.current &&
+            parsed.machine_id === activeRef.current.machineId &&
+            parsed.pane_id === activeRef.current.paneId
+          ) {
+            if (parsed.kind === "permission") setPendingPermission(null);
+            else if (parsed.kind === "model") setPendingModel(null);
+            else {
+              setPendingModel(null);
+              setPendingPermission(null);
+            }
+            setActionErr(parsed.error || "切换未生效，请重试");
+          }
           scheduleFleet();
           if (
             parsed.type === "status" &&
@@ -839,6 +876,20 @@ function HerdrSpaceApp({
     }
   }, []);
 
+  // Agy 等走上下文交接分叉的新窗格挂载后，将交接草稿填入输入框供用户审阅发送（不静默代发消耗额度）。
+  useEffect(() => {
+    if (!active || !pendingDraftRef.current) return;
+    const key = `${active.machineId}/${active.paneId}`;
+    if (pendingDraftRef.current.key !== key) return;
+    const timer = window.setTimeout(() => {
+      if (pendingDraftRef.current?.key !== key) return;
+      const text = pendingDraftRef.current.text;
+      pendingDraftRef.current = null;
+      handleInsertRefToComposer(text);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [active, handleInsertRefToComposer]);
+
   // 预热当前运行器的 $/\/ 补全命令目录（含 Codex $skills 与 Agy /workflows + $skills）。
   useEffect(() => {
     if (!hasFleet || !modelRunner) return;
@@ -937,6 +988,9 @@ function HerdrSpaceApp({
   }, [api, modelMachine, modelRunner, activeCwd]);
 
   const handleStartNew = useCallback((machineId?: string, project?: HerdrProjectMeta) => {
+    const inherited = !machineId ? activeMetaRef.current : null;
+    const targetMachineId = machineId ?? inherited?.machine.id;
+    const targetProject = project ?? inherited?.project;
     setActive(null);
     setTranscript(null);
     setHasOlder(false);
@@ -949,14 +1003,18 @@ function HerdrSpaceApp({
     setStopping(false);
     setReadState("ready");
     setFindOpen(false);
-    if (machineId) {
-      setSelection((prev) => ({
-        ...prev,
-        machineId,
-        workspaceId: project?.workspace_id ?? (prev.machineId === machineId ? prev.workspaceId : ""),
-        cwd: project?.cwd ?? (prev.machineId === machineId ? prev.cwd : ""),
-      }));
-    }
+    setSelection((prev) => ({
+      ...prev,
+      ...(targetMachineId
+        ? {
+            machineId: targetMachineId,
+            workspaceId: targetProject?.workspace_id ?? (prev.machineId === targetMachineId ? prev.workspaceId : ""),
+            cwd: targetProject?.cwd ?? (prev.machineId === targetMachineId ? prev.cwd : ""),
+          }
+        : {}),
+      worktreeBranch: "",
+      createWorktree: false,
+    }));
   }, []);
 
   const handlePeekScreen = useCallback(
@@ -982,7 +1040,7 @@ function HerdrSpaceApp({
 
   const handleSelectSession = useCallback(
     (machine: HerdrMachineMeta, project: HerdrProjectMeta, session: HerdrSessionMeta) => {
-      if (machine.transport === "windows_host") {
+      if (machine.transport === "windows_host" && !session.agent) {
         handlePeekScreen(machine, project, session);
         return;
       }
@@ -1084,6 +1142,71 @@ function HerdrSpaceApp({
   const handleRefreshFleet = useCallback(() => void loadFleet(true), [loadFleet]);
   const handleCloseFind = useCallback(() => setFindOpen(false), []);
 
+  const handleForkResult = useCallback(
+    (res: ForkSessionResult) => {
+      const key = `${res.machine_id}/${res.pane_id}`;
+      if (res.handoff_draft) pendingDraftRef.current = { key, text: res.handoff_draft };
+      setOptimistic(null);
+      setFindOpen(false);
+      setActionErr("");
+      setActive({ machineId: res.machine_id, workspaceId: res.workspace_id, paneId: res.pane_id });
+      void loadFleet(true);
+    },
+    [loadFleet],
+  );
+  const handleOpenFork = useCallback(
+    (m: HerdrMachineMeta, p: HerdrProjectMeta, s: HerdrSessionMeta, withWorktree: boolean) => {
+      setForkTarget({ machine: m, project: p, session: s, defaultWorktree: withWorktree });
+    },
+    [],
+  );
+  const handleCreateWorktree = useCallback(
+    (m: HerdrMachineMeta, p: HerdrProjectMeta) => {
+      setActionErr("");
+      void api
+        .createWorktree(m.id, p.workspace_id)
+        .then((wt) => {
+          handleStartNew(m.id);
+          setSelection((prev) => ({
+            ...prev,
+            machineId: wt.machine_id,
+            workspaceId: wt.workspace_id,
+            cwd: wt.path,
+            worktreeBranch: "",
+            createWorktree: false,
+          }));
+          void loadFleet(true);
+        })
+        .catch((e) => setActionErr(e instanceof Error ? e.message : String(e)));
+    },
+    [api, handleStartNew, loadFleet],
+  );
+  const applyPaneModel = useCallback(
+    async (machineId: string, paneId: string, model: string, effort: string) => {
+      const reqKey = `${machineId}/${paneId}`;
+      setSwitchingModel(true);
+      setActionErr("");
+      try {
+        const result = await api.setSessionModel(machineId, paneId, model, effort);
+        if (result.queued) {
+          if (activeKeyRef.current === reqKey) setPendingModel({ model: result.model, effort: result.effort });
+        } else {
+          if (activeKeyRef.current === reqKey) setPendingModel(null);
+          setPaneModels((previous) => ({ ...previous, [reqKey]: { model: result.model, effort: result.effort } }));
+          setPaneSettings((previous) => ({
+            ...previous,
+            [reqKey]: { ...previous[reqKey], model: result.model, effort: result.effort },
+          }));
+        }
+      } catch (e) {
+        if (activeKeyRef.current === reqKey) setActionErr(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (activeKeyRef.current === reqKey) setSwitchingModel(false);
+      }
+    },
+    [api],
+  );
+
   const selectedKey = active ? `${active.machineId}/${active.paneId}` : null;
   // 切窗格后，旧消息不能借新机器的权限取图。等该窗格的缓存或响应就绪再展示。
   const items = transcript?.key === selectedKey ? transcript.items : EMPTY_ITEMS;
@@ -1112,12 +1235,13 @@ function HerdrSpaceApp({
         );
       }
       if (!active) {
-        const effectiveEffort = chosenModel ? selection.effort : "";
+        const effectiveEffort = selection.effort;
         const res = await api.createSession({
           machine_id: selection.machineId,
           workspace_id: selection.workspaceId,
           cwd: selection.cwd,
           worktree_branch: selection.worktreeBranch,
+          create_worktree: Boolean(selection.createWorktree),
           agent_kind: selection.agentKind,
           model: chosenModel,
           effort: effectiveEffort,
@@ -1127,15 +1251,51 @@ function HerdrSpaceApp({
         });
         const key = `${res.machine_id}/${res.pane_id}`;
         const id = `herdr:${key}`;
-        if (chosenModel) {
+        if (chosenModel || effectiveEffort) {
           setPaneModels((previous) => ({ ...previous, [key]: { model: chosenModel, effort: effectiveEffort } }));
         }
+        setSelection((prev) => (prev.worktreeBranch || prev.createWorktree ? { ...prev, worktreeBranch: "", createWorktree: false } : prev));
         if (!activeRef.current) {
           setOptimistic((prev) => (prev?.target === surfaceId ? { ...prev, target: id } : prev));
           setActive({ machineId: res.machine_id, workspaceId: res.workspace_id, paneId: res.pane_id });
         }
         void loadFleet(true);
         return id;
+      }
+      if (imagePaths.length === 0) {
+        const trimmed = text.trim();
+        if (trimmed === "/compact") {
+          setOptimistic(null);
+          await api.compactSession(active.machineId, active.paneId);
+          void pollChat(active, false);
+          return undefined;
+        }
+        if (trimmed === "/diff") {
+          setOptimistic(null);
+          openWorkbenchTab("git");
+          return undefined;
+        }
+        if (trimmed === "/fork" || trimmed.startsWith("/fork ")) {
+          setOptimistic(null);
+          const branchArg = trimmed.slice(5).trim();
+          const res = await api.forkSession({
+            machine_id: active.machineId,
+            pane_id: active.paneId,
+            create_worktree: Boolean(branchArg),
+            worktree_branch: branchArg,
+          });
+          handleForkResult(res);
+          return `herdr:${res.machine_id}/${res.pane_id}`;
+        }
+        if (trimmed === "/effort" || trimmed.startsWith("/effort ")) {
+          setOptimistic(null);
+          const arg = trimmed.slice(7).trim().toLowerCase();
+          const mapped = EFFORT_ALIASES[arg];
+          if (!mapped) throw new Error("用法：/effort low|medium|high|xhigh|max（或 低/中/高/极高/最高）");
+          const curModel = currentPaneModel?.model || activeMeta?.session.model || currentSettings?.model || "";
+          await applyPaneModel(active.machineId, active.paneId, curModel, mapped);
+          return undefined;
+        }
       }
       await api.sendPrompt(active.machineId, active.paneId, text, imagePaths);
       void pollChat(active, false);
@@ -1325,6 +1485,28 @@ function HerdrSpaceApp({
     (compact: boolean, railCollapsed: boolean): ReactNode => {
       const items: SpaceHeaderActionItem[] = active
         ? [
+            ...(activeMeta?.session.agent
+              ? [
+                  {
+                    id: "fork",
+                    label: "分叉对话",
+                    hint: "从当前对话分叉一条新分支 (Fork)",
+                    icon: (
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <circle cx="12" cy="18" r="3" />
+                        <circle cx="6" cy="6" r="3" />
+                        <circle cx="18" cy="6" r="3" />
+                        <path d="M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9" />
+                        <path d="M12 12v3" />
+                      </svg>
+                    ),
+                    onSelect: () => {
+                      const meta = activeMetaRef.current;
+                      if (meta) setForkTarget({ machine: meta.machine, project: meta.project, session: meta.session, defaultWorktree: false });
+                    },
+                  } satisfies SpaceHeaderActionItem,
+                ]
+              : []),
             {
               id: "find",
               label: "在对话中查找",
@@ -1412,12 +1594,12 @@ function HerdrSpaceApp({
       active,
       activeMeta?.machine.id,
       activeMeta?.project,
+      activeMeta?.session.agent,
       designAttention,
       findOpen,
       handleStartNew,
       hideDesktopWorkbenchToggle,
       openWorkbenchTab,
-      pollChat,
       updateWorkbenchLayout,
       workbenchLayout,
     ],
@@ -1456,28 +1638,7 @@ function HerdrSpaceApp({
           switching={switchingModel}
           switchingPermission={switchingPermission}
           refresh={triggerCatalogRefresh}
-          apply={async (model, effort) => {
-            const reqKey = `${active.machineId}/${active.paneId}`;
-            setSwitchingModel(true);
-            setActionErr("");
-            try {
-              const result = await api.setSessionModel(active.machineId, active.paneId, model, effort);
-              if (result.queued) {
-                if (activeKeyRef.current === reqKey) setPendingModel({ model: result.model, effort: result.effort });
-              } else {
-                if (activeKeyRef.current === reqKey) setPendingModel(null);
-                setPaneModels((previous) => ({ ...previous, [reqKey]: { model: result.model, effort: result.effort } }));
-                setPaneSettings((previous) => ({
-                  ...previous,
-                  [reqKey]: { ...previous[reqKey], model: result.model, effort: result.effort },
-                }));
-              }
-            } catch (e) {
-              if (activeKeyRef.current === reqKey) setActionErr(e instanceof Error ? e.message : String(e));
-            } finally {
-              if (activeKeyRef.current === reqKey) setSwitchingModel(false);
-            }
-          }}
+          apply={(model, effort) => applyPaneModel(active.machineId, active.paneId, model, effort)}
           onChangePermission={async (mode) => {
             const reqKey = `${active.machineId}/${active.paneId}`;
             setSwitchingPermission(true);
@@ -1500,14 +1661,6 @@ function HerdrSpaceApp({
               if (activeKeyRef.current === reqKey) setSwitchingPermission(false);
             }
           }}
-          onCompact={async () => {
-            try {
-              await api.compactSession(active.machineId, active.paneId);
-              void pollChat(active, false);
-            } catch (e) {
-              setActionErr(e instanceof Error ? e.message : String(e));
-            }
-          }}
         />
       ) : (
         <HerdrTools
@@ -1525,6 +1678,7 @@ function HerdrSpaceApp({
       activeHarness,
       activeMeta,
       api,
+      applyPaneModel,
       catalog,
       currentPaneModel,
       currentSettings,
@@ -1534,7 +1688,6 @@ function HerdrSpaceApp({
       loadFleet,
       pendingModel,
       pendingPermission,
-      pollChat,
       selection,
       surfaceId,
       switchingModel,
@@ -1717,6 +1870,8 @@ function HerdrSpaceApp({
           onRenameSession={handleRenameSession}
           onArchiveSession={handleArchiveSessionProp}
           onRestartSession={handleRestartSession}
+          onForkSession={handleOpenFork}
+          onCreateWorktree={handleCreateWorktree}
           onPeekScreen={handlePeekScreen}
           onOpenNewProject={handleOpenNewProject}
           onOpenMachines={handleOpenMachines}
@@ -1809,12 +1964,33 @@ function HerdrSpaceApp({
                   setSelection((prev) => ({
                     ...prev,
                     machineId: picked.machineId,
+                    workspaceId: picked.workspaceId || prev.workspaceId,
                     cwd: picked.cwd,
                     worktreeBranch: picked.worktreeBranch,
+                    createWorktree: picked.createWorktree,
                   }));
                 }
                 void loadFleet(true);
               }}
+            />
+          )}
+
+          {forkTarget && (
+            <ForkSessionDialog
+              api={api}
+              machine={forkTarget.machine}
+              project={forkTarget.project}
+              session={forkTarget.session}
+              harness={fleet?.harnesses.find((h) => h.id === (forkTarget.session.agent || "").trim().toLowerCase())}
+              defaultWorktree={forkTarget.defaultWorktree}
+              defaultEffort={
+                paneModels[`${forkTarget.machine.id}/${forkTarget.session.pane_id}`]?.effort ||
+                paneSettings[`${forkTarget.machine.id}/${forkTarget.session.pane_id}`]?.effort ||
+                forkTarget.session.effort ||
+                ""
+              }
+              onClose={() => setForkTarget(null)}
+              onForked={handleForkResult}
             />
           )}
         </>
