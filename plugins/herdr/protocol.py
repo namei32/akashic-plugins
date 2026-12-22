@@ -272,6 +272,7 @@ def normalize_snapshot(machine: MachineConfig, raw: dict[str, Any]) -> dict[str,
                 pane_id = str(pane.get("pane_id") or "")
                 record = by_pane.get(pane_id, {})
                 seq = record.get("state_change_seq")
+                comp_seq = record.get("completion_seq")
                 agent = str(pane.get("agent") or record.get("agent") or pane.get("display_agent") or "")
                 agent_name = str(record.get("name") or "")
                 agent_session = pane.get("agent_session")
@@ -299,6 +300,7 @@ def normalize_snapshot(machine: MachineConfig, raw: dict[str, Any]) -> dict[str,
                     "agent_name": agent_name,
                     "agent_status": str(record.get("agent_status") or pane.get("agent_status") or "unknown"),
                     "state_change_seq": seq if isinstance(seq, int) and not isinstance(seq, bool) else None,
+                    "completion_seq": comp_seq if isinstance(comp_seq, int) and not isinstance(comp_seq, bool) else None,
                     "terminal_id": str(record.get("terminal_id") or pane.get("terminal_id") or ""),
                     "launch_pending": bool(record.get("launch_pending")),
                     "agent_session": agent_session,

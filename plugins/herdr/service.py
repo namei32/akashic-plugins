@@ -101,6 +101,9 @@ class HerdrService:
         self._approval_probe_ts: dict[str, tuple[float, dict[str, Any] | None]] = {}
         self._bg_refresh_tasks: dict[str, asyncio.Task[None]] = {}
         self._pane_first_seen: dict[str, float] = {}
+        self._last_pane_state: dict[str, tuple[str, int | None]] = {}
+        self._unread_done: dict[str, int] = {}
+        self._acknowledged_done: set[str] = set()
         self._pane_settings: dict[str, dict[str, str]] = {}
         self._pending_model_switches: dict[str, tuple[str, str]] = {}
         self._pending_permission_switches: dict[str, str] = {}
@@ -273,6 +276,9 @@ class HerdrService:
         if drain and not drain.done():
             drain.cancel()
         self._pane_settings.pop(q_key, None)
+        self._last_pane_state.pop(q_key, None)
+        self._unread_done.pop(q_key, None)
+        self._acknowledged_done.discard(q_key)
         self._pane_locks.pop(q_key, None)
         self._remote_meta_cache.pop(q_key, None)
         for key in [k for k in self._pending_tools if k.startswith(q_key + ":")]:
@@ -290,6 +296,9 @@ class HerdrService:
             | {k for k in self._pending_permission_switches if k.startswith(prefix)}
             | {k for k in self._pending_drain_tasks if k.startswith(prefix)}
             | {k for k in self._pane_settings if k.startswith(prefix)}
+            | {k for k in self._last_pane_state if k.startswith(prefix)}
+            | {k for k in self._unread_done if k.startswith(prefix)}
+            | {k for k in self._acknowledged_done if k.startswith(prefix)}
             | {k for k in self._pane_locks if k.startswith(prefix)}
             | {k for k in self._remote_meta_cache if k.startswith(prefix)}
         )
@@ -631,6 +640,8 @@ class HerdrService:
                     name=f"herdr-mcp-sync-{machine_id}",
                 )
             for proj in snap.get("projects") or []:
+                proj_ws_id = str(proj.get("workspace_id") or "")
+                proj_label = str(proj.get("label") or "")
                 for sess in proj.get("sessions") or []:
                     pid = str(sess.get("pane_id") or "")
                     if not pid:
@@ -644,7 +655,50 @@ class HerdrService:
                             sess["effort"] = cached_cfg["effort"]
                         if cached_cfg.get("permission") and not sess.get("permission"):
                             sess["permission"] = cached_cfg["permission"]
-                    st = str(sess.get("agent_status") or "")
+                    st = str(sess.get("agent_status") or "unknown")
+                    raw_comp_seq = sess.get("completion_seq")
+                    comp_seq = raw_comp_seq if isinstance(raw_comp_seq, int) and not isinstance(raw_comp_seq, bool) else None
+                    prev_state = self._last_pane_state.get(q_key)
+                    prev_st, prev_comp_seq = prev_state if prev_state is not None else ("", None)
+                    newly_done = False
+                    if st == "working":
+                        self._unread_done.pop(q_key, None)
+                        self._acknowledged_done.discard(q_key)
+                    elif st in ("idle", "done") and prev_state is not None:
+                        became_done = (
+                            prev_st == "working"
+                            or (prev_comp_seq is not None and comp_seq is not None and comp_seq > prev_comp_seq)
+                            or (st == "done" and prev_st != "done" and q_key not in self._acknowledged_done)
+                        )
+                        if became_done:
+                            newly_done = q_key not in self._unread_done
+                            self._unread_done[q_key] = now_ms()
+                    self._last_pane_state[q_key] = (st, comp_seq)
+                    if prev_state is not None and q_key not in self._ui_state["mutes"] and q_key not in self._ui_state["archived"]:
+                        custom_t = self._ui_state["renames"].get(q_key)
+                        display_t = str(custom_t).strip() if isinstance(custom_t, str) and custom_t.strip() else str(sess.get("title") or pid)
+                        if prev_st != "blocked" and st == "blocked":
+                            self._broadcast({
+                                "type": "attention",
+                                "kind": "blocked",
+                                "machine_id": machine_id,
+                                "machine_label": cfg.label,
+                                "workspace_id": proj_ws_id,
+                                "project_label": proj_label,
+                                "pane_id": pid,
+                                "title": display_t,
+                            })
+                        elif newly_done:
+                            self._broadcast({
+                                "type": "attention",
+                                "kind": "done",
+                                "machine_id": machine_id,
+                                "machine_label": cfg.label,
+                                "workspace_id": proj_ws_id,
+                                "project_label": proj_label,
+                                "pane_id": pid,
+                                "title": display_t,
+                            })
                     if st in ("idle", "done") and (
                         q_key in self._pending_model_switches or q_key in self._pending_permission_switches
                     ):
@@ -743,6 +797,7 @@ class HerdrService:
         machines: list[dict[str, Any]] = []
         blocked_count = 0
         working_count = 0
+        done_count = 0
         cfgs = self.registry.list()
         snaps = await asyncio.gather(*(self.machine_snapshot(cfg.id, refresh) for cfg in cfgs))
         for cfg, snap in zip(cfgs, snaps, strict=True):
@@ -761,12 +816,19 @@ class HerdrService:
                 proj_cwd = str(proj.get("cwd") or "")
                 for sess in proj.get("sessions", []):
                     st = sess.get("agent_status")
-                    if st == "blocked":
-                        blocked_count += 1
-                    elif st == "working":
-                        working_count += 1
                     pid = str(sess.get("pane_id") or "")
                     q_key = f"{cfg.id}/{pid}"
+                    is_muted = q_key in self._ui_state["mutes"]
+                    is_archived = q_key in self._ui_state["archived"]
+                    is_unread_done = (q_key in self._unread_done) and st in ("idle", "done")
+                    sess["unread_done"] = is_unread_done
+                    if not is_archived:
+                        if st == "blocked" and not is_muted:
+                            blocked_count += 1
+                        elif st == "working":
+                            working_count += 1
+                        elif is_unread_done and not is_muted:
+                            done_count += 1
                     agent_sess = sess.get("agent_session") if isinstance(sess.get("agent_session"), dict) else None
                     agent = str(sess.get("agent") or "")
                     if not agent and agent_sess and agent_sess.get("agent"):
@@ -865,6 +927,7 @@ class HerdrService:
             "harnesses": list(HARNESS_CATALOG),
             "blocked_count": blocked_count,
             "working_count": working_count,
+            "done_count": done_count,
             "archived_count": len(self._ui_state["archived"]),
             "worktree_prefs": dict(self._ui_state["worktree_prefs"]),
             "recent_dirs": dict(self._ui_state["recent_dirs"]),
@@ -1710,6 +1773,8 @@ class HerdrService:
         full_text = self._compose_prompt_with_images(text, image_paths)
         if not full_text.strip():
             raise HerdrError("bad_request", "发送内容不能为空")
+        self._unread_done.pop(f"{machine_id}/{pane_id}", None)
+        self._acknowledged_done.add(f"{machine_id}/{pane_id}")
         client = self._client_for(machine_id)
         target_name = agent_name.strip()
         pane = self._find_pane_meta(machine_id, pane_id)
@@ -2055,6 +2120,8 @@ class HerdrService:
                     await client.call("pane.send_text", {"pane_id": pane_id, "text": step["text"]}, timeout=5.0)
                 await asyncio.sleep(0.12)
 
+            self._unread_done.pop(q_key, None)
+            self._acknowledged_done.add(q_key)
             if cancel:
                 self._queued_prompts.pop(q_key, None)
             elif q_key in self._queued_prompts:
@@ -2273,6 +2340,13 @@ class HerdrService:
         self._broadcast({"type": "ui_state", "machine_id": machine_id, "pane_id": pane_id})
         return {"ok": True, "pinned": pinned}
 
+    def ack_session(self, machine_id: str, pane_id: str) -> dict[str, Any]:
+        key = f"{machine_id}/{pane_id}"
+        self._unread_done.pop(key, None)
+        self._acknowledged_done.add(key)
+        self._broadcast({"type": "ui_state", "machine_id": machine_id, "pane_id": pane_id})
+        return {"ok": True, "unread_done": False}
+
     def set_mute(self, machine_id: str, pane_id: str, muted: bool) -> dict[str, Any]:
         key = f"{machine_id}/{pane_id}"
         mutes: list[str] = list(self._ui_state["mutes"])
@@ -2299,6 +2373,7 @@ class HerdrService:
     def archive_session(self, machine_id: str, pane_id: str, archived: bool, meta: dict[str, Any] | None = None) -> dict[str, Any]:
         key = f"{machine_id}/{pane_id}"
         if archived:
+            self._unread_done.pop(key, None)
             pane = self._find_pane_meta(machine_id, pane_id) or {}
             self._ui_state["archived"][key] = {
                 "machine_id": machine_id,

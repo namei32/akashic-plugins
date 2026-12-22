@@ -403,6 +403,10 @@ export class HerdrApi {
     return this.json("/mutes", { method: "POST", body: { machine_id: machineId, pane_id: paneId, muted } });
   }
 
+  ackSession(machineId: string, paneId: string): Promise<{ ok: boolean; unread_done: boolean }> {
+    return this.json("/ack", { method: "POST", body: { machine_id: machineId, pane_id: paneId } });
+  }
+
   renameSession(machineId: string, paneId: string, title: string): Promise<{ title: string }> {
     return this.json("/rename", { method: "POST", body: { machine_id: machineId, pane_id: paneId, title } });
   }

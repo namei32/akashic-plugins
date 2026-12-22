@@ -333,6 +333,12 @@
   border-radius: var(--ak-radius-full);
   background: var(--ak-color-status-error);
 }
+.herdr-session-done-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--ak-radius-full);
+  background: var(--ak-color-status-success);
+}
 
 /* 行菜单（⋯ 弹出，支持两步破坏性确认） */
 .herdr-row-menu {
@@ -384,6 +390,10 @@
   transition: background-color 120ms ease, color 120ms ease;
 }
 .herdr-sidebar__icon-action svg { width: 18px; height: 18px; }
+.herdr-sidebar__icon-action.is-active {
+  background: color-mix(in oklab, var(--ak-ink-primary) 7%, transparent);
+  color: var(--ak-ink-primary);
+}
 .herdr-sidebar__action {
   display: inline-flex;
   flex: 1 1 auto;

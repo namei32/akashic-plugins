@@ -192,6 +192,32 @@ function fleetSignature(snap: FleetSnapshot): string {
   return JSON.stringify(snap, (key, value) => (key === "revision" ? undefined : value));
 }
 
+const NOTIFY_PREF_KEY = "akashic.herdr.desktop-notify";
+
+function readNotifyPref(): boolean {
+  try {
+    return localStorage.getItem(NOTIFY_PREF_KEY) === "on";
+  } catch {
+    return false;
+  }
+}
+
+function spaceStatusFromFleet(snap: FleetSnapshot): SpaceStatus {
+  const doneCount = snap.done_count ?? 0;
+  return {
+    alert: snap.blocked_count > 0,
+    live: snap.working_count > 0,
+    summary:
+      snap.blocked_count > 0
+        ? `${snap.blocked_count} 待确认`
+        : doneCount > 0
+          ? `${doneCount} 已完成`
+          : snap.working_count > 0
+            ? `${snap.working_count} 运行中`
+            : undefined,
+  };
+}
+
 function HerdrSpaceApp({
   api,
   statusBus,
@@ -268,6 +294,9 @@ function HerdrSpaceApp({
   const workspaceRef = useRef<HTMLDivElement>(null);
   const [prMap, setPrMap] = useState<Record<string, readonly PrInfo[]>>({});
   const [archivedItems, setArchivedItems] = useState<readonly ArchivedSessionItem[]>([]);
+  const [desktopNotifyEnabled, setDesktopNotifyEnabled] = useState<boolean>(readNotifyPref);
+  const desktopNotifyRef = useRef(desktopNotifyEnabled);
+  desktopNotifyRef.current = desktopNotifyEnabled;
   const [undoToast, setUndoToast] = useState<{ machineId: string; paneId: string; label: string } | null>(null);
   const undoTimerRef = useRef(0);
   const [selection, setSelection] = useState<NewSessionSelection>({
@@ -372,16 +401,7 @@ function HerdrSpaceApp({
     async (refresh = false) => {
       try {
         const snap = await api.fleet(refresh);
-        statusBus.publish({
-          alert: snap.blocked_count > 0,
-          live: snap.working_count > 0,
-          summary:
-            snap.blocked_count > 0
-              ? `${snap.blocked_count} 待确认`
-              : snap.working_count > 0
-                ? `${snap.working_count} 运行中`
-                : undefined,
-        });
+        statusBus.publish(spaceStatusFromFleet(snap));
         const sig = fleetSignature(snap);
         if (sig !== fleetSigRef.current) {
           fleetSigRef.current = sig;
@@ -671,11 +691,59 @@ function HerdrSpaceApp({
       try {
         ws = new WebSocket(api.eventsUrl());
         ws.onmessage = (ev) => {
-          let parsed: { type?: string; machine_id?: string; pane_id?: string; online?: boolean; error?: string; kind?: string } = {};
+          let parsed: {
+            type?: string;
+            machine_id?: string;
+            machine_label?: string;
+            workspace_id?: string;
+            project_label?: string;
+            pane_id?: string;
+            title?: string;
+            online?: boolean;
+            error?: string;
+            kind?: string;
+          } = {};
           try {
             parsed = JSON.parse(String(ev.data)) as typeof parsed;
             if (parsed.type === "ping") return;
           } catch {
+            return;
+          }
+          if (parsed.type === "attention" && parsed.machine_id && parsed.pane_id) {
+            void loadFleet(false);
+            const targetKey = `${parsed.machine_id}/${parsed.pane_id}`;
+            const shouldNotify =
+              desktopNotifyRef.current &&
+              typeof Notification !== "undefined" &&
+              Notification.permission === "granted" &&
+              (document.hidden || !isSpaceActiveRef.current || targetKey !== activeKeyRef.current);
+            if (shouldNotify) {
+              try {
+                const isBlocked = parsed.kind === "blocked";
+                const n = new Notification(
+                  isBlocked ? "Herdr · 需要确认" : "Herdr · 任务已完成",
+                  {
+                    body: `${parsed.title || parsed.pane_id}${parsed.project_label ? ` · ${parsed.project_label}` : ""}`,
+                    tag: `herdr:${targetKey}`,
+                  },
+                );
+                n.onclick = () => {
+                  window.focus();
+                  spaces?.activate("herdr");
+                  setActive({
+                    machineId: parsed.machine_id!,
+                    workspaceId: parsed.workspace_id || "",
+                    paneId: parsed.pane_id!,
+                  });
+                  if (!isBlocked) {
+                    void api.ackSession(parsed.machine_id!, parsed.pane_id!).then(() => loadFleet(false)).catch(() => {});
+                  }
+                  n.close();
+                };
+              } catch {
+                // 忽略不支持 Notification 构造器的宿主环境
+              }
+            }
             return;
           }
           if (!isSpaceActiveRef.current) return;
@@ -1038,8 +1106,58 @@ function HerdrSpaceApp({
     [],
   );
 
+  const handleToggleDesktopNotify = useCallback(() => {
+    if (desktopNotifyRef.current) {
+      setDesktopNotifyEnabled(false);
+      try {
+        localStorage.setItem(NOTIFY_PREF_KEY, "off");
+      } catch {
+        // 忽略存储限制
+      }
+      return;
+    }
+    if (typeof Notification === "undefined") {
+      setActionErr("当前浏览器不支持桌面通知提醒");
+      return;
+    }
+    if (Notification.permission === "granted") {
+      setDesktopNotifyEnabled(true);
+      try {
+        localStorage.setItem(NOTIFY_PREF_KEY, "on");
+      } catch {
+        // 忽略存储限制
+      }
+      return;
+    }
+    if (Notification.permission === "denied") {
+      setActionErr("桌面通知权限已被浏览器拦截，请在站点设置中开启");
+      return;
+    }
+    void Notification.requestPermission().then((perm) => {
+      if (perm === "granted") {
+        setDesktopNotifyEnabled(true);
+        try {
+          localStorage.setItem(NOTIFY_PREF_KEY, "on");
+        } catch {
+          // 忽略存储限制
+        }
+      } else {
+        setActionErr("未获得桌面通知权限，已保持关闭");
+      }
+    });
+  }, []);
+
+  // 当前正在查看的窗格若产生未读完成点，在可见状态下自动消点。
+  useEffect(() => {
+    if (!active || !activeMeta?.session.unread_done || !isSpaceActive || document.hidden) return;
+    void api.ackSession(active.machineId, active.paneId).then(() => loadFleet(false)).catch(() => {});
+  }, [active, activeMeta?.session.unread_done, api, isSpaceActive, loadFleet]);
+
   const handleSelectSession = useCallback(
     (machine: HerdrMachineMeta, project: HerdrProjectMeta, session: HerdrSessionMeta) => {
+      if (session.unread_done) {
+        void api.ackSession(machine.id, session.pane_id).then(() => loadFleet(false)).catch(() => {});
+      }
       if (machine.transport === "windows_host" && !session.agent) {
         handlePeekScreen(machine, project, session);
         return;
@@ -1055,7 +1173,7 @@ function HerdrSpaceApp({
           : { machineId: machine.id, workspaceId: project.workspace_id, paneId: session.pane_id },
       );
     },
-    [handlePeekScreen],
+    [api, handlePeekScreen, loadFleet],
   );
 
   const handleCloseSession = useCallback(
@@ -1875,6 +1993,8 @@ function HerdrSpaceApp({
           onPeekScreen={handlePeekScreen}
           onOpenNewProject={handleOpenNewProject}
           onOpenMachines={handleOpenMachines}
+          desktopNotifyEnabled={desktopNotifyEnabled}
+          onToggleDesktopNotify={handleToggleDesktopNotify}
           onRefresh={handleRefreshFleet}
           onCloseDrawer={closeDrawer}
           onAfterCloseDrawer={afterClose}
@@ -2008,16 +2128,7 @@ export function activate(ctx: WebHostContextV1): WebUiDisposer {
     if (typeof document !== "undefined" && document.hidden) return;
     try {
       const snap = await api.fleet(false);
-      statusBus.publish({
-        alert: snap.blocked_count > 0,
-        live: snap.working_count > 0,
-        summary:
-          snap.blocked_count > 0
-            ? `${snap.blocked_count} 待确认`
-            : snap.working_count > 0
-              ? `${snap.working_count} 运行中`
-              : undefined,
-      });
+      statusBus.publish(spaceStatusFromFleet(snap));
     } catch {
       // 忽略静默轮询失败
     }
