@@ -229,12 +229,44 @@ def build_answer_steps(
     prompt: dict[str, Any],
     *,
     option: int | None = None,
+    options: list[int] | None = None,
     text: str | None = None,
     cancel: bool = False,
 ) -> list[dict[str, Any]]:
     """将 GUI 的审批或选择动作编译为按序发送给 Herdr 的 keys/text 步骤。"""
     if cancel:
         return [{"keys": ["esc"]}]
+
+    opt_list = list(prompt.get("options") or [])
+    if options is not None:
+        if option is not None:
+            raise ValueError("option 与 options 不能同时传入")
+        clean_opts = sorted({int(x) for x in options})
+        if not clean_opts or any(x < 1 or x > len(opt_list) for x in clean_opts):
+            raise ValueError(f"无效选项编号: {options}（可选 1..{len(opt_list)}）")
+        for num in clean_opts:
+            if opt_list[num - 1].get("blocked_by_danger"):
+                raise ValueError("高危操作禁止选择始终允许选项")
+        if prompt.get("multi_select"):
+            cur = int(prompt.get("cursor") or 0)
+            wanted = set(clean_opts)
+            multi_steps: list[dict[str, Any]] = []
+            for idx, item in enumerate(opt_list):
+                num = int(item.get("number") or (idx + 1))
+                if bool(item.get("checked")) != (num in wanted):
+                    delta = idx - cur
+                    if delta > 0:
+                        multi_steps.append({"keys": ["down"] * delta})
+                    elif delta < 0:
+                        multi_steps.append({"keys": ["up"] * (-delta)})
+                    cur = idx
+                    multi_steps.append({"keys": ["space"]})
+            multi_steps.append({"keys": ["enter"]})
+            return multi_steps
+        if len(clean_opts) == 1:
+            option = clean_opts[0]
+        else:
+            raise ValueError("当前确认卡片不支持多选")
 
     if prompt.get("kind") == "confirm":
         if option == 1:
@@ -243,9 +275,10 @@ def build_answer_steps(
             return [{"text": "n"}, {"keys": ["enter"]}]
         raise ValueError("确认题必须明确传入 option=1（允许）或 option=2（拒绝）")
 
-    options = list(prompt.get("options") or [])
-    if option is None or option < 1 or option > len(options):
-        raise ValueError(f"无效选项编号: {option}（可选 1..{len(options)}）")
+    if option is None or option < 1 or option > len(opt_list):
+        raise ValueError(f"无效选项编号: {option}（可选 1..{len(opt_list)}）")
+    if opt_list[option - 1].get("blocked_by_danger"):
+        raise ValueError("高危操作禁止选择始终允许选项")
 
     cursor = int(prompt.get("cursor") or 0)
     target_idx = option - 1

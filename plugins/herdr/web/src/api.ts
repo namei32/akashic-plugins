@@ -68,6 +68,7 @@ export interface ForkSessionResult {
   agent: string;
   agent_name: string;
   fork_mode: "native" | "context_handoff" | string;
+  blocked_on_start?: boolean;
   source_session_id?: string;
   worktree_branch?: string;
   cwd?: string;

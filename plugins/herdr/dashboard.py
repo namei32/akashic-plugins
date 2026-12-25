@@ -635,12 +635,29 @@ def register(app: FastAPI, context: DashboardContext) -> None:
                 if isinstance(raw_opt, bool) or not (isinstance(raw_opt, int) or (isinstance(raw_opt, str) and raw_opt.isdigit())):
                     raise HerdrError("bad_answer", "option 必须为正整数")
                 opt = int(raw_opt)
+            raw_opts = payload.get("options")
+            opts: list[int] | None = None
+            if raw_opts is not None:
+                if not isinstance(raw_opts, list) or not raw_opts:
+                    raise HerdrError("bad_answer", "options 必须为非空正整数列表")
+                parsed_opts: list[int] = []
+                for item in raw_opts:
+                    if isinstance(item, bool) or not (isinstance(item, int) or (isinstance(item, str) and item.isdigit())):
+                        raise HerdrError("bad_answer", "options 成员必须为正整数")
+                    val = int(item)
+                    if val < 1:
+                        raise HerdrError("bad_answer", "options 成员必须为正整数")
+                    parsed_opts.append(val)
+                opts = sorted(set(parsed_opts))
+            if opt is not None and opts is not None:
+                raise HerdrError("bad_answer", "option 与 options 不能同时传入")
             raw_text = payload.get("text")
             txt = str(raw_text) if isinstance(raw_text, str) else None
             return await svc().answer_blocked(
                 str(payload.get("machine_id") or "local"),
                 str(payload.get("pane_id") or ""),
                 option=opt,
+                options=opts,
                 text=txt,
                 cancel=bool(payload.get("cancel", False)),
                 expected_fingerprint=str(payload.get("expected_fingerprint") or ""),

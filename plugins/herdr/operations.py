@@ -37,6 +37,15 @@ def _opt_bool(req: OperationRequest, key: str, default: bool = False) -> bool:
     return bool(val) if isinstance(val, bool) else default
 
 
+def _parse_int_csv(raw: str) -> list[int] | None:
+    if not raw.strip():
+        return None
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts or any(not p.isdigit() or int(p) < 1 for p in parts):
+        raise ValueError("options 必须为逗号分隔的正整数")
+    return sorted({int(p) for p in parts})
+
+
 def _wrap(
     summary_fn: Callable[[dict[str, Any]], str],
     fn: Callable[[OperationRequest], Awaitable[dict[str, Any]]],
@@ -224,6 +233,7 @@ async def register_operations(ctx: Context, service: HerdrService) -> None:
             operation_id="herdr.answer", path=("herdr", "answer"), summary="响应 blocked 状态的交互审批卡片",
             options=(
                 m_opt, p_opt, OptionSpec("option", "选项编号（1-based）", "int"),
+                OptionSpec("options", "多选选项编号列表（逗号分隔，1-based）", default=""),
                 OptionSpec("text", "补充文本", default=""), OptionSpec("cancel", "是否取消", "bool", default=False),
                 OptionSpec("expected_fingerprint", "审批问题指纹（防止过期误确认）", default=""),
             ),
@@ -233,6 +243,7 @@ async def register_operations(ctx: Context, service: HerdrService) -> None:
                 lambda r: service.answer_blocked(
                     _opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"),
                     option=_opt_maybe_int(r, "option"),
+                    options=_parse_int_csv(_opt_str(r, "options")),
                     text=_opt_str(r, "text") or None, cancel=_opt_bool(r, "cancel"),
                     expected_fingerprint=_opt_str(r, "expected_fingerprint"),
                 ),
