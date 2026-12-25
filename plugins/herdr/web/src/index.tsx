@@ -1031,14 +1031,20 @@ function HerdrSpaceApp({
       },
     };
 
+    const targetMachine = fleet?.machines.find((m) => m.id === modelMachine) ?? null;
+    const canFiles = targetMachine ? (targetMachine.capabilities?.files ?? targetMachine.transport !== "windows_host") : true;
     const filesProvider: SurfaceSuggestProvider = {
       id: "herdr.files",
       label: "工作区文件",
       sigils: ["@"],
       prefix: "@",
-      empty: activeCwd ? "没有匹配的工作区文件" : "请先选择项目目录",
+      empty: !canFiles
+        ? "当前机器暂不支持工作区文件补全"
+        : activeCwd
+          ? "没有匹配的工作区文件"
+          : "请先选择项目目录",
       load: async (q: string) => {
-        if (!activeCwd) return [];
+        if (!activeCwd || !canFiles) return [];
         try {
           const res = await api.files(modelMachine, activeCwd, q, 24);
           return res.files.map((f) => ({
@@ -1054,7 +1060,7 @@ function HerdrSpaceApp({
     };
 
     return [skillsProvider, slashProvider, filesProvider];
-  }, [api, modelMachine, modelRunner, activeCwd]);
+  }, [api, fleet?.machines, modelMachine, modelRunner, activeCwd]);
 
   const handleStartNew = useCallback((machineId?: string, project?: HerdrProjectMeta) => {
     const inherited = !machineId ? activeMetaRef.current : null;
@@ -1381,8 +1387,13 @@ function HerdrSpaceApp({
     });
     try {
       const machineId = active?.machineId ?? selection.machineId;
+      const targetMachine = fleet?.machines.find((m) => m.id === machineId);
+      const canImageUpload = targetMachine
+        ? (targetMachine.capabilities?.image_upload ?? targetMachine.transport !== "windows_host")
+        : true;
       const imagePaths: string[] = [];
       for (const file of files) {
+        if (!canImageUpload) throw new Error("当前机器暂不支持图片附件上传。");
         if (!file.mediaType?.startsWith("image/") || !file.url) throw new Error("Herdr 仅支持图片附件。");
         const blob = await (await fetch(file.url)).blob();
         imagePaths.push(
@@ -1427,6 +1438,10 @@ function HerdrSpaceApp({
         }
         if (trimmed === "/diff") {
           setOptimistic(null);
+          const canGit = targetMachine
+            ? (targetMachine.capabilities?.git ?? targetMachine.transport !== "windows_host")
+            : true;
+          if (!canGit) throw new Error("当前机器暂不支持 Git 改动查看。");
           openWorkbenchTab("git");
           return undefined;
         }
@@ -1892,18 +1907,21 @@ function HerdrSpaceApp({
     ],
   );
 
+  const activeCanGit = activeMeta
+    ? (activeMeta.machine.capabilities?.git ?? activeMeta.machine.transport !== "windows_host")
+    : false;
   const afterMessages = useMemo(
     () => (
       <>
         {active && changedFiles.files.length > 0 ? (
           <ChangedFilesBar
             summary={changedFiles}
-            onOpenInWorkbench={(path) => openWorkbenchTab("git", { diffFile: path })}
+            onOpenInWorkbench={activeCanGit ? (path) => openWorkbenchTab("git", { diffFile: path }) : undefined}
           />
         ) : null}
       </>
     ),
-    [active, changedFiles, openWorkbenchTab],
+    [active, activeCanGit, changedFiles, openWorkbenchTab],
   );
 
   const machineOnline = Boolean(machine?.online);
@@ -1937,6 +1955,9 @@ function HerdrSpaceApp({
     !switchingPermission &&
     (active ? machineOnline && !(paneStatus === "blocked" && Boolean(approval)) && readState !== "unavailable" : canStart);
 
+  const canAttachImage = machine
+    ? (machine.capabilities?.image_upload ?? machine.transport !== "windows_host")
+    : true;
   const surfaceState = useMemo<ConversationSurfaceState>(
     () => ({
       id: surfaceId,
@@ -1958,7 +1979,7 @@ function HerdrSpaceApp({
       emptyState: emptyHero,
       sendProblem: surfaceSendProblem,
       error: actionErr || undefined,
-      attachmentAccept: "image/*",
+      attachmentAccept: canAttachImage ? "image/*" : undefined,
       renderAttachment,
       markdownImages,
       title: sessionTitle,
@@ -1972,6 +1993,7 @@ function HerdrSpaceApp({
       actionErr,
       active,
       afterMessages,
+      canAttachImage,
       emptyHero,
       findOpen,
       handleCloseFind,
@@ -2064,8 +2086,8 @@ function HerdrSpaceApp({
                 session={activeMeta.session}
                 layout={workbenchLayout}
                 onChangeLayout={updateWorkbenchLayout}
-                visualsEnabled={caps.visuals && activeMeta.machine.transport !== "windows_host"}
-                designEnabled={caps.design && activeMeta.machine.transport !== "windows_host"}
+                visualsEnabled={caps.visuals && (activeMeta.machine.capabilities?.visuals ?? activeMeta.machine.transport !== "windows_host")}
+                designEnabled={caps.design && (activeMeta.machine.capabilities?.design ?? activeMeta.machine.transport !== "windows_host")}
                 isSpaceActive={isSpaceActive}
                 onRevealDesign={handleRevealDesign}
                 focusFile={focusFile}

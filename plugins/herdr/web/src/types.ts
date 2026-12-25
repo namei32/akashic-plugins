@@ -124,6 +124,17 @@ export interface HerdrProjectMeta {
   readonly sessions: readonly HerdrSessionMeta[];
 }
 
+export interface MachineCapabilities {
+  readonly files: boolean;
+  readonly git: boolean;
+  readonly mkdir: boolean;
+  readonly image_upload: boolean;
+  readonly visuals: boolean;
+  readonly design: boolean;
+  readonly done_file: boolean;
+  readonly transcripts: readonly string[];
+}
+
 export interface HerdrMachineMeta {
   readonly id: string;
   readonly label: string;
@@ -132,6 +143,7 @@ export interface HerdrMachineMeta {
   readonly session: string;
   readonly online: boolean;
   readonly error?: string;
+  readonly capabilities?: MachineCapabilities;
   readonly projects: readonly HerdrProjectMeta[];
 }
 

@@ -166,9 +166,12 @@ export function NewProjectDialog({
     }
   };
 
+  const canMkdir = machine.capabilities?.mkdir ?? machine.transport !== "windows_host";
+
   useEffect(() => {
+    if (!canMkdir) setShowMkdir(false);
     void loadPath("");
-  }, [machine.id]);
+  }, [machine.id, canMkdir]);
 
   const breadcrumbs = useMemo(() => {
     if (!listing?.path) return [];
@@ -323,7 +326,9 @@ export function NewProjectDialog({
           <button
             type="button"
             className="herdr-btn-secondary"
-            onClick={() => setShowMkdir((v) => !v)}
+            disabled={!canMkdir}
+            title={canMkdir ? undefined : "当前机器暂不支持远程新建目录"}
+            onClick={() => canMkdir && setShowMkdir((v) => !v)}
           >
             {showMkdir ? "收起新建" : "+ 新建目录"}
           </button>
