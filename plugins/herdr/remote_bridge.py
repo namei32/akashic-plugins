@@ -1884,6 +1884,104 @@ def handle(req):
         else:
             _add_c("compact", "压缩当前对话上下文", "builtin")
         return {"commands": mentions + cmds}
+    if op == "search_transcripts":
+        q = str(p.get("query") or "").strip()
+        items = p.get("items") or []
+        if not q or not isinstance(items, list):
+            return {"snippets": {}}
+        q_low = q.lower()
+        cap = max(16 * 1024, min(512 * 1024, int(p.get("max_bytes") or (512 * 1024))))
+        deadline = time.monotonic() + 3.5
+        snippets = {}
+        for it in items:
+            if time.monotonic() >= deadline:
+                break
+            if not isinstance(it, dict):
+                continue
+            pid = str(it.get("pane_id") or "")
+            ag = str(it.get("agent") or "")
+            if not pid or not ag:
+                continue
+            tp = locate_transcript(
+                ag,
+                str(it.get("kind") or ""),
+                str(it.get("value") or ""),
+                str(it.get("cwd") or ""),
+                pid,
+                terminal_title=str(it.get("terminal_title") or ""),
+                since_ms=float(it.get("since_ms") or 0.0),
+                excluded_ids=it.get("excluded_ids") or [],
+                has_cwd_rival=bool(it.get("has_cwd_rival")),
+            )
+            if not tp:
+                continue
+            fp = Path(tp)
+            try:
+                if not fp.is_file():
+                    continue
+                sz = fp.stat().st_size
+                with fp.open("rb") as fh:
+                    if sz > cap:
+                        fh.seek(sz - cap)
+                    txt = fh.read(cap).decode("utf-8", errors="ignore")
+            except OSError:
+                continue
+            idx = txt.lower().rfind(q_low)
+            if idx < 0:
+                continue
+            lo = max(0, idx - 32)
+            hi = min(len(txt), idx + len(q) + 64)
+            sn = re.sub(r'\\n|\\t|[\r\n\t]+', " ", txt[lo:hi])
+            sn = re.sub(r'["{}\[\]]+', " ", sn)
+            sn = re.sub(r"\s+", " ", sn).strip()
+            snippets[pid] = ("…" if lo > 0 else "") + sn[:110] + ("…" if hi < len(txt) else "")
+        return {"snippets": snippets}
+    if op == "list_prs":
+        cwd_s = str(p.get("cwd") or "").strip()
+        if not cwd_s:
+            return {"prs": []}
+        try:
+            cwd_p = Path(cwd_s).expanduser().resolve()
+            if not cwd_p.is_dir():
+                return {"prs": []}
+        except OSError:
+            return {"prs": []}
+        gh_bin = shutil.which("gh") or str(Path.home() / ".local" / "bin" / "gh")
+        if not Path(gh_bin).is_file():
+            return {"prs": []}
+        env = {**os.environ, "GH_PROMPT_DISABLED": "1", "GIT_TERMINAL_PROMPT": "0"}
+        try:
+            res = subprocess.run(
+                [gh_bin, "pr", "list", "--limit", "5", "--json", "number,title,state,headRefName,url,statusCheckRollup"],
+                cwd=str(cwd_p),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=4.0,
+            )
+            if res.returncode != 0:
+                return {"prs": []}
+            raw = json.loads(res.stdout.decode("utf-8", errors="replace"))
+        except Exception:
+            return {"prs": []}
+        prs = []
+        for row in raw if isinstance(raw, list) else []:
+            if not isinstance(row, dict):
+                continue
+            checks = row.get("statusCheckRollup") or []
+            failing = any(str(c.get("conclusion") or "").upper() in {"FAILURE", "ERROR", "TIMED_OUT"} for c in checks if isinstance(c, dict))
+            pending = any(str(c.get("status") or "").upper() in {"IN_PROGRESS", "QUEUED", "PENDING"} for c in checks if isinstance(c, dict))
+            ci_state = "fail" if failing else ("pending" if pending else "pass")
+            prs.append({
+                "number": row.get("number"),
+                "title": str(row.get("title") or ""),
+                "branch": str(row.get("headRefName") or ""),
+                "url": str(row.get("url") or ""),
+                "ci": ci_state,
+                "checks": ci_state,
+            })
+        return {"prs": prs}
     raise RuntimeError(f"bad_request:unknown op {op}")
 
 def respond(req):
@@ -1899,8 +1997,8 @@ start_sub_thread()
 start_mcp_socket_server()
 emit({"kind": "hello", "home": str(Path.home()), "mcp_socket": str(_mcp_sock_path())})
 _ASYNC_OPS = {
-    "model_catalog", "list_commands", "list_files", "browse_workspace", "read_workspace_file",
-    "read_workspace_binary", "git_status", "git_diff", "sync_agent_assets",
+    "model_catalog", "list_commands", "search_transcripts", "list_prs", "list_files", "browse_workspace",
+    "read_workspace_file", "read_workspace_binary", "git_status", "git_diff", "sync_agent_assets",
     "session_metas", "locate_transcript", "read_slice", "read_tail", "read_agy_full", "file_stat",
 }
 _ASYNC_SEM = threading.BoundedSemaphore(24)
@@ -2468,6 +2566,26 @@ class RemoteHerdrClient:
     async def list_commands(self, agent: str, cwd: str = "", kind: str = "slash") -> list[dict[str, str]]:
         res = await self._request("list_commands", {"agent": agent, "cwd": cwd, "kind": kind}, timeout=8.0)
         raw = res.get("commands")
+        return [dict(item) for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+
+    async def search_transcripts(
+        self, query: str, items: list[dict[str, Any]], *, max_bytes: int = 512 * 1024
+    ) -> dict[str, str]:
+        if not query.strip() or not items:
+            return {}
+        res = await self._request(
+            "search_transcripts",
+            {"query": query, "items": items, "max_bytes": max_bytes},
+            timeout=8.0,
+        )
+        raw = res.get("snippets")
+        return {str(k): str(v) for k, v in raw.items() if isinstance(v, str) and v} if isinstance(raw, dict) else {}
+
+    async def list_prs(self, cwd: str) -> list[dict[str, Any]]:
+        if not cwd.strip():
+            return []
+        res = await self._request("list_prs", {"cwd": cwd}, timeout=8.0)
+        raw = res.get("prs")
         return [dict(item) for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
 
     async def list_files(self, cwd: str, query: str = "", limit: int = 50) -> list[dict[str, str]]:

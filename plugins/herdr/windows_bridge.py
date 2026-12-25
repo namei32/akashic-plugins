@@ -825,6 +825,95 @@ def list_commands_win(args):
     return mentions + cmds
 
 
+def search_transcripts_win(args, request_id):
+    q = str(args.get("query") or "").strip()
+    items = args.get("items") or []
+    if not q or not isinstance(items, list):
+        return {}
+    q_low = q.lower()
+    cap = max(16 * 1024, min(512 * 1024, int(args.get("max_bytes") or (512 * 1024))))
+    deadline = time.monotonic() + 3.5
+    snippets = {}
+    for it in items:
+        if time.monotonic() >= deadline:
+            break
+        if not isinstance(it, dict):
+            continue
+        pid = str(it.get("pane_id") or "")
+        ag = str(it.get("agent") or "").lower()
+        if not pid or ag not in ("codex", "agy"):
+            continue
+        try:
+            loc = locate_agy(it, request_id) if ag == "agy" else locate_codex(it, request_id)
+            if not loc:
+                continue
+            cand = transcript_file(loc)
+            if not cand or not cand.is_file():
+                continue
+            sz = cand.stat().st_size
+            with cand.open("rb") as fh:
+                if sz > cap:
+                    fh.seek(sz - cap)
+                txt = fh.read(cap).decode("utf-8", errors="ignore")
+        except (OSError, BridgeError, subprocess.SubprocessError):
+            continue
+        idx = txt.lower().rfind(q_low)
+        if idx < 0:
+            continue
+        lo = max(0, idx - 32)
+        hi = min(len(txt), idx + len(q) + 64)
+        sn = re.sub(r'\\n|\\t|[\r\n\t]+', " ", txt[lo:hi])
+        sn = re.sub(r'["{}\[\]]+', " ", sn)
+        sn = re.sub(r"\s+", " ", sn).strip()
+        snippets[pid] = ("…" if lo > 0 else "") + sn[:110] + ("…" if hi < len(txt) else "")
+    return snippets
+
+
+def list_prs_win(args):
+    cwd_raw = str(args.get("cwd") or "").strip()
+    if not cwd_raw or not re.match(r"^[a-zA-Z]:[\\/]", cwd_raw):
+        return []
+    gh_bin = shutil.which("gh.exe")
+    if not gh_bin:
+        return []
+    try:
+        cwd_p = wsl_path(ntpath.normpath(cwd_raw))
+        if not cwd_p.is_dir():
+            return []
+        env = {**os.environ, "GH_PROMPT_DISABLED": "1", "GIT_TERMINAL_PROMPT": "0"}
+        res = subprocess.run(
+            [gh_bin, "pr", "list", "--limit", "5", "--json", "number,title,state,headRefName,url,statusCheckRollup"],
+            cwd=str(cwd_p),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=4.0,
+        )
+        if res.returncode != 0:
+            return []
+        raw = json.loads(res.stdout.decode("utf-8", errors="replace"))
+    except Exception:
+        return []
+    prs = []
+    for row in raw if isinstance(raw, list) else []:
+        if not isinstance(row, dict):
+            continue
+        checks = row.get("statusCheckRollup") or []
+        failing = any(str(c.get("conclusion") or "").upper() in {"FAILURE", "ERROR", "TIMED_OUT"} for c in checks if isinstance(c, dict))
+        pending = any(str(c.get("status") or "").upper() in {"IN_PROGRESS", "QUEUED", "PENDING"} for c in checks if isinstance(c, dict))
+        ci_state = "fail" if failing else ("pending" if pending else "pass")
+        prs.append({
+            "number": row.get("number"),
+            "title": str(row.get("title") or ""),
+            "branch": str(row.get("headRefName") or ""),
+            "url": str(row.get("url") or ""),
+            "ci": ci_state,
+            "checks": ci_state,
+        })
+    return prs
+
+
 def list_dirs_win(args):
     home_win = user_home_win()
     raw_path = str(args.get("path") or "").strip() or home_win
@@ -1044,6 +1133,10 @@ def dispatch(request, request_id):
         return probe_model_catalog(args.get("kind"))
     if op == "list_commands":
         return {"commands": list_commands_win(args)}
+    if op == "search_transcripts":
+        return {"snippets": search_transcripts_win(args, request_id)}
+    if op == "list_prs":
+        return {"prs": list_prs_win(args)}
     if op == "list_dirs":
         return list_dirs_win(args)
     if op == "locate_transcript":
