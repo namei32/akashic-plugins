@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import tempfile
 import time
@@ -97,9 +98,15 @@ class WatchManager:
         self._events: dict[str, asyncio.Event] = {}
         self._jobs: JobNotices | None = None
         if self.path.exists():
-            for row in json.loads(self.path.read_text(encoding="utf-8")):
-                w = AgentWatch(**row)
-                self.records[w.watch_id] = w
+            try:
+                rows = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(rows, list):
+                    for row in rows:
+                        if isinstance(row, dict):
+                            w = AgentWatch(**row)
+                            self.records[w.watch_id] = w
+            except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                logging.getLogger(__name__).warning("Failed to load persisted Herdr watches from %s", self.path, exc_info=True)
 
     def _save(self) -> None:
         history = sorted(
@@ -136,9 +143,14 @@ class WatchManager:
         self.restore()
 
     def restore(self) -> None:
+        watching_machines: set[str] = set()
         for w in self.records.values():
             if w.state in ("watching", "settled"):
                 self._register(w)
+            if w.state == "watching":
+                watching_machines.add(w.machine_id)
+        for mid in watching_machines:
+            self.wake(mid)
 
     def _register(self, w: AgentWatch) -> None:
         if self._jobs is None or w.job_id in self._events:

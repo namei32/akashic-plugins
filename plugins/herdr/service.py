@@ -11,6 +11,7 @@ import os
 import posixpath
 import re
 import secrets
+import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -112,6 +113,7 @@ class HerdrService:
         self._unread_done: dict[str, int] = {}
         self._acknowledged_done: set[str] = set()
         self._pane_settings: dict[str, dict[str, str]] = {}
+        self._pane_terminals: dict[str, str] = {}
         self._pending_model_switches: dict[str, tuple[str, str]] = {}
         self._pending_permission_switches: dict[str, str] = {}
         self._pending_drain_tasks: dict[str, asyncio.Task[None]] = {}
@@ -159,16 +161,79 @@ class HerdrService:
         for key in ("renames", "archived", "sleeping", "recent_dirs", "worktree_prefs"):
             if isinstance(raw.get(key), dict):
                 self._ui_state[key] = dict(raw[key])
+        raw_unread = raw.get("unread_done")
+        if isinstance(raw_unread, dict):
+            self._unread_done = {
+                str(k): int(v) for k, v in raw_unread.items()
+                if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool)
+            }
+        raw_ack = raw.get("acknowledged_done")
+        if isinstance(raw_ack, list):
+            self._acknowledged_done = {str(x) for x in raw_ack if isinstance(x, str)}
+        raw_settings = raw.get("pane_settings")
+        if isinstance(raw_settings, dict):
+            self._pane_settings = {
+                str(k): {str(sk): str(sv) for sk, sv in v.items() if isinstance(sk, str) and isinstance(sv, str)}
+                for k, v in raw_settings.items()
+                if isinstance(k, str) and isinstance(v, dict)
+            }
+        raw_terms = raw.get("pane_terminals")
+        if isinstance(raw_terms, dict):
+            self._pane_terminals = {
+                str(k): str(v) for k, v in raw_terms.items()
+                if isinstance(k, str) and isinstance(v, str) and v.strip()
+            }
 
     def _save_ui_state(self) -> None:
         path = self._ui_state_path()
+        payload = {
+            **self._ui_state,
+            "unread_done": dict(self._unread_done),
+            "acknowledged_done": sorted(self._acknowledged_done),
+            "pane_settings": {k: dict(v) for k, v in self._pane_settings.items() if v},
+            "pane_terminals": dict(self._pane_terminals),
+        }
+        tmp_path: str | None = None
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self._ui_state, ensure_ascii=False, indent=2), encoding="utf-8")
-            tmp.replace(path)
+            with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as fh:
+                tmp_path = fh.name
+                json.dump(payload, fh, ensure_ascii=False, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, path)
+            tmp_path = None
         except OSError:
             pass
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    def _update_pane_settings(self, q_key: str, updates: dict[str, str], *, terminal_id: str = "") -> None:
+        clean = {k: v for k, v in updates.items() if isinstance(k, str) and isinstance(v, str)}
+        cur = self._pane_settings.setdefault(q_key, {})
+        changed = any(cur.get(k) != v for k, v in clean.items())
+        cur.update(clean)
+        tid = terminal_id.strip()
+        if not tid and "/" in q_key:
+            mid, pid = q_key.split("/", 1)
+            pane = self._find_pane_meta(mid, pid)
+            tid = str((pane or {}).get("terminal_id") or "").strip()
+        if tid and self._pane_terminals.get(q_key) != tid:
+            self._pane_terminals[q_key] = tid
+            changed = True
+        if changed:
+            self._save_ui_state()
+
+    def _mark_pane_acknowledged(self, q_key: str) -> None:
+        had_unread = self._unread_done.pop(q_key, None) is not None
+        added_ack = q_key not in self._acknowledged_done
+        self._acknowledged_done.add(q_key)
+        if had_unread or added_ack:
+            self._save_ui_state()
 
     def attach_process_streams(self, ctx: Any, streams: Any) -> None:
         """绑定宿主进程管道：容器 host-bridge 模式下由宿主机直连本机 Herdr 与 SSH。"""
@@ -293,6 +358,9 @@ class HerdrService:
                 pass
         for cfg in self.registry.list():
             self._ensure_watcher(cfg.id)
+        for mid in {w.machine_id for w in self.watches.records.values() if w.state == "watching"}:
+            self._ensure_watcher(mid)
+            self._wake(mid)
 
     def _cleanup_pane_state(self, q_key: str) -> None:
         self._queued_prompts.pop(q_key, None)
@@ -301,14 +369,20 @@ class HerdrService:
         drain = self._pending_drain_tasks.pop(q_key, None)
         if drain and not drain.done():
             drain.cancel()
-        self._pane_settings.pop(q_key, None)
+        changed = (
+            self._pane_settings.pop(q_key, None) is not None
+            or self._pane_terminals.pop(q_key, None) is not None
+            or self._unread_done.pop(q_key, None) is not None
+            or q_key in self._acknowledged_done
+        )
         self._last_pane_state.pop(q_key, None)
-        self._unread_done.pop(q_key, None)
         self._acknowledged_done.discard(q_key)
         self._pane_locks.pop(q_key, None)
         self._remote_meta_cache.pop(q_key, None)
         for key in [k for k in self._pending_tools if k.startswith(q_key + ":")]:
             self._pending_tools.pop(key, None)
+        if changed:
+            self._save_ui_state()
 
     def _cleanup_machine_state(self, machine_id: str) -> None:
         task = self._remote_meta_tasks.pop(machine_id, None)
@@ -323,6 +397,7 @@ class HerdrService:
             | {k for k in self._pending_permission_switches if k.startswith(prefix)}
             | {k for k in self._pending_drain_tasks if k.startswith(prefix)}
             | {k for k in self._pane_settings if k.startswith(prefix)}
+            | {k for k in self._pane_terminals if k.startswith(prefix)}
             | {k for k in self._last_pane_state if k.startswith(prefix)}
             | {k for k in self._unread_done if k.startswith(prefix)}
             | {k for k in self._acknowledged_done if k.startswith(prefix)}
@@ -669,6 +744,8 @@ class HerdrService:
         prev = self._snapshots.get(machine_id)
         # 刷新快照时保留已确认设置，并对落定窗格调度非破坏性排队切换排空
         if snap.get("online"):
+            ui_dirty = False
+            live_pane_keys: set[str] = set()
             if (
                 cfg.transport != "windows_host"
                 and (self._visual_renderer is not None or self._design_bridge is not None)
@@ -688,6 +765,18 @@ class HerdrService:
                     if not pid:
                         continue
                     q_key = f"{machine_id}/{pid}"
+                    tid = str(sess.get("terminal_id") or "").strip()
+                    if tid:
+                        prev_tid = self._pane_terminals.get(q_key)
+                        if prev_tid and prev_tid != tid:
+                            self._pane_settings.pop(q_key, None)
+                            self._unread_done.pop(q_key, None)
+                            self._acknowledged_done.discard(q_key)
+                            ui_dirty = True
+                        if prev_tid != tid:
+                            self._pane_terminals[q_key] = tid
+                            ui_dirty = True
+                    live_pane_keys.add(q_key)
                     cached_cfg = self._pane_settings.get(q_key)
                     if cached_cfg:
                         if cached_cfg.get("model") and not sess.get("model"):
@@ -703,7 +792,8 @@ class HerdrService:
                     prev_st, prev_comp_seq = prev_state if prev_state is not None else ("", None)
                     newly_done = False
                     if st == "working":
-                        self._unread_done.pop(q_key, None)
+                        if self._unread_done.pop(q_key, None) is not None or q_key in self._acknowledged_done:
+                            ui_dirty = True
                         self._acknowledged_done.discard(q_key)
                     elif st in ("idle", "done") and prev_state is not None:
                         became_done = (
@@ -714,6 +804,7 @@ class HerdrService:
                         if became_done:
                             newly_done = q_key not in self._unread_done
                             self._unread_done[q_key] = now_ms()
+                            ui_dirty = True
                     self._last_pane_state[q_key] = (st, comp_seq)
                     if prev_state is not None and q_key not in self._ui_state["mutes"] and q_key not in self._ui_state["archived"]:
                         custom_t = self._ui_state["renames"].get(q_key)
@@ -744,6 +835,21 @@ class HerdrService:
                         q_key in self._pending_model_switches or q_key in self._pending_permission_switches
                     ):
                         self._schedule_pending_drain(machine_id, pid)
+            prefix = f"{machine_id}/"
+            stale_keys = (
+                {k for k in self._unread_done if k.startswith(prefix) and k not in live_pane_keys}
+                | {k for k in self._acknowledged_done if k.startswith(prefix) and k not in live_pane_keys}
+                | {k for k in self._pane_settings if k.startswith(prefix) and k not in live_pane_keys}
+                | {k for k in self._pane_terminals if k.startswith(prefix) and k not in live_pane_keys}
+            )
+            for sk in stale_keys:
+                self._unread_done.pop(sk, None)
+                self._acknowledged_done.discard(sk)
+                self._pane_settings.pop(sk, None)
+                self._pane_terminals.pop(sk, None)
+                ui_dirty = True
+            if ui_dirty:
+                self._save_ui_state()
         if snap["online"] and targets:
             # Only protocol/file RPCs run under the refresh lock. Watch transitions
             # are synchronous and wake jobs through events after persisting.
@@ -1363,7 +1469,7 @@ class HerdrService:
             else:
                 await self.send_prompt(machine_id, pane_id, prompt, image_paths=image_paths, agent_name=agent_name)
 
-        self._pane_settings.setdefault(f"{machine_id}/{pane_id}", {}).update({
+        self._update_pane_settings(f"{machine_id}/{pane_id}", {
             **({"model": model} if model else {}),
             **({"effort": effort} if effort else {}),
             "permission": norm_permission,
@@ -1642,7 +1748,7 @@ class HerdrService:
             else:
                 await self.send_prompt(machine_id, new_pane_id, full_prompt, agent_name=agent_name)
             handoff_draft = ""
-        self._pane_settings.setdefault(f"{machine_id}/{new_pane_id}", {}).update({
+        self._update_pane_settings(f"{machine_id}/{new_pane_id}", {
             **({"model": next_model} if next_model else {}),
             **({"effort": next_effort} if next_effort else {}),
             "permission": next_perm,
@@ -1759,7 +1865,7 @@ class HerdrService:
                         {"name": agent_name, "kind": runner, "pane_id": pane_id, "args": args, "timeout_ms": 45_000},
                         timeout=50.0,
                     )
-                    self._pane_settings.setdefault(q_key, {}).update({"model": target_model, "effort": target_effort, "permission": target_perm})
+                    self._update_pane_settings(q_key, {"model": target_model, "effort": target_effort, "permission": target_perm}, terminal_id=str(pane.get("terminal_id") or ""))
                     self._pending_permission_switches.pop(q_key, None)
                     self._pending_model_switches.pop(q_key, None)
                     await self.refresh_machine(machine_id)
@@ -1881,7 +1987,7 @@ class HerdrService:
                     )
                     await self.refresh_machine(machine_id)
                 self._pending_model_switches.pop(q_key, None)
-                self._pane_settings.setdefault(q_key, {}).update({"model": target_model, "effort": actual_effort, "permission": cur_settings["permission"]})
+                self._update_pane_settings(q_key, {"model": target_model, "effort": actual_effort, "permission": cur_settings["permission"]}, terminal_id=str(pane.get("terminal_id") or ""))
                 return {"model": target_model, "effort": actual_effort}
 
             if runner == "agy":
@@ -1903,7 +2009,7 @@ class HerdrService:
                     timeout=50.0,
                 )
                 self._pending_model_switches.pop(q_key, None)
-                self._pane_settings.setdefault(q_key, {}).update({"model": target_model, "effort": target_effort, "permission": cur_settings["permission"]})
+                self._update_pane_settings(q_key, {"model": target_model, "effort": target_effort, "permission": cur_settings["permission"]}, terminal_id=str(pane.get("terminal_id") or ""))
                 await self.refresh_machine(machine_id)
                 return {"model": target_model, "effort": target_effort}
 
@@ -1930,7 +2036,7 @@ class HerdrService:
                     await client.call("pane.send_keys", {"pane_id": pane_id, "keys": ["enter"]}, timeout=5.0)
                 self._pending_model_switches.pop(q_key, None)
                 eff_out = target_effort or cur_settings["effort"]
-                self._pane_settings.setdefault(q_key, {}).update({"model": target_model, "effort": eff_out, "permission": cur_settings["permission"]})
+                self._update_pane_settings(q_key, {"model": target_model, "effort": eff_out, "permission": cur_settings["permission"]}, terminal_id=str(pane.get("terminal_id") or ""))
                 await self.refresh_machine(machine_id)
                 return {"model": target_model, "effort": eff_out}
 
@@ -1954,8 +2060,7 @@ class HerdrService:
         full_text = self._compose_prompt_with_images(text, image_paths)
         if not full_text.strip():
             raise HerdrError("bad_request", "发送内容不能为空")
-        self._unread_done.pop(f"{machine_id}/{pane_id}", None)
-        self._acknowledged_done.add(f"{machine_id}/{pane_id}")
+        self._mark_pane_acknowledged(f"{machine_id}/{pane_id}")
         client = self._client_for(machine_id)
         target_name = agent_name.strip()
         pane = self._find_pane_meta(machine_id, pane_id)
@@ -2303,8 +2408,7 @@ class HerdrService:
                     await client.call("pane.send_text", {"pane_id": pane_id, "text": step["text"]}, timeout=5.0)
                 await asyncio.sleep(0.12)
 
-            self._unread_done.pop(q_key, None)
-            self._acknowledged_done.add(q_key)
+            self._mark_pane_acknowledged(q_key)
             if cancel:
                 self._queued_prompts.pop(q_key, None)
             elif q_key in self._queued_prompts:
@@ -2553,8 +2657,7 @@ class HerdrService:
 
     def ack_session(self, machine_id: str, pane_id: str) -> dict[str, Any]:
         key = f"{machine_id}/{pane_id}"
-        self._unread_done.pop(key, None)
-        self._acknowledged_done.add(key)
+        self._mark_pane_acknowledged(key)
         self._broadcast({"type": "ui_state", "machine_id": machine_id, "pane_id": pane_id})
         return {"ok": True, "unread_done": False}
 
@@ -2642,7 +2745,7 @@ class HerdrService:
                 {"name": agent_name, "kind": runner, "pane_id": pane_id, "args": args, "timeout_ms": 45_000},
                 timeout=50.0,
             )
-            self._pane_settings.setdefault(q_key, {}).update(cur)
+            self._update_pane_settings(q_key, cur, terminal_id=str(pane.get("terminal_id") or ""))
             await self.refresh_machine(machine_id)
             return {"ok": True, "pane_id": pane_id, "resumed": bool(sess_val)}
 
@@ -2710,11 +2813,11 @@ class HerdrService:
             )
             # 仅在新进程成功启动后提交新模式，失败时保持原有显示状态不变
             self._pending_permission_switches.pop(q_key, None)
-            self._pane_settings.setdefault(q_key, {}).update({
+            self._update_pane_settings(q_key, {
                 "model": cur["model"],
                 "effort": cur["effort"],
                 "permission": clean,
-            })
+            }, terminal_id=str(pane.get("terminal_id") or ""))
             await self.refresh_machine(machine_id)
             self._broadcast({
                 "type": "permission_changed",
