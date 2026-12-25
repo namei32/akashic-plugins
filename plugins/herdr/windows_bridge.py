@@ -690,6 +690,141 @@ def probe_model_catalog(kind):
     return {"state": "unsupported", "models": []}
 
 
+def list_commands_win(args):
+    ag = str(args.get("agent") or "").strip().lower()
+    k = str(args.get("kind") or "slash").strip().lower()
+    cwd_raw = str(args.get("cwd") or "").strip()
+    try:
+        home_p = wsl_path(user_home_win())
+    except (OSError, subprocess.SubprocessError, BridgeError):
+        home_p = None
+    try:
+        codex_p = codex_root()
+    except (OSError, subprocess.SubprocessError, BridgeError):
+        codex_p = (home_p / ".codex") if home_p else None
+    proj_roots = []
+    if cwd_raw and re.match(r"^[a-zA-Z]:[\\/]", cwd_raw):
+        try:
+            cur = wsl_path(ntpath.normpath(cwd_raw))
+            if cur.is_dir():
+                for _ in range(5):
+                    proj_roots.append(cur)
+                    if (cur / ".git").exists() or cur == cur.parent or (str(cur).startswith("/mnt/") and len(cur.parts) <= 3):
+                        break
+                    cur = cur.parent
+        except (OSError, BridgeError):
+            pass
+
+    def _fm(fp):
+        try:
+            raw_t = fp.read_text(encoding="utf-8", errors="replace")[:4096]
+        except OSError:
+            return "", ""
+        nm, ds = "", ""
+        if raw_t.startswith("---"):
+            end = raw_t.find("\n---", 3)
+            blk = raw_t[3:end] if end > 0 else raw_t[3:1024]
+            for ln in blk.splitlines():
+                s = ln.strip()
+                if s.startswith("name:"):
+                    nm = s[5:].strip().strip("\"'")
+                elif s.startswith("description:"):
+                    ds = s[12:].strip().strip("\"'")
+            if not ds and end > 0:
+                body = raw_t[end + 4:].strip().splitlines()
+                ds = next((b.strip().lstrip("# ") for b in body if b.strip()), "")
+        else:
+            body = raw_t.strip().splitlines()
+            ds = next((b.strip().lstrip("# ") for b in body if b.strip()), "")
+        return nm, ds[:180]
+
+    def _walk_sk(roots, source):
+        out, seen_s = [], set()
+        for r in roots:
+            if not r or not r.is_dir():
+                continue
+            try:
+                kids = sorted(r.iterdir(), key=lambda x: x.name.lower())[:200]
+            except OSError:
+                continue
+            for ch in kids:
+                smd = (ch / "SKILL.md") if ch.is_dir() else (ch if ch.suffix.lower() == ".md" else None)
+                if not smd or not smd.is_file():
+                    continue
+                fn, desc = _fm(smd)
+                tok = (fn or (ch.name if ch.is_dir() else ch.stem)).strip()
+                if not tok or tok in seen_s:
+                    continue
+                seen_s.add(tok)
+                out.append({"name": tok, "description": desc or f"{source} skill", "source": source})
+        return out
+
+    mentions = []
+    if k in {"mentions", "all"}:
+        sdirs = []
+        for pr in proj_roots:
+            sdirs.extend([pr / ".codex" / "skills", pr / ".agents" / "skills"])
+        if codex_p:
+            sdirs.extend([codex_p / "skills", codex_p / "skills" / ".system"])
+        if home_p:
+            sdirs.append(home_p / ".agents" / "skills")
+            if ag == "agy":
+                sdirs.append(home_p / ".gemini" / "antigravity" / "builtin" / "skills")
+        mentions = [{**it, "sigil": "$"} for it in _walk_sk(sdirs, "skill")]
+        if k == "mentions":
+            return mentions
+    cmds, seen_c = [], set()
+
+    def _add_c(nm, ds, src):
+        if nm and nm not in seen_c:
+            seen_c.add(nm)
+            cmds.append({"name": nm, "sigil": "/", "description": ds, "source": src})
+
+    if ag == "codex":
+        for nm, ds in (
+            ("compact", "压缩当前上下文并保留核心摘要"), ("review", "审阅当前工作区变更或 PR Diff"),
+            ("model", "切换当前会话模型与推理强度"), ("diff", "查看当前未提交的 Git 改动"),
+            ("status", "显示当前会话状态、上下文用量与配置"),
+        ):
+            _add_c(nm, ds, "builtin")
+        if codex_p and (codex_p / "prompts").is_dir():
+            for md in sorted((codex_p / "prompts").glob("*.md"), key=lambda x: x.name.lower())[:200]:
+                _, ds = _fm(md)
+                _add_c(f"prompts:{md.stem}", ds or "Codex 自定义 Prompt", "prompt")
+    elif ag == "agy":
+        for nm, ds in (
+            ("goal", "设定长期目标并持续自主推进直到完成"), ("plan", "复杂任务先做分步规划与方案对齐"),
+            ("compact", "压缩当前对话上下文释放窗口"), ("grill-me", "通过深度反问压力测试当前设计方案"),
+            ("boost", "开启深度思考、多视角规划与严格核验"), ("learn", "把本次纠偏或配置沉淀为长期规则"),
+            ("browser", "通过内置浏览器执行网页交互任务"),
+        ):
+            _add_c(nm, ds, "workflow")
+        wdirs = [pr / ".agents" / "workflows" for pr in proj_roots]
+        if home_p:
+            wdirs.append(home_p / ".agents" / "workflows")
+        for wdir in wdirs:
+            if wdir.is_dir():
+                for md in sorted(wdir.glob("*.md"), key=lambda x: x.name.lower())[:200]:
+                    _, ds = _fm(md)
+                    _add_c(md.stem, ds or "工作流", "workflow")
+        sk_dirs = [pr / ".agents" / "skills" for pr in proj_roots] + ([home_p / ".agents" / "skills"] if home_p else [])
+        for sk in _walk_sk(sk_dirs, "skill"):
+            _add_c(sk["name"], sk["description"], "skill")
+    elif ag == "claude":
+        for nm, ds in (
+            ("compact", "压缩对话历史并保留摘要"), ("clear", "清空当前会话上下文"),
+            ("context", "查看当前上下文占用分布"), ("cost", "查看本会话耗时与费用"),
+            ("review", "代码审查"), ("init", "生成项目 CLAUDE.md 说明"),
+        ):
+            _add_c(nm, ds, "builtin")
+        sk_dirs = [pr / ".claude" / "skills" for pr in proj_roots] + ([home_p / ".claude" / "skills", home_p / ".agents" / "skills"] if home_p else [])
+        for sk in _walk_sk(sk_dirs, "skill"):
+            _add_c(sk["name"], sk["description"], "skill")
+    else:
+        _add_c("compact", "压缩当前对话上下文", "builtin")
+    return mentions + cmds
+
+
 def list_dirs_win(args):
     home_win = user_home_win()
     raw_path = str(args.get("path") or "").strip() or home_win
@@ -907,6 +1042,8 @@ def dispatch(request, request_id):
         return call("ping", {}, 3, request_id)
     if op == "model_catalog":
         return probe_model_catalog(args.get("kind"))
+    if op == "list_commands":
+        return {"commands": list_commands_win(args)}
     if op == "list_dirs":
         return list_dirs_win(args)
     if op == "locate_transcript":

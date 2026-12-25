@@ -12,6 +12,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+from .adapters import discover_commands
 from .model_catalog import PROBE_SOURCE, read_probe_output
 from .protocol import (
     MAX_LINE_BYTES,
@@ -413,6 +414,9 @@ class LocalHerdrClient:
         dest.write_bytes(data)
         os.chmod(dest, 0o600)
         return str(dest)
+
+    async def list_commands(self, agent: str, cwd: str = "", kind: str = "slash") -> list[dict[str, str]]:
+        return await asyncio.to_thread(discover_commands, agent, cwd, kind)
 
     async def browse_workspace(self, cwd: str, rel_dir: str = "", *, show_hidden: bool = False) -> dict[str, Any]:
         return await browse_workspace_local(cwd, rel_dir, show_hidden=show_hidden)

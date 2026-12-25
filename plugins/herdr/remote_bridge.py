@@ -1754,6 +1754,136 @@ def handle(req):
                             _atomic_w(acfg, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
                             registered.append(f"agy:{acfg}")
         return {"script_path": str(sp_file), "socket_path": str(_mcp_sock_path()), "written_skills": written, "registered": registered}
+    if op == "list_commands":
+        ag = str(p.get("agent") or "").strip().lower()
+        k = str(p.get("kind") or "slash").strip().lower()
+        cwd_s = str(p.get("cwd") or "").strip()
+        home_dir = Path.home()
+        codex_home = Path(os.environ.get("CODEX_HOME") or (home_dir / ".codex"))
+        cwd_p = None
+        if cwd_s:
+            try:
+                cand = Path(cwd_s).expanduser().resolve()
+                if cand.is_dir():
+                    cwd_p = cand
+            except OSError:
+                cwd_p = None
+        proj_roots = []
+        if cwd_p:
+            cur = cwd_p
+            for _ in range(5):
+                proj_roots.append(cur)
+                if (cur / ".git").exists() or cur == cur.parent:
+                    break
+                cur = cur.parent
+
+        def _fm(fp):
+            try:
+                raw_t = fp.read_text(encoding="utf-8", errors="replace")[:4096]
+            except OSError:
+                return "", ""
+            nm, ds = "", ""
+            if raw_t.startswith("---"):
+                end = raw_t.find("\n---", 3)
+                blk = raw_t[3:end] if end > 0 else raw_t[3:1024]
+                for ln in blk.splitlines():
+                    s = ln.strip()
+                    if s.startswith("name:"):
+                        nm = s[5:].strip().strip("\"'")
+                    elif s.startswith("description:"):
+                        ds = s[12:].strip().strip("\"'")
+                if not ds and end > 0:
+                    body = raw_t[end + 4:].strip().splitlines()
+                    ds = next((b.strip().lstrip("# ") for b in body if b.strip()), "")
+            else:
+                body = raw_t.strip().splitlines()
+                ds = next((b.strip().lstrip("# ") for b in body if b.strip()), "")
+            return nm, ds[:180]
+
+        def _walk_sk(roots, source):
+            out, seen_s = [], set()
+            for r in roots:
+                if not r.is_dir():
+                    continue
+                try:
+                    kids = sorted(r.iterdir(), key=lambda x: x.name.lower())[:200]
+                except OSError:
+                    continue
+                for ch in kids:
+                    smd = (ch / "SKILL.md") if ch.is_dir() else (ch if ch.suffix.lower() == ".md" else None)
+                    if not smd or not smd.is_file():
+                        continue
+                    fn, desc = _fm(smd)
+                    tok = (fn or (ch.name if ch.is_dir() else ch.stem)).strip()
+                    if not tok or tok in seen_s:
+                        continue
+                    seen_s.add(tok)
+                    out.append({"name": tok, "description": desc or f"{source} skill", "source": source})
+            return out
+
+        mentions = []
+        if k in {"mentions", "all"}:
+            sdirs = []
+            for pr in proj_roots:
+                sdirs.extend([pr / ".codex" / "skills", pr / ".agents" / "skills"])
+            sdirs.extend([codex_home / "skills", codex_home / "skills" / ".system", home_dir / ".agents" / "skills"])
+            if ag == "agy":
+                sdirs.append(home_dir / ".gemini" / "antigravity" / "builtin" / "skills")
+            mentions = [{**it, "sigil": "$"} for it in _walk_sk(sdirs, "skill")]
+            if k == "mentions":
+                return {"commands": mentions}
+        cmds, seen_c = [], set()
+
+        def _add_c(nm, ds, src):
+            if nm and nm not in seen_c:
+                seen_c.add(nm)
+                cmds.append({"name": nm, "sigil": "/", "description": ds, "source": src})
+
+        if ag == "codex":
+            for nm, ds in (
+                ("compact", "压缩当前上下文并保留核心摘要"), ("review", "审阅当前工作区变更或 PR Diff"),
+                ("model", "切换当前会话模型与推理强度"), ("diff", "查看当前未提交的 Git 改动"),
+                ("status", "显示当前会话状态、上下文用量与配置"),
+            ):
+                _add_c(nm, ds, "builtin")
+            pdir = codex_home / "prompts"
+            if pdir.is_dir():
+                for md in sorted(pdir.glob("*.md"), key=lambda x: x.name.lower())[:200]:
+                    _, ds = _fm(md)
+                    _add_c(f"prompts:{md.stem}", ds or "Codex 自定义 Prompt", "prompt")
+        elif ag == "agy":
+            for nm, ds in (
+                ("goal", "设定长期目标并持续自主推进直到完成"), ("plan", "复杂任务先做分步规划与方案对齐"),
+                ("compact", "压缩当前对话上下文释放窗口"), ("grill-me", "通过深度反问压力测试当前设计方案"),
+                ("boost", "开启深度思考、多视角规划与严格核验"), ("learn", "把本次纠偏或配置沉淀为长期规则"),
+                ("browser", "通过内置浏览器执行网页交互任务"),
+            ):
+                _add_c(nm, ds, "workflow")
+            for wdir in [*(pr / ".agents" / "workflows" for pr in proj_roots), home_dir / ".agents" / "workflows"]:
+                if wdir.is_dir():
+                    for md in sorted(wdir.glob("*.md"), key=lambda x: x.name.lower())[:200]:
+                        _, ds = _fm(md)
+                        _add_c(md.stem, ds or "工作流", "workflow")
+            for sk in _walk_sk([*(pr / ".agents" / "skills" for pr in proj_roots), home_dir / ".agents" / "skills"], "skill"):
+                _add_c(sk["name"], sk["description"], "skill")
+        elif ag == "claude":
+            for nm, ds in (
+                ("compact", "压缩对话历史并保留摘要"), ("clear", "清空当前会话上下文"),
+                ("context", "查看当前上下文占用分布"), ("cost", "查看本会话耗时与费用"),
+                ("review", "代码审查"), ("init", "生成项目 CLAUDE.md 说明"),
+            ):
+                _add_c(nm, ds, "builtin")
+            for cdir in [*(pr / ".claude" / "commands" for pr in proj_roots), home_dir / ".claude" / "commands"]:
+                if cdir.is_dir():
+                    for md in sorted(cdir.rglob("*.md"))[:200]:
+                        rel = md.relative_to(cdir).with_suffix("")
+                        _, ds = _fm(md)
+                        _add_c(":".join(rel.parts), ds or "Claude 命令", "command")
+            for sk in _walk_sk([*(pr / ".claude" / "skills" for pr in proj_roots), home_dir / ".claude" / "skills", home_dir / ".agents" / "skills"], "skill"):
+                _add_c(sk["name"], sk["description"], "skill")
+        else:
+            _add_c("compact", "压缩当前对话上下文", "builtin")
+        return {"commands": mentions + cmds}
     raise RuntimeError(f"bad_request:unknown op {op}")
 
 def respond(req):
@@ -1769,7 +1899,7 @@ start_sub_thread()
 start_mcp_socket_server()
 emit({"kind": "hello", "home": str(Path.home()), "mcp_socket": str(_mcp_sock_path())})
 _ASYNC_OPS = {
-    "model_catalog", "list_files", "browse_workspace", "read_workspace_file",
+    "model_catalog", "list_commands", "list_files", "browse_workspace", "read_workspace_file",
     "read_workspace_binary", "git_status", "git_diff", "sync_agent_assets",
     "session_metas", "locate_transcript", "read_slice", "read_tail", "read_agy_full", "file_stat",
 }
@@ -2334,6 +2464,11 @@ class RemoteHerdrClient:
     async def read_image(self, path: str) -> bytes:
         res = await self._request("read_image", {"path": path}, timeout=20.0)
         return base64.b64decode(res.get("b64") or "")
+
+    async def list_commands(self, agent: str, cwd: str = "", kind: str = "slash") -> list[dict[str, str]]:
+        res = await self._request("list_commands", {"agent": agent, "cwd": cwd, "kind": kind}, timeout=8.0)
+        raw = res.get("commands")
+        return [dict(item) for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
 
     async def list_files(self, cwd: str, query: str = "", limit: int = 50) -> list[dict[str, str]]:
         res = await self._request("list_files", {"cwd": cwd, "query": query, "limit": limit}, timeout=15.0)
