@@ -5,9 +5,11 @@
 WINDOWS_BRIDGE_SCRIPT = r'''
 import base64
 import json
+import mimetypes
 import ntpath
 import os
 import re
+import secrets
 import select
 import shutil
 import sqlite3
@@ -914,6 +916,409 @@ def list_prs_win(args):
     return prs
 
 
+_SAFE_RASTER_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico", ".avif"}
+_MARKDOWN_EXTS = {".md", ".markdown", ".mdx"}
+_STRIP_GIT_ENV = frozenset({
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_PREFIX",
+    "GIT_SUPER_PREFIX", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+})
+
+def _sniff_raster_win(ext, head):
+    checks = (
+        ({".png"}, "image/png", head.startswith(b"\x89PNG\r\n\x1a\n")),
+        ({".jpg", ".jpeg"}, "image/jpeg", head.startswith(b"\xff\xd8\xff")),
+        ({".gif"}, "image/gif", head.startswith((b"GIF87a", b"GIF89a"))),
+        ({".webp"}, "image/webp", len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP"),
+        ({".bmp"}, "image/bmp", head.startswith(b"BM")),
+        ({".ico"}, "image/x-icon", head.startswith((b"\x00\x00\x01\x00", b"\x00\x00\x02\x00"))),
+        ({".avif"}, "image/avif", len(head) >= 12 and head[4:8] == b"ftyp"),
+    )
+    return next((mime for exts, mime, ok in checks if ext in exts and ok), None)
+
+def _win_root(cwd):
+    raw = str(cwd or "").strip()
+    if not raw or not re.match(r"^[a-zA-Z]:[\\/]", raw):
+        raise BridgeError("bad_request", "Windows 工作区需要盘符绝对路径")
+    root = wsl_path(ntpath.normpath(raw)).resolve()
+    if not root.is_dir():
+        raise BridgeError("not_found", f"工作区目录不存在：{raw}")
+    return root, ntpath.normpath(raw)
+
+def _win_rel_parts(rel_path):
+    s = str(rel_path or "")
+    if "\x00" in s:
+        raise BridgeError("bad_request", "路径包含非法空字节")
+    if s.startswith(("/", "\\")) or re.match(r"^[a-zA-Z]:", s):
+        raise BridgeError("forbidden", "拒绝访问项目目录之外的绝对路径")
+    parts = [seg for seg in s.replace("\\", "/").split("/") if seg and seg != "."]
+    if any(seg == ".." for seg in parts):
+        raise BridgeError("forbidden", "拒绝访问项目目录之外的路径")
+    return parts
+
+def _win_under(root, rel_path):
+    parts = _win_rel_parts(rel_path)
+    if not parts:
+        return root, ""
+    resolved = root.joinpath(*parts).resolve()
+    if resolved != root and root not in resolved.parents:
+        raise BridgeError("forbidden", "拒绝访问项目目录之外的路径")
+    return resolved, "/".join(parts)
+
+def _win_git(cwd_p, gargs, *, timeout=10.0, max_stdout=2 * 1024 * 1024):
+    git_bin = shutil.which("git.exe") or shutil.which("git") or "git"
+    env = {k: v for k, v in os.environ.items() if k not in _STRIP_GIT_ENV}
+    env.update({"GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C"})
+    cmd = [git_bin, "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false", "-c", "diff.external=", "-c", "diff.mnemonicPrefix=false", *gargs]
+    proc = subprocess.Popen(cmd, cwd=str(cwd_p), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+    chunks, total, trunc, deadline = [], 0, False, time.monotonic() + timeout
+    try:
+        rd = proc.stdout.fileno()
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                proc.kill(); proc.wait()
+                return 124, b"".join(chunks), True
+            rlist, _, _ = select.select([rd], [], [], min(0.5, left))
+            if not rlist:
+                if proc.poll() is not None:
+                    break
+                continue
+            data = os.read(rd, 65536)
+            if not data:
+                break
+            if total + len(data) > max_stdout:
+                chunks.append(data[:max(0, max_stdout - total)]); trunc = True; proc.kill(); break
+            chunks.append(data); total += len(data)
+        rc = proc.wait(timeout=2.0)
+    except Exception:
+        try:
+            proc.kill(); proc.wait(timeout=1.0)
+        except Exception:
+            pass
+        return 124, b"".join(chunks), True
+    finally:
+        if proc.stdout:
+            proc.stdout.close()
+    return rc, b"".join(chunks), trunc
+
+def _win_git_scope(root):
+    rc, out, _ = _win_git(root, ["rev-parse", "--show-toplevel"], timeout=5.0, max_stdout=16384)
+    if rc != 0 or not out.strip():
+        return None
+    raw_top = out.decode("utf-8", errors="replace").strip()
+    top = wsl_path(raw_top).resolve() if re.match(r"^[a-zA-Z]:[\\/]", raw_top) else Path(raw_top).resolve()
+    try:
+        rel_pfx = root.relative_to(top).as_posix()
+        return top, ("" if rel_pfx == "." else rel_pfx)
+    except ValueError:
+        return None
+
+def _strip_pfx(path_s, pfx):
+    return path_s if not pfx else (path_s[len(pfx) + 1:] if path_s.startswith(pfx + "/") else None)
+
+def _parse_numstat_win(raw, pfx):
+    out, toks, i = {}, raw.split(b"\x00"), 0
+    while i < len(toks):
+        tok = toks[i]; i += 1
+        if not tok:
+            continue
+        parts = tok.decode("utf-8", errors="replace").split("\t", 2)
+        if len(parts) < 3:
+            continue
+        a_s, d_s, p_f = parts
+        av = None if a_s == "-" else (int(a_s) if a_s.isdigit() else None)
+        dv = None if d_s == "-" else (int(d_s) if d_s.isdigit() else None)
+        if p_f == "" and i + 1 < len(toks):
+            p_f = toks[i + 1].decode("utf-8", errors="replace"); i += 2
+        m = _strip_pfx(p_f, pfx)
+        if m is not None:
+            out[m] = (av, dv)
+    return out
+
+def _parse_porcelain_win(raw, pfx):
+    out, toks, i = [], raw.split(b"\x00"), 0
+    while i < len(toks):
+        tok = toks[i]; i += 1
+        if len(tok) < 4:
+            continue
+        xy, p_s = tok[:2].decode("ascii", errors="replace"), tok[3:].decode("utf-8", errors="replace")
+        if (xy[0] in ("R", "C") or xy[1] in ("R", "C")) and i < len(toks):
+            i += 1
+        m = _strip_pfx(p_s, pfx)
+        if m is None:
+            continue
+        untracked = xy == "??"
+        st = "A" if untracked else ("U" if ("U" in xy or xy in {"AA", "DD"}) else ("D" if "D" in xy else ("A" if "A" in xy else ("R" if "R" in xy else "M"))))
+        out.append({"path": m, "status": st, "untracked": untracked})
+    return out
+
+def browse_workspace_win(args):
+    root, win_root = _win_root(args.get("cwd"))
+    show_hidden = bool(args.get("show_hidden"))
+    target, cur_rel = _win_under(root, args.get("rel_dir") or "")
+    if not target.is_dir():
+        raise BridgeError("not_found", f"目录不存在：{cur_rel or '.'}")
+    scanned = []
+    with os.scandir(target) as it:
+        for de in it:
+            nm = de.name
+            if nm == ".git" or (not show_hidden and nm.startswith(".")):
+                continue
+            try:
+                lst = de.stat(follow_symlinks=False)
+                if stat.S_ISLNK(lst.st_mode):
+                    res = Path(de.path).resolve()
+                    if res != root and root not in res.parents:
+                        continue
+                    st = res.stat()
+                else:
+                    st = lst
+            except OSError:
+                continue
+            is_dir = stat.S_ISDIR(st.st_mode)
+            if not is_dir and not stat.S_ISREG(st.st_mode):
+                continue
+            rel = Path(de.path).relative_to(root).as_posix()
+            scanned.append((not is_dir, nm.lower(), {"name": nm, "path": rel, "kind": "directory" if is_dir else "file", "size": 0 if is_dir else int(st.st_size), "mtime_ms": int(st.st_mtime * 1000)}))
+    scanned.sort(key=lambda x: (x[0], x[1]))
+    total = len(scanned)
+    parent = ("" if "/" not in cur_rel else cur_rel.rsplit("/", 1)[0]) if cur_rel else None
+    return {"root": win_root, "dir": cur_rel, "parent": parent, "truncated": total > 400, "total": total, "entries": [x[2] for x in scanned[:400]]}
+
+def read_workspace_file_win(args):
+    root, _ = _win_root(args.get("cwd"))
+    cap = max(4096, min(1024 * 1024, int(args.get("max_bytes") or (256 * 1024))))
+    commit = str(args.get("commit") or "").strip()
+    if commit:
+        if any(c not in "0123456789abcdefABCDEF" for c in commit):
+            raise BridgeError("bad_request", "无效的提交哈希")
+        parts = _win_rel_parts(args.get("rel_path") or "")
+        if not parts:
+            raise BridgeError("bad_request", "缺少文件路径")
+        clean_rel = "/".join(parts)
+        sc = _win_git_scope(root)
+        if not sc:
+            raise BridgeError("not_found", "当前目录不是 Git 仓库")
+        top, pfx = sc
+        rc, raw, trunc = _win_git(top, ["show", f"{commit}:{f'{pfx}/{clean_rel}' if pfx else clean_rel}"], timeout=10.0, max_stdout=cap + 1)
+        if rc != 0 and not trunc:
+            raise BridgeError("not_found", f"提交 {commit[:8]} 中不存在文件 {clean_rel}")
+        if len(raw) > cap:
+            raw, trunc = raw[:cap], True
+        nm, ext = Path(clean_rel).name, Path(clean_rel).suffix.lower()
+        is_bin = b"\x00" in raw[:8192]
+        return {"path": clean_rel, "name": nm, "size": len(raw), "mtime_ms": 0, "mime": mimetypes.guess_type(nm)[0] or "text/plain", "is_binary": is_bin, "is_image": False, "is_markdown": (not is_bin) and ext in _MARKDOWN_EXTS, "truncated": trunc, "text": "" if is_bin else raw.decode("utf-8", errors="replace")}
+    target, clean_rel = _win_under(root, args.get("rel_path") or "")
+    if not clean_rel or not target.is_file():
+        raise BridgeError("not_found", f"文件不存在：{clean_rel}")
+    st = target.stat()
+    with target.open("rb") as fh:
+        raw = fh.read(cap + 1)
+    nm, ext = Path(clean_rel).name, Path(clean_rel).suffix.lower()
+    mime = mimetypes.guess_type(nm)[0] or "text/plain"
+    if ext in _SAFE_RASTER_EXTS:
+        sniff = _sniff_raster_win(ext, raw[:32])
+        if sniff:
+            return {"path": clean_rel, "name": nm, "size": int(st.st_size), "mtime_ms": int(st.st_mtime * 1000), "mime": sniff, "is_binary": True, "is_image": True, "is_markdown": False, "truncated": False, "text": ""}
+    trunc = len(raw) > cap
+    raw = raw[:cap] if trunc else raw
+    is_bin = b"\x00" in raw[:8192]
+    return {"path": clean_rel, "name": nm, "size": int(st.st_size), "mtime_ms": int(st.st_mtime * 1000), "mime": mime, "is_binary": is_bin, "is_image": False, "is_markdown": (not is_bin) and ext in _MARKDOWN_EXTS, "truncated": (False if is_bin else trunc), "text": "" if is_bin else raw.decode("utf-8", errors="replace")}
+
+def read_workspace_binary_win(args):
+    root, _ = _win_root(args.get("cwd"))
+    target, clean_rel = _win_under(root, args.get("rel_path") or "")
+    ext = Path(clean_rel).suffix.lower()
+    if ext not in _SAFE_RASTER_EXTS:
+        raise BridgeError("forbidden", "仅允许预览安全光栅图片文件")
+    if not target.is_file():
+        raise BridgeError("not_found", f"文件不存在：{clean_rel}")
+    if target.stat().st_size > 12 * 1024 * 1024:
+        raise BridgeError("too_large", "图片超过 12MB 预览上限")
+    data = target.read_bytes()
+    mime = _sniff_raster_win(ext, data[:32])
+    if not mime:
+        raise BridgeError("bad_request", "图片文件头校验失败")
+    return {"b64": base64.b64encode(data).decode("ascii"), "media": mime}
+
+def list_files_win(args):
+    root, _ = _win_root(args.get("cwd"))
+    needle, lim = str(args.get("query") or "").strip().lower(), max(1, min(100, int(args.get("limit") or 50)))
+    skip = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next", "target"}
+    res, visited = [], 0
+    for dp, dns, fns in os.walk(root):
+        dns[:] = sorted(d for d in dns if d not in skip and not d.startswith("."))
+        rel_d = Path(dp).relative_to(root)
+        for fn in sorted(fns):
+            if fn.startswith("."):
+                continue
+            visited += 1
+            if visited > 4000:
+                return {"files": res}
+            rel = (rel_d / fn).as_posix() if str(rel_d) != "." else fn
+            if needle and needle not in rel.lower():
+                continue
+            res.append({"path": rel, "name": fn})
+            if len(res) >= lim:
+                return {"files": res}
+    return {"files": res}
+
+def git_status_win(args):
+    root, _ = _win_root(args.get("cwd"))
+    scope = str(args.get("scope") or "wt").strip() or "wt"
+    sc = _win_git_scope(root)
+    if not sc:
+        return {"is_git_repo": False, "toplevel": "", "branch": "", "scope": scope, "files": [], "commits": [], "total_added": 0, "total_removed": 0, "total_files": 0, "truncated": False}
+    top, pfx = sc
+    p_args = ["--", f":(literal){pfx}"] if pfx else []
+    rc_b, br_o, _ = _win_git(top, ["rev-parse", "--abbrev-ref", "HEAD"], timeout=5.0, max_stdout=4096)
+    branch = br_o.decode("utf-8", errors="replace").strip() if rc_b == 0 else ""
+    rc_l, lo_o, _ = _win_git(top, ["log", "-n", "20", "--format=%H%x1f%h%x1f%s%x1f%cr%x1f%an", *p_args], timeout=6.0, max_stdout=65536)
+    commits = [{"sha": ps[0], "short": ps[1], "subject": ps[2], "time": ps[3], "author": ps[4]} for ln in (lo_o.decode("utf-8", errors="replace").splitlines() if rc_l == 0 else ()) for ps in [ln.split("\x1f")] if len(ps) >= 5]
+    files, total_files, trunc = [], 0, False
+    if scope.startswith("commit:"):
+        sha = scope.split(":", 1)[1].strip()
+        if not sha or any(c not in "0123456789abcdefABCDEF" for c in sha):
+            raise BridgeError("bad_request", f"无效的提交哈希：{sha}")
+        rc_s, ns_o, _ = _win_git(top, ["show", "--numstat", "-z", "--no-textconv", "--format=", sha, *p_args])
+        rc_n, st_o, _ = _win_git(top, ["show", "--name-status", "-z", "--no-textconv", "--format=", sha, *p_args])
+        stats = _parse_numstat_win(ns_o, pfx) if rc_s == 0 else {}
+        toks, i = (st_o.split(b"\x00") if rc_n == 0 else []), 0
+        while i < len(toks):
+            cb = toks[i]; i += 1
+            code = cb.decode("ascii", errors="replace").strip()
+            if not code or i >= len(toks):
+                continue
+            if code[0] in ("R", "C") and i + 1 < len(toks):
+                fp_s = toks[i + 1].decode("utf-8", errors="replace"); i += 2
+            else:
+                fp_s = toks[i].decode("utf-8", errors="replace"); i += 1
+            m = _strip_pfx(fp_s, pfx)
+            if m is not None:
+                av, dv = stats.get(m, (None, None))
+                files.append({"path": m, "status": code[:1] if code[:1] in {"A", "D", "R", "C", "M", "T"} else "M", "untracked": False, "added": av, "removed": dv})
+        total_files = len(files)
+        if total_files > 500:
+            trunc, files = True, files[:500]
+    else:
+        rc_st, st_o, st_tr = _win_git(top, ["status", "--porcelain=v1", "-z", "-uall", *p_args])
+        rc_h, _, _ = _win_git(top, ["rev-parse", "--verify", "HEAD"], timeout=4.0, max_stdout=256)
+        rc_nm, nm_o, _ = _win_git(top, ["diff", "--numstat", "-z", "--no-textconv", "HEAD" if rc_h == 0 else "--cached", *p_args])
+        stats = _parse_numstat_win(nm_o, pfx) if rc_nm == 0 else {}
+        parsed = _parse_porcelain_win(st_o, pfx) if (rc_st == 0 or st_tr) else []
+        total_files = len(parsed)
+        if total_files > 500 or st_tr:
+            trunc, parsed = True, parsed[:500]
+        for row in parsed:
+            p_s = row["path"]; av, dv = stats.get(p_s, (None, None))
+            if row["untracked"] and av is None:
+                try:
+                    up, _ = _win_under(root, p_s)
+                    if up.is_file() and up.stat().st_size <= 2 * 1024 * 1024:
+                        raw_u = up.read_bytes()
+                        if b"\x00" not in raw_u[:8192]:
+                            av, dv = raw_u.count(b"\n") + (1 if raw_u and not raw_u.endswith(b"\n") else 0), 0
+                except (OSError, BridgeError):
+                    pass
+            files.append({"path": p_s, "status": row["status"], "untracked": row["untracked"], "added": av, "removed": dv})
+    return {
+        "is_git_repo": True, "toplevel": str(top), "branch": branch, "scope": scope, "files": files, "commits": commits,
+        "total_added": sum(int(f["added"]) for f in files if isinstance(f.get("added"), int)),
+        "total_removed": sum(int(f["removed"]) for f in files if isinstance(f.get("removed"), int)),
+        "total_files": total_files, "truncated": trunc,
+    }
+
+def git_diff_win(args):
+    root, _ = _win_root(args.get("cwd"))
+    sc = _win_git_scope(root)
+    if not sc:
+        raise BridgeError("not_found", "当前目录不是 Git 仓库")
+    top, pfx = sc
+    clean_p = "/".join(_win_rel_parts(args.get("path") or "")) if str(args.get("path") or "").strip() else ""
+    target = f"{pfx}/{clean_p}" if (pfx and clean_p) else (clean_p or pfx)
+    p_args = ["--", f":(literal){target}"] if target else []
+    commit = str(args.get("commit") or "").strip()
+    cap = max(8192, min(1024 * 1024, int(args.get("max_bytes") or (256 * 1024))))
+    if commit:
+        if any(c not in "0123456789abcdefABCDEF" for c in commit):
+            raise BridgeError("bad_request", "无效的提交哈希")
+        rc, raw, tr = _win_git(top, ["show", "--no-ext-diff", "--no-textconv", "--format=", commit, *p_args], timeout=12.0, max_stdout=cap + 1)
+        if rc != 0 and not tr:
+            raise BridgeError("not_found", f"无法读取提交 Diff：{commit}")
+        patch = raw[:cap].decode("utf-8", errors="replace")
+        return {"path": clean_p, "commit": commit, "patch": patch, "is_binary": "Binary files " in patch or "GIT binary patch" in patch, "truncated": tr or len(raw) > cap}
+    rc_h, _, _ = _win_git(top, ["rev-parse", "--verify", "HEAD"], timeout=4.0, max_stdout=256)
+    rc, raw, tr = _win_git(top, ["diff", "--no-ext-diff", "--no-textconv", "HEAD" if rc_h == 0 else "--cached", *p_args], timeout=12.0, max_stdout=cap + 1)
+    if rc != 0 and not tr:
+        raise BridgeError("io_error", "读取工作区 Git Diff 失败")
+    patch, is_tr = raw[:cap].decode("utf-8", errors="replace"), (tr or len(raw) > cap)
+    if not patch.strip() and clean_p:
+        rc_s, st_o, _ = _win_git(top, ["status", "--porcelain=v1", "-z", "-uall", "--", f":(literal){target}"], timeout=6.0, max_stdout=16384)
+        if any(e["path"] == clean_p and e["untracked"] for e in (_parse_porcelain_win(st_o, pfx) if rc_s == 0 else [])):
+            up, _ = _win_under(root, clean_p)
+            if up.is_file():
+                u_raw = up.read_bytes()[:cap + 1]
+                if b"\x00" in u_raw[:8192]:
+                    return {"path": clean_p, "commit": "", "patch": "", "is_binary": True, "truncated": False}
+                lns = u_raw[:cap].decode("utf-8", errors="replace").splitlines()
+                hdr = [f"diff --git a/{clean_p} b/{clean_p}", "new file mode 100644", "--- /dev/null", f"+++ b/{clean_p}", f"@@ -0,0 +1,{len(lns)} @@"]
+                return {"path": clean_p, "commit": "", "patch": "\n".join(hdr + [f"+{x}" for x in lns]), "is_binary": False, "truncated": len(u_raw) > cap}
+    return {"path": clean_p, "commit": "", "patch": patch, "is_binary": "Binary files " in patch or "GIT binary patch" in patch, "truncated": is_tr}
+
+def mkdir_win(args):
+    parent_p, parent_win = _win_root(str(args.get("parent") or "").strip() or user_home_win())
+    name = str(args.get("name") or "").strip()
+    if not name or name in {".", ".."} or any(c in name for c in "/\\\x00:"):
+        raise BridgeError("bad_request", "无效的目录名")
+    (parent_p / name).mkdir(parents=True, exist_ok=True)
+    return {"path": ntpath.join(parent_win, name)}
+
+def write_upload_win(args):
+    raw_name = ntpath.basename(str(args.get("name") or "image.png").replace("\x00", "")).strip()
+    clean = raw_name[:160] if raw_name and raw_name not in {".", ".."} else "image.png"
+    ext = Path(clean).suffix.lower()
+    if ext not in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}:
+        raise BridgeError("unsupported_media_type", "仅支持常见图片格式")
+    data = base64.b64decode(args.get("b64") or "")
+    if not data or len(data) > 20 * 1024 * 1024 or not _sniff_raster_win(ext, data[:32]):
+        raise BridgeError("bad_request", "图片为空、过大或格式无效")
+    rel_win = ntpath.join(user_home_win(), ".cache", "akashic-herdr", "uploads", secrets.token_hex(6), clean)
+    dest = wsl_path(rel_win)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(data)
+    return {"path": rel_win}
+
+def read_image_win(args):
+    raw = str(args.get("path") or "").strip()
+    if not raw or not re.match(r"^[a-zA-Z]:[\\/]", raw):
+        raise BridgeError("bad_request", "Windows 图片读取需要盘符绝对路径")
+    ext = Path(raw.replace("\\", "/")).suffix.lower()
+    if ext not in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}:
+        raise BridgeError("forbidden", "仅允许读取图片文件")
+    target, home_p = wsl_path(ntpath.normpath(raw)).resolve(), wsl_path(user_home_win()).resolve()
+    if target != home_p and home_p not in target.parents:
+        raise BridgeError("forbidden", "拒绝读取 Windows 用户目录之外的图片")
+    if not target.is_file() or target.stat().st_size > 20 * 1024 * 1024:
+        raise BridgeError("not_found", "图片不存在或过大")
+    data = target.read_bytes()
+    if not _sniff_raster_win(ext, data[:32]):
+        raise BridgeError("forbidden", "文件内容不是有效图片")
+    return {"b64": base64.b64encode(data).decode("ascii")}
+
+def file_stat_win(args):
+    raw = str(args.get("path") or "").strip()
+    if re.match(r"^[a-zA-Z]:[\\/]", raw):
+        try:
+            st = wsl_path(ntpath.normpath(raw)).stat()
+        except FileNotFoundError:
+            return {}
+        if not stat.S_ISREG(st.st_mode):
+            raise BridgeError("bad_request", "done_file 需要普通文件")
+        return {"mtime_ms": st.st_mtime_ns // 1000000, "mtime_ns": st.st_mtime_ns, "size": st.st_size}
+    return read_transcript(args, "file_stat")
+
+
 def list_dirs_win(args):
     home_win = user_home_win()
     raw_path = str(args.get("path") or "").strip() or home_win
@@ -1139,13 +1544,33 @@ def dispatch(request, request_id):
         return {"prs": list_prs_win(args)}
     if op == "list_dirs":
         return list_dirs_win(args)
+    if op == "mkdir":
+        return mkdir_win(args)
+    if op == "write_upload":
+        return write_upload_win(args)
+    if op == "read_image":
+        return read_image_win(args)
+    if op == "list_files":
+        return list_files_win(args)
+    if op == "browse_workspace":
+        return browse_workspace_win(args)
+    if op == "read_workspace_file":
+        return read_workspace_file_win(args)
+    if op == "read_workspace_binary":
+        return read_workspace_binary_win(args)
+    if op == "git_status":
+        return git_status_win(args)
+    if op == "git_diff":
+        return git_diff_win(args)
     if op == "locate_transcript":
         if (args.get("agent") or "").lower() == "agy":
             return {"path": locate_agy(args, request_id)}
         return {"path": locate_codex(args, request_id)}
     if op == "read_agy_full":
         return read_agy_full(args)
-    if op in {"read_slice", "read_tail", "file_stat"}:
+    if op == "file_stat":
+        return file_stat_win(args)
+    if op in {"read_slice", "read_tail"}:
         return read_transcript(args, op)
     raise BridgeError("not_supported", "Windows 宿主暂不支持此文件或集成功能")
 

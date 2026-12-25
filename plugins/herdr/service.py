@@ -6,6 +6,7 @@ import base64
 import json
 import logging
 import mimetypes
+import ntpath
 import os
 import posixpath
 import re
@@ -2462,8 +2463,6 @@ class HerdrService:
     async def _validate_workspace_cwd(self, machine_id: str, cwd: str) -> str:
         """校验请求的 cwd 归属于目标机器当前已知的 Herdr 项目/工作区根目录，拒绝任意路径探查。"""
         cfg = self.registry.get(machine_id)
-        if cfg and cfg.transport == "windows_host":
-            raise HerdrError("not_supported", "Windows 宿主暂不支持网页文件浏览")
         raw = (cwd or "").strip()
         if not raw:
             raise HerdrError("bad_request", "缺少工作区路径 cwd")
@@ -2483,8 +2482,18 @@ class HerdrService:
             if isinstance(rdir, str) and rdir.strip():
                 allowed_roots.append(rdir.strip())
 
-        cfg = self.registry.get(machine_id)
-        if cfg and cfg.transport == "local":
+        if cfg and cfg.transport == "windows_host":
+            if not re.match(r"^[A-Za-z]:[\\/]", raw):
+                raise HerdrError("bad_request", "Windows 工作区需要盘符绝对路径")
+            req_win = ntpath.normpath(raw)
+            req_ci = ntpath.normcase(req_win)
+            for root_str in allowed_roots:
+                if not re.match(r"^[A-Za-z]:[\\/]", root_str):
+                    continue
+                root_ci = ntpath.normcase(ntpath.normpath(root_str))
+                if req_ci == root_ci or req_ci.startswith(root_ci.rstrip("\\") + "\\"):
+                    return req_win
+        elif self._uses_local_fs(machine_id):
             req_path = Path(raw).expanduser().resolve()
             for root_str in allowed_roots:
                 try:
