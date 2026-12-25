@@ -316,18 +316,32 @@ export const HerdrWorkbench = memo(function HerdrWorkbench({
     };
   };
 
+  const canFiles = machine.capabilities?.files ?? machine.transport !== "windows_host";
+  const canGit = machine.capabilities?.git ?? machine.transport !== "windows_host";
+  const canDesign = designEnabled && (machine.capabilities?.design ?? machine.transport !== "windows_host");
+
   const launchTools: { id: CoreWorkbenchTabId; label: string; state: string; icon: ReactNode; disabled?: boolean }[] = [
     {
       id: "files",
       label: "文件",
-      state: allOpenTabs.includes("files") ? "已打开 · 点击切过去" : "浏览本机 / SSH 工作区文件与 HTML 预览",
+      state: !canFiles
+        ? "当前机器暂不支持工作区文件浏览"
+        : allOpenTabs.includes("files")
+          ? "已打开 · 点击切过去"
+          : "浏览本机 / SSH 工作区文件与 HTML 预览",
       icon: <FilesTabIcon />,
+      disabled: !canFiles,
     },
     {
       id: "git",
       label: "改动",
-      state: allOpenTabs.includes("git") ? "已打开 · 点击切过去" : "查看当前工作区 Git 状态与代码 Diff",
+      state: !canGit
+        ? "当前机器暂不支持 Git 改动查看"
+        : allOpenTabs.includes("git")
+          ? "已打开 · 点击切过去"
+          : "查看当前工作区 Git 状态与代码 Diff",
       icon: <GitTabIcon />,
+      disabled: !canGit,
     },
     {
       id: "terminal",
@@ -338,13 +352,15 @@ export const HerdrWorkbench = memo(function HerdrWorkbench({
     {
       id: "design",
       label: "设计",
-      state: !designEnabled
-        ? "未启用设计插件"
+      state: !canDesign
+        ? designEnabled
+          ? "当前机器暂不支持设计画布"
+          : "未启用设计插件"
         : allOpenTabs.includes("design")
           ? "已打开 · 点击切过去"
           : "open-pencil 设计画布与网页原型预览",
       icon: <DesignTabIcon />,
-      disabled: !designEnabled,
+      disabled: !canDesign,
     },
   ];
 
@@ -381,6 +397,9 @@ export const HerdrWorkbench = memo(function HerdrWorkbench({
       );
     }
     if (tabId === "files") {
+      if (!canFiles) {
+        return <div className="herdr-tools-empty">当前机器（{machine.label}）暂不支持工作区文件浏览</div>;
+      }
       return (
         <FilesTabPanel
           api={api}
@@ -388,7 +407,7 @@ export const HerdrWorkbench = memo(function HerdrWorkbench({
           cwd={cwd}
           wide={wide}
           visualsEnabled={visualsEnabled}
-          designEnabled={designEnabled}
+          designEnabled={canDesign}
           onPublishToDesign={handlePublishToDesign}
           initialFile={focusFile}
           onClearInitialFile={onClearFocusFile}
@@ -399,6 +418,9 @@ export const HerdrWorkbench = memo(function HerdrWorkbench({
       );
     }
     if (tabId === "git") {
+      if (!canGit) {
+        return <div className="herdr-tools-empty">当前机器（{machine.label}）暂不支持 Git 改动查看</div>;
+      }
       return (
         <GitTabPanel
           api={api}
@@ -407,7 +429,7 @@ export const HerdrWorkbench = memo(function HerdrWorkbench({
           active={active && isSpaceActive}
           initialFile={focusDiffFile}
           onClearInitialFile={onClearFocusDiffFile}
-          onOpenInFiles={openFileFromGit}
+          onOpenInFiles={canFiles ? openFileFromGit : () => undefined}
         />
       );
     }
@@ -429,10 +451,13 @@ export const HerdrWorkbench = memo(function HerdrWorkbench({
           api={api}
           designSession={designSession}
           active={active}
-          enabled={designEnabled}
+          enabled={canDesign}
           liveEvents={designLiveEvents}
         />
       );
+    }
+    if (!canFiles) {
+      return <div className="herdr-tools-empty">当前机器（{machine.label}）暂不支持工作区文件预览</div>;
     }
     const spec = tabId.slice(5);
     const parsed = parseFileTabSpec(spec);

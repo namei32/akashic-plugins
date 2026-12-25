@@ -206,6 +206,36 @@ class MachineConfig:
     herdr_bin: str = ""
 
 
+def machine_capabilities(
+    machine: MachineConfig,
+    *,
+    visuals: bool = False,
+    design: bool = False,
+) -> dict[str, Any]:
+    """按机器传输类型声明支持的能力矩阵，供前端诚实降级与工具前置校验消费。"""
+    if machine.transport == "windows_host":
+        return {
+            "files": False,
+            "git": False,
+            "mkdir": False,
+            "image_upload": False,
+            "visuals": False,
+            "design": False,
+            "done_file": False,
+            "transcripts": ["codex", "agy"],
+        }
+    return {
+        "files": True,
+        "git": True,
+        "mkdir": True,
+        "image_upload": True,
+        "visuals": bool(visuals),
+        "design": bool(design),
+        "done_file": True,
+        "transcripts": ["codex", "agy", "claude", "opencode"],
+    }
+
+
 def resolve_local_socket(session: str = "default", explicit: str = "") -> Path:
     """按 Herdr 约定解析本机 Unix socket 路径。"""
     if explicit:
@@ -341,5 +371,6 @@ def normalize_snapshot(machine: MachineConfig, raw: dict[str, Any]) -> dict[str,
         "session": machine.session,
         "online": True,
         "error": None,
+        "capabilities": machine_capabilities(machine),
         "projects": projects,
     }

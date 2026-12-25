@@ -926,7 +926,7 @@ export const HerdrSidebar = memo(function HerdrSidebar(props: SidebarProps) {
                               onCloseDrawer();
                             },
                           },
-                          ...(onOpenProjectDiff && machine.transport !== "windows_host"
+                          ...(onOpenProjectDiff && (machine.capabilities?.git ?? machine.transport !== "windows_host")
                             ? [
                                 {
                                   label: "查看改动 Diff",
@@ -1014,7 +1014,7 @@ export const HerdrSidebar = memo(function HerdrSidebar(props: SidebarProps) {
                               onCloseDrawer();
                             },
                           },
-                          ...(onOpenProjectDiff && machine.transport !== "windows_host"
+                          ...(onOpenProjectDiff && (machine.capabilities?.git ?? machine.transport !== "windows_host")
                             ? [
                                 {
                                   label: "查看改动 Diff",

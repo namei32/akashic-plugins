@@ -50,7 +50,14 @@ from .mcp_bridge import (
     herdr_design_session_id,
     sync_local_agent_assets,
 )
-from .protocol import HerdrError, HerdrUnavailableError, MachineConfig, is_valid_image_bytes, normalize_snapshot
+from .protocol import (
+    HerdrError,
+    HerdrUnavailableError,
+    MachineConfig,
+    is_valid_image_bytes,
+    machine_capabilities,
+    normalize_snapshot,
+)
 from .remote_bridge import RemoteHerdrClient
 from .watches import WatchManager, now_ms
 
@@ -200,6 +207,16 @@ class HerdrService:
             "visuals": self._visual_renderer is not None,
             "design": self._design_bridge is not None,
         }
+
+    def machine_capabilities(self, machine_or_id: MachineConfig | str) -> dict[str, Any]:
+        cfg = self.registry.get(machine_or_id) if isinstance(machine_or_id, str) else machine_or_id
+        if not cfg:
+            raise HerdrError("not_found", f"未知机器: {machine_or_id}")
+        return machine_capabilities(
+            cfg,
+            visuals=self._visual_renderer is not None,
+            design=self._design_bridge is not None,
+        )
 
     def _uses_local_fs(self, machine_id: str) -> bool:
         """当前进程是否可直接访问目标机器的文件系统（容器 host-bridge 模式下 local 也经宿主桥）。"""
@@ -634,6 +651,7 @@ class HerdrService:
             if not all(isinstance(raw.get(key), list) for key in ("workspaces", "tabs", "panes")):
                 raise HerdrError("invalid_snapshot", "Herdr 快照缺少窗格拓扑")
             snap = normalize_snapshot(cfg, raw)
+            snap["capabilities"] = self.machine_capabilities(cfg)
         except Exception as exc:
             logger.debug("Herdr snapshot failed", exc_info=True)
             snap = {
@@ -644,6 +662,7 @@ class HerdrService:
                 "session": cfg.session,
                 "online": False,
                 "error": str(exc),
+                "capabilities": self.machine_capabilities(cfg),
                 "projects": [],
             }
         prev = self._snapshots.get(machine_id)
@@ -892,6 +911,7 @@ class HerdrService:
         cfgs = self.registry.list()
         snaps = await asyncio.gather(*(self.machine_snapshot(cfg.id, refresh) for cfg in cfgs))
         for cfg, snap in zip(cfgs, snaps, strict=True):
+            snap["capabilities"] = self.machine_capabilities(cfg)
             machines.append(snap)
             if snap.get("online") and snap.get("projects"):
                 await self._apply_worktree_links(cfg.id, snap, force=refresh)

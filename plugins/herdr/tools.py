@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -80,6 +81,13 @@ class Answer(Action):
     notify: bool | None = Field(None, description="回答默认继续监听，取消或按键默认不监听。")
 
 
+_WIN_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def _is_abs_machine_path(path: str) -> bool:
+    return Path(path).is_absolute() or bool(_WIN_ABS_RE.match(path))
+
+
 def _validate(a: Args) -> None:
     a.machine_id = a.machine_id.strip()
     if not isinstance(a, ListArgs) and not a.machine_id:
@@ -109,7 +117,7 @@ def _validate(a: Args) -> None:
             raise ValueError("请选择 option、options、text、cancel=true 或 keys，取消不能同时回答")
         if a.notify is None:
             a.notify = not a.cancel and a.keys is None
-    if isinstance(a, (Spawn, Send, Answer)) and a.done_file and (not a.notify or not Path(a.done_file).is_absolute()):
+    if isinstance(a, (Spawn, Send, Answer)) and a.done_file and (not a.notify or not _is_abs_machine_path(a.done_file)):
         raise ValueError("done_file 需要 notify=true 和目标机器上的绝对路径")
 
 
@@ -225,7 +233,7 @@ class HerdrTool:
             if a.machine_id and cfg.id != a.machine_id:
                 continue
             snap = await self.service.machine_snapshot(cfg.id, a.refresh)
-            machines.append({k: snap.get(k) for k in ("id", "label", "transport", "online", "error")})
+            machines.append({k: snap.get(k) for k in ("id", "label", "transport", "online", "error", "capabilities")})
             for project in snap["projects"]:
                 for p in project["sessions"]:
                     row = self._meta(p)
@@ -267,6 +275,16 @@ class HerdrTool:
                     "approval": await self._visible(machine, a.pane_id),
                 }
         assert isinstance(a, (Spawn, Send, Answer))
+        if a.done_file:
+            caps = self.service.machine_capabilities(machine)
+            if not caps.get("done_file"):
+                raise ValueError(f"目标机器 {machine} 暂不支持 done_file 监听")
+            cfg = self.service.registry.get(machine)
+            is_win = bool(cfg and cfg.transport == "windows_host")
+            if is_win and not _WIN_ABS_RE.match(a.done_file):
+                raise ValueError("Windows 宿主的 done_file 需要盘符绝对路径（如 C:\\path\\to\\done.txt）")
+            if not is_win and not a.done_file.startswith("/"):
+                raise ValueError("done_file 需要 POSIX 绝对路径（以 / 开头）")
         return await self._act(a, pane, session)
 
     async def _visible(self, machine: str, pid: str) -> dict[str, Any]:
