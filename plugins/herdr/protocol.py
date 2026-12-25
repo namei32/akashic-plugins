@@ -215,13 +215,13 @@ def machine_capabilities(
     """按机器传输类型声明支持的能力矩阵，供前端诚实降级与工具前置校验消费。"""
     if machine.transport == "windows_host":
         return {
-            "files": False,
-            "git": False,
-            "mkdir": False,
-            "image_upload": False,
+            "files": True,
+            "git": True,
+            "mkdir": True,
+            "image_upload": True,
             "visuals": False,
             "design": False,
-            "done_file": False,
+            "done_file": True,
             "transcripts": ["codex", "agy"],
         }
     return {

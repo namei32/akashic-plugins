@@ -19,9 +19,9 @@ import type {
   WorkspaceTreeResponse,
 } from "./types";
 
-/** 仅识别机器上的图片路径。网站根路径、网络地址和内嵌图片仍按原来的 Markdown 语义处理。 */
+/** 仅识别机器上的图片路径（含 POSIX 与 Windows 盘符路径）。网站根路径、网络地址和内嵌图片仍按原来的 Markdown 语义处理。 */
 export function machineImagePath(source: string): string | null {
-  if (!/^(?:~|\/(?:tmp|home|Users|root))\//u.test(source)) return null;
+  if (!/^(?:~|\/(?:tmp|home|Users|root)\/|[A-Za-z]:[\\/])/u.test(source)) return null;
   let path: string;
   try {
     path = decodeURIComponent(source.split(/[?#]/u, 1)[0]);
