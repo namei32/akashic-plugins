@@ -20,6 +20,7 @@ from typing import Any
 
 from plugins.design.contract import DesignBridge
 from plugins.visuals.contract import VisualRenderer
+from plugins.watch.contract import WatchEvents
 
 from .adapters import (
     HARNESS_CATALOG,
@@ -90,6 +91,8 @@ class HerdrService:
         self._clients: dict[str, LocalHerdrClient | RemoteHerdrClient] = {}
         self._visual_renderer: VisualRenderer | None = None
         self._design_bridge: DesignBridge | None = None
+        self._watch_events: WatchEvents | None = None
+        self._watch_emit_tasks: set[asyncio.Task[None]] = set()
         self._local_mcp_server: LocalMcpSocketServer | None = None
         self._mcp_script_by_machine: dict[str, str] = {}
         self._mcp_sync_tasks: dict[str, asyncio.Task[None]] = {}
@@ -268,6 +271,71 @@ class HerdrService:
     def design_bridge(self) -> DesignBridge | None:
         return self._design_bridge
 
+    def attach_watch_events(self, events: WatchEvents) -> None:
+        """可选挂载 Watch 统一事件入口（ADR 0150），投递跨端阻断审批与完成提醒。"""
+        self._watch_events = events
+
+    def detach_watch_events(self) -> None:
+        self._watch_events = None
+
+    def _schedule_watch_attention(
+        self,
+        *,
+        kind: str,
+        machine_id: str,
+        machine_label: str,
+        project_label: str,
+        pane_id: str,
+        title: str,
+        agent: str,
+        cwd: str,
+        terminal_id: str,
+        seq: int | None,
+        comp_seq: int | None,
+    ) -> None:
+        """将未被会话 AgentWatch 接管的审批阻断 / 完成事件幂等交由 Akashic Watch 统一路由。"""
+        events = self._watch_events
+        if events is None or self._closed:
+            return
+        # 已被主对话主动监听（herdr_spawn/send/answer）的窗格由 JOB_NOTICES 唤醒，不重复投递 Watch。
+        if self.watches.active(machine_id, pane_id) is not None:
+            return
+        anchor = terminal_id or "t"
+        if kind == "blocked":
+            step = str(seq) if seq is not None else str(int(time.time() // 30))
+            ev_title = f"[Herdr 等待确认] {title}"
+            action_hint = "正在等待人工审批或选择，请打开 Herdr 确认或通过 herdr_read/herdr_answer 处理。"
+        else:
+            step = str(comp_seq) if comp_seq is not None else (str(seq) if seq is not None else str(int(time.time() // 30)))
+            ev_title = f"[Herdr 已完成] {title}"
+            action_hint = "当前轮次已完成并回到空闲态，可前往审阅结果与改动。"
+        ev_key = f"herdr:{kind}:{machine_id}:{pane_id}:{anchor}:{step}"
+        detail_parts = [f"{machine_label} / {project_label}" if project_label else machine_label]
+        if agent:
+            detail_parts.append(agent)
+        if cwd:
+            detail_parts.append(cwd)
+        ev_text = f"{' · '.join(detail_parts)}（{machine_id}/{pane_id}）\n{action_hint}"
+
+        async def _emit() -> None:
+            try:
+                await events.emit(
+                    "herdr",
+                    title=ev_title,
+                    text=ev_text,
+                    url="/herdr",
+                    at=datetime.now(UTC),
+                    key=ev_key,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("Herdr Watch event emit failed for %s", ev_key, exc_info=True)
+
+        task = asyncio.create_task(_emit(), name=f"herdr-watch-emit:{machine_id}:{pane_id}")
+        self._watch_emit_tasks.add(task)
+        task.add_done_callback(self._watch_emit_tasks.discard)
+
     def capabilities(self) -> dict[str, bool]:
         return {
             "visuals": self._visual_renderer is not None,
@@ -425,6 +493,9 @@ class HerdrService:
         for task in list(self._bg_refresh_tasks.values()):
             task.cancel()
         self._bg_refresh_tasks.clear()
+        for task in list(self._watch_emit_tasks):
+            task.cancel()
+        self._watch_emit_tasks.clear()
         watchers = list(self._watchers.values())
         for stop, task in watchers:
             stop.set()
@@ -820,6 +891,20 @@ class HerdrService:
                                 "pane_id": pid,
                                 "title": display_t,
                             })
+                            raw_seq = sess.get("state_change_seq")
+                            self._schedule_watch_attention(
+                                kind="blocked",
+                                machine_id=machine_id,
+                                machine_label=cfg.label,
+                                project_label=proj_label,
+                                pane_id=pid,
+                                title=display_t,
+                                agent=str(sess.get("agent") or ""),
+                                cwd=str(sess.get("cwd") or ""),
+                                terminal_id=tid,
+                                seq=raw_seq if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) else None,
+                                comp_seq=comp_seq,
+                            )
                         elif newly_done:
                             self._broadcast({
                                 "type": "attention",
@@ -831,6 +916,20 @@ class HerdrService:
                                 "pane_id": pid,
                                 "title": display_t,
                             })
+                            raw_seq = sess.get("state_change_seq")
+                            self._schedule_watch_attention(
+                                kind="done",
+                                machine_id=machine_id,
+                                machine_label=cfg.label,
+                                project_label=proj_label,
+                                pane_id=pid,
+                                title=display_t,
+                                agent=str(sess.get("agent") or ""),
+                                cwd=str(sess.get("cwd") or ""),
+                                terminal_id=tid,
+                                seq=raw_seq if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) else None,
+                                comp_seq=comp_seq,
+                            )
                     if st in ("idle", "done") and (
                         q_key in self._pending_model_switches or q_key in self._pending_permission_switches
                     ):

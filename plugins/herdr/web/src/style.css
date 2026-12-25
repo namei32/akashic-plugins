@@ -2757,8 +2757,45 @@
   }
   .herdr-wb-git-list {
     flex: 0 0 38%;
+    max-height: 38vh;
+    overflow-y: auto;
     border-inline-end: 0;
     border-block-end: 1px solid var(--ak-rule-subtle);
+  }
+  .herdr-wb-diff-scroll,
+  .herdr-changed-files__diff {
+    max-width: 100%;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+}
+
+@media (max-width: 540px) {
+  .herdr-approval-options {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .herdr-approval-opt {
+    width: 100%;
+    min-height: 44px;
+    justify-content: flex-start;
+    text-align: start;
+    white-space: normal;
+    word-break: break-word;
+  }
+  .herdr-approval-custom {
+    align-items: stretch;
+  }
+  .herdr-approval-custom input {
+    flex: 1 1 100%;
+    width: 100%;
+    min-height: 44px;
+  }
+  .herdr-approval-custom .herdr-btn-primary,
+  .herdr-approval-custom .herdr-btn-secondary {
+    min-height: 44px;
   }
 }
 
@@ -2768,9 +2805,14 @@
   .herdr-tools-button,
   .herdr-tools-tab-close { width: 44px; height: 44px; }
   .herdr-wb-entry-row,
-  .herdr-wb-git-file { min-height: 44px; }
-  .herdr-wb-icon-btn { width: 36px; height: 36px; }
-  .herdr-wb-key-btn { height: 34px; padding: 0 10px; }
+  .herdr-wb-git-file,
+  .herdr-changed-files__row,
+  .herdr-changed-files__open { min-height: 44px; }
+  .herdr-wb-icon-btn { min-width: 44px; min-height: 44px; }
+  .herdr-wb-key-btn { min-height: 44px; padding: 0 12px; }
+  .herdr-approval-custom .herdr-btn-primary,
+  .herdr-approval-custom .herdr-btn-secondary,
+  .herdr-approval-custom input { min-height: 44px; }
 }
 
 /* 会话内联可视化与右侧「设计」工作台 */
