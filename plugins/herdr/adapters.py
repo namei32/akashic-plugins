@@ -83,7 +83,7 @@ HARNESS_CATALOG: tuple[dict[str, Any], ...] = (
         "label": "Codex",
         "short": "OpenAI CLI",
         "supports_worktree": True,
-        "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+        "efforts": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
         "models": [],
         "default_permission": "on_request",
         "permission_modes": [
@@ -444,7 +444,7 @@ def build_launch_args(
     if k == "codex":
         if m:
             args.extend(["-m", m])
-        if eff in {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}:
+        if eff and re.fullmatch(r"[a-z][a-z0-9_-]{0,23}", eff):
             args.extend(["-c", f'model_reasoning_effort="{eff}"'])
         if mcp_script_path.strip():
             args.extend([

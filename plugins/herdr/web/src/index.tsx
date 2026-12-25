@@ -83,6 +83,7 @@ const EFFORT_ALIASES: Record<string, string> = {
   xhigh: "xhigh", 极高: "xhigh",
   max: "max", 最高: "max",
   ultra: "ultra", 极致: "ultra",
+  persistent: "persistent", 持续: "persistent",
 };
 
 const SharedConversation = memo(function SharedConversation({
@@ -1445,7 +1446,7 @@ function HerdrSpaceApp({
           setOptimistic(null);
           const arg = trimmed.slice(7).trim().toLowerCase();
           const mapped = EFFORT_ALIASES[arg];
-          if (!mapped) throw new Error("用法：/effort low|medium|high|xhigh|max（或 低/中/高/极高/最高）");
+          if (!mapped) throw new Error("用法：/effort low|medium|high|xhigh|max|ultra|persistent（或 低/中/高/极高/最高/极致/持续）");
           const curModel = currentPaneModel?.model || activeMeta?.session.model || currentSettings?.model || "";
           await applyPaneModel(active.machineId, active.paneId, curModel, mapped);
           return undefined;

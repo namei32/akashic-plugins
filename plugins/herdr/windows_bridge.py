@@ -730,8 +730,32 @@ def list_dirs_win(args):
 
 
 _SUB_LOCK = threading.Lock()
+_SUB_COND = threading.Condition()
 _SUB_STARTED = False
 _STOP_SUB = threading.Event()
+_WAKE_SUB = False
+
+
+def _wake_sub():
+    global _WAKE_SUB
+    with _SUB_COND:
+        _WAKE_SUB = True
+        _SUB_COND.notify_all()
+
+
+def _wait_sub_retry(seconds):
+    global _WAKE_SUB
+    with _SUB_COND:
+        if _STOP_SUB.is_set():
+            return False
+        if _WAKE_SUB:
+            _WAKE_SUB = False
+            return True
+        _SUB_COND.wait(timeout=seconds)
+        if _WAKE_SUB:
+            _WAKE_SUB = False
+            return True
+        return False
 
 
 def _extract_sub_topology(snap):
@@ -770,6 +794,7 @@ def start_sub(args):
 
     def _loop():
         include_panes = True
+        backoff = 2.0
         while not _STOP_SUB.is_set():
             proc = None
             try:
@@ -778,6 +803,10 @@ def start_sub(args):
                     try:
                         raw_snap = (call("session.snapshot", {}, 5, "sub-snap") or {}).get("snapshot")
                         pane_ids, sub_panes, sub_ws, sub_tabs = _extract_sub_topology(raw_snap)
+                    except BridgeError as exc:
+                        if exc.code in ("herdr_unavailable", "timeout"):
+                            raise
+                        include_panes = False
                     except Exception:
                         include_panes = False
                 subs = [{"type": k} for k in ev_kinds]
@@ -809,6 +838,7 @@ def start_sub(args):
                     raise RuntimeError(f"{code}:{err.get('message') or 'subscribe failed'}")
                 retry = None if include_panes else time.monotonic() + 5.0
                 include_panes = True
+                backoff = 2.0
                 _emit({"kind": "ready"})
                 while not _STOP_SUB.is_set():
                     wait_s = 1.0 if retry is None else min(1.0, max(0.1, retry - time.monotonic()))
@@ -838,7 +868,8 @@ def start_sub(args):
                             sub_ws, sub_tabs = nxt_ws, nxt_tabs
             except Exception as exc:
                 _emit({"kind": "sub_error", "message": str(exc)})
-                _STOP_SUB.wait(2.0)
+                woken = _wait_sub_retry(backoff)
+                backoff = 2.0 if woken else min(30.0, backoff * 2.0)
             finally:
                 if proc is not None:
                     for stream in (proc.stdin, proc.stdout):
@@ -866,6 +897,9 @@ def dispatch(request, request_id):
     op = request.get("op")
     if op == "start_sub":
         return start_sub(args)
+    if op == "wake_sub":
+        _wake_sub()
+        return {"ok": True}
     if op == "rpc":
         return call(args.get("method"), args.get("params") or {}, args.get("timeout", 10), request_id)
     if op == "ensure_server":
@@ -925,4 +959,6 @@ try:
             _pool.submit(_handle_req, req)
 finally:
     _STOP_SUB.set()
+    with _SUB_COND:
+        _SUB_COND.notify_all()
 '''

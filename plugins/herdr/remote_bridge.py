@@ -2199,6 +2199,16 @@ class RemoteHerdrClient:
             raise HerdrUnavailableError("远端 herdr 返回空快照")
         return snap
 
+    async def wake_subscription(self) -> None:
+        if self.machine.transport != "windows_host":
+            return
+        if self._disconnected.is_set() or (self._stream_id is None and self._proc is None):
+            return
+        try:
+            await self._request("wake_sub", {}, timeout=2.0)
+        except Exception:
+            logger.debug("Windows subscription wakeup failed", exc_info=True)
+
     async def subscribe(self, on_event: EventCallback, stop: asyncio.Event) -> None:
         await self._ensure_bridge()
         if self.machine.transport == "windows_host":
