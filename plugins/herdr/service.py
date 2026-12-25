@@ -109,6 +109,7 @@ class HerdrService:
         self._pending_permission_switches: dict[str, str] = {}
         self._pending_drain_tasks: dict[str, asyncio.Task[None]] = {}
         self._pr_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        self._cmd_cache: dict[tuple[str, str, str, str], tuple[float, list[dict[str, str]]]] = {}
         self._wt_cache: dict[str, tuple[float, dict[str, dict[str, Any]]]] = {}
         self._ui_state: dict[str, Any] = {
             "pins": [],
@@ -200,6 +201,13 @@ class HerdrService:
             "visuals": self._visual_renderer is not None,
             "design": self._design_bridge is not None,
         }
+
+    def _uses_local_fs(self, machine_id: str) -> bool:
+        """当前进程是否可直接访问目标机器的文件系统（容器 host-bridge 模式下 local 也经宿主桥）。"""
+        cfg = self.registry.get(machine_id)
+        if not cfg or cfg.transport != "local":
+            return False
+        return not (self._host_streams is not None and os.environ.get("AKASHIC_EXECUTION_MODE") == "host-bridge")
 
     def _client_for(self, machine_id: str) -> LocalHerdrClient | RemoteHerdrClient:
         cfg = self.registry.get(machine_id)
@@ -1380,33 +1388,64 @@ class HerdrService:
             pane = self._find_pane_meta(machine_id, pane_id)
         return dict(pane) if isinstance(pane, dict) else None
 
-    def _resolve_effective_settings(self, machine_id: str, pane_id: str, pane: dict[str, Any], runner: str) -> dict[str, str]:
-        """在停止旧进程前收集当前窗格已生效的 model / effort / permission（本机与 SSH 统一合同）。"""
+    async def _resolve_effective_settings(
+        self, machine_id: str, pane_id: str, pane: dict[str, Any], runner: str
+    ) -> dict[str, str]:
+        """在停止旧进程前收集当前窗格已生效的 model / effort / permission（兼容容器 host-bridge、SSH 与本机）。"""
         q_key = f"{machine_id}/{pane_id}"
         cached = self._pane_settings.get(q_key, {})
         snap_pane = self._find_pane_meta(machine_id, pane_id) or {}
-        model = str(cached.get("model") or pane.get("model") or snap_pane.get("model") or "").strip()
-        effort = str(cached.get("effort") or pane.get("effort") or snap_pane.get("effort") or "").strip()
-        raw_perm = str(cached.get("permission") or pane.get("permission") or snap_pane.get("permission") or "").strip()
+        remote_meta = self._remote_meta_cache.get(q_key) or {}
+        model = str(cached.get("model") or pane.get("model") or snap_pane.get("model") or remote_meta.get("model") or "").strip()
+        effort = str(cached.get("effort") or pane.get("effort") or snap_pane.get("effort") or remote_meta.get("effort") or "").strip()
+        raw_perm = str(
+            cached.get("permission") or pane.get("permission") or snap_pane.get("permission") or remote_meta.get("permission") or ""
+        ).strip()
         cfg = self.registry.get(machine_id)
-        if cfg and cfg.transport == "local" and runner and (not model or not effort or not raw_perm):
+        if cfg and runner and (not model or not effort or not raw_perm):
             agent_sess = pane.get("agent_session") if isinstance(pane.get("agent_session"), dict) else snap_pane.get("agent_session")
-            path = locate_local_transcript(
-                runner,
-                str((agent_sess or {}).get("kind") or ""),
-                str((agent_sess or {}).get("value") or ""),
-                str(pane.get("cwd") or snap_pane.get("cwd") or ""),
-                pane_id=pane_id,
-                terminal_title=str(pane.get("terminal_title") or snap_pane.get("terminal_title") or ""),
-            )
-            if path:
-                meta = extract_session_meta(runner, path)
-                if not model and meta.get("model"):
-                    model = str(meta["model"])
-                if not effort and meta.get("effort"):
-                    effort = str(meta["effort"])
-                if not raw_perm and meta.get("permission"):
-                    raw_perm = str(meta["permission"])
+            cwd = str(pane.get("cwd") or snap_pane.get("cwd") or "")
+            title = str(pane.get("terminal_title") or snap_pane.get("terminal_title") or "")
+            meta: dict[str, Any] = {}
+            if self._uses_local_fs(machine_id):
+                path = locate_local_transcript(
+                    runner,
+                    str((agent_sess or {}).get("kind") or ""),
+                    str((agent_sess or {}).get("value") or ""),
+                    cwd,
+                    pane_id=pane_id,
+                    terminal_title=title,
+                )
+                if path:
+                    meta = extract_session_meta(runner, path)
+            elif cfg.transport != "windows_host":
+                client = self._client_for(machine_id)
+                if isinstance(client, RemoteHerdrClient) and not client.is_circuit_open():
+                    since_ms, excluded_ids, has_cwd_rival = self._pane_discovery_context(machine_id, pane_id, runner, cwd)
+                    try:
+                        metas = await client.session_metas([{
+                            "pane_id": pane_id,
+                            "agent": runner,
+                            "kind": str((agent_sess or {}).get("kind") or ""),
+                            "value": str((agent_sess or {}).get("value") or ""),
+                            "cwd": cwd,
+                            "terminal_title": title,
+                            "since_ms": since_ms,
+                            "excluded_ids": sorted(excluded_ids),
+                            "has_cwd_rival": has_cwd_rival,
+                        }])
+                        fetched = metas.get(pane_id) or {}
+                        if fetched:
+                            self._remote_meta_cache[q_key] = fetched
+                            meta = fetched
+                    except HerdrError:
+                        logger.debug("Remote session_metas lookup failed for %s", q_key, exc_info=True)
+            if not model and meta.get("model"):
+                model = str(meta["model"])
+            if not effort and meta.get("effort"):
+                effort = str(meta["effort"])
+            if not raw_perm and meta.get("permission"):
+                raw_perm = str(meta["permission"])
         permission = normalize_permission_mode(runner, raw_perm, strict=False) if raw_perm else default_permission_mode(runner)
         return {"model": model, "effort": effort, "permission": permission}
 
@@ -1523,7 +1562,7 @@ class HerdrService:
         ws_id = str(pane.get("workspace_id") or snap_pane.get("workspace_id") or "").strip()
         orig_cwd = str(pane.get("cwd") or snap_pane.get("cwd") or "").strip()
         target_cwd = orig_cwd
-        cur = self._resolve_effective_settings(machine_id, pane_id, pane, runner)
+        cur = await self._resolve_effective_settings(machine_id, pane_id, pane, runner)
         next_model = model.strip() or cur["model"]
         next_effort = effort.strip() or cur["effort"]
         next_perm = normalize_permission_mode(runner, permission.strip() or cur["permission"], strict=False)
@@ -1673,7 +1712,7 @@ class HerdrService:
                 runner = str(pane.get("agent") or "").strip().lower()
                 sess_info = pane.get("agent_session") if isinstance(pane.get("agent_session"), dict) else None
                 sess_val = str((sess_info or {}).get("value") or "").strip()
-                cur = self._resolve_effective_settings(machine_id, pane_id, pane, runner or "codex")
+                cur = await self._resolve_effective_settings(machine_id, pane_id, pane, runner or "codex")
                 target_model = pending_model[0] if pending_model else cur["model"]
                 target_effort = pending_model[1] if pending_model else cur["effort"]
                 target_perm = pending_perm if pending_perm is not None else cur["permission"]
@@ -1760,7 +1799,7 @@ class HerdrService:
                 raise HerdrError("pane_not_found", f"未找到窗格 {machine_id}/{pane_id}")
             runner = str(pane.get("agent") or "").strip().lower()
             status = str(pane.get("agent_status") or "")
-            cur_settings = self._resolve_effective_settings(machine_id, pane_id, pane, runner or "codex")
+            cur_settings = await self._resolve_effective_settings(machine_id, pane_id, pane, runner or "codex")
             target_model = model.strip() or cur_settings["model"]
             target_effort = effort.strip().lower()
             effort_only = bool(target_effort and (not model.strip() or target_model == cur_settings["model"]))
@@ -2378,8 +2417,28 @@ class HerdrService:
         }
 
     async def list_commands(self, machine_id: str, agent: str, cwd: str = "", kind: str = "slash") -> dict[str, Any]:
-        _ = machine_id
-        return {"commands": discover_commands(agent, cwd, kind)}
+        mid = machine_id.strip() or "local"
+        ag = agent.strip().lower()
+        k = kind.strip().lower() or "slash"
+        norm_cwd = cwd.strip()
+        cache_key = (mid, ag, norm_cwd, k)
+        now = time.monotonic()
+        cached = self._cmd_cache.get(cache_key)
+        if cached and now - cached[0] < 30.0:
+            return {"commands": cached[1]}
+        try:
+            client = self._client_for(mid)
+            if isinstance(client, RemoteHerdrClient) and client.is_circuit_open():
+                raise HerdrUnavailableError("machine circuit open")
+            cmds = await client.list_commands(ag, cwd=norm_cwd, kind=k)
+        except HerdrError:
+            # 远端离线时仅保留内置斜杠命令，避免泄漏容器本地的无关技能目录。
+            cmds = [c for c in discover_commands(ag, "", k) if c.get("source") in ("builtin", "workflow")]
+            return {"commands": cmds}
+        if len(self._cmd_cache) > 256:
+            self._cmd_cache.clear()
+        self._cmd_cache[cache_key] = (now, cmds)
+        return {"commands": cmds}
 
     async def _validate_workspace_cwd(self, machine_id: str, cwd: str) -> str:
         """校验请求的 cwd 归属于目标机器当前已知的 Herdr 项目/工作区根目录，拒绝任意路径探查。"""
@@ -2534,7 +2593,7 @@ class HerdrService:
             sess_val = await self._resolve_pane_session_id(machine_id, pane_id, pane, runner)
             if not sess_val:
                 raise HerdrError("conflict", "当前会话尚无落盘会话 ID，已取消原位重启以避免丢失上下文")
-            cur = self._resolve_effective_settings(machine_id, pane_id, pane, runner)
+            cur = await self._resolve_effective_settings(machine_id, pane_id, pane, runner)
 
             exited = await self._stop_pane_agent_and_wait(client, pane_id)
             if not exited:
@@ -2585,7 +2644,7 @@ class HerdrService:
                     return {"ok": True, "permission": clean, "queued": True, "applied": False, "effective": "queued"}
                 raise HerdrError("model_switch_unavailable", "请等当前回复结束后再切换审批模式")
 
-            cur = self._resolve_effective_settings(machine_id, pane_id, pane, runner)
+            cur = await self._resolve_effective_settings(machine_id, pane_id, pane, runner)
             sess_val = await self._resolve_pane_session_id(machine_id, pane_id, pane, runner)
 
             if runner not in {"agy", "claude", "codex", "opencode"} or not sess_val:
