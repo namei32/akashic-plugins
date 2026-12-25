@@ -1175,6 +1175,61 @@ class HerdrService:
         await self.refresh_machine(machine_id)
         return {"ok": True, "result": res}
 
+    async def _start_agent_and_wait_ready(
+        self,
+        client: LocalHerdrClient | RemoteHerdrClient,
+        pane_id: str,
+        *,
+        agent_name: str,
+        agent_kind: str,
+        launch_args: list[str],
+    ) -> bool:
+        """启动 Agent（含 shell 就绪重试）、等待 launch_pending 落定并探测启动期阻塞审批。"""
+        start_params: dict[str, Any] = {
+            "name": agent_name,
+            "kind": agent_kind,
+            "pane_id": pane_id,
+            "timeout_ms": 45_000,
+        }
+        if launch_args:
+            start_params["args"] = launch_args
+
+        blocked_on_start = False
+        for attempt in range(4):
+            try:
+                await client.call("agent.start", start_params, timeout=50.0)
+                break
+            except HerdrError as exc:
+                if exc.code == "agent_not_ready":
+                    blocked_on_start = True
+                    break
+                if attempt < 3 and "not an available shell" in str(exc):
+                    await asyncio.sleep(0.6)
+                    continue
+                raise
+
+        if not blocked_on_start:
+            for _ in range(25):
+                raw_snap = await client.snapshot()
+                raw_agents = raw_snap.get("agents")
+                agents_raw: list[Any] = raw_agents if isinstance(raw_agents, list) else []
+                ag_rec = next((a for a in agents_raw if isinstance(a, dict) and a.get("pane_id") == pane_id), None)
+                if ag_rec and not ag_rec.get("launch_pending") and ag_rec.get("agent_status") not in (None, "", "unknown"):
+                    if ag_rec.get("agent_status") == "blocked":
+                        blocked_on_start = True
+                    break
+                await asyncio.sleep(0.5)
+            if not blocked_on_start and agent_kind == "codex":
+                await asyncio.sleep(1.5)
+            try:
+                vis = await client.call("pane.read", {"pane_id": pane_id, "source": "visible", "format": "text"}, timeout=4.0)
+                vis_text = str((vis.get("read") or {}).get("text") or "")
+                if parse_blocked_screen(vis_text):
+                    blocked_on_start = True
+            except HerdrError:
+                pass
+        return blocked_on_start
+
     async def create_session(
         self,
         *,
@@ -1251,50 +1306,13 @@ class HerdrService:
             permission=norm_permission,
             mcp_script_path=mcp_script,
         )
-        start_params: dict[str, Any] = {
-            "name": agent_name,
-            "kind": agent_kind,
-            "pane_id": pane_id,
-            "timeout_ms": 45_000,
-        }
-        if launch_args:
-            start_params["args"] = launch_args
-
-        blocked_on_start = False
-        for attempt in range(4):
-            try:
-                await client.call("agent.start", start_params, timeout=50.0)
-                break
-            except HerdrError as exc:
-                if exc.code == "agent_not_ready":
-                    blocked_on_start = True
-                    break
-                if attempt < 3 and "not an available shell" in str(exc):
-                    await asyncio.sleep(0.6)
-                    continue
-                raise
-
-        # 等待 Herdr 完成 launch_pending 并让启动期信任弹窗有机会渲染。
-        if not blocked_on_start:
-            for _ in range(25):
-                raw_snap = await client.snapshot()
-                raw_agents = raw_snap.get("agents")
-                agents_raw: list[Any] = raw_agents if isinstance(raw_agents, list) else []
-                ag_rec = next((a for a in agents_raw if isinstance(a, dict) and a.get("pane_id") == pane_id), None)
-                if ag_rec and not ag_rec.get("launch_pending") and ag_rec.get("agent_status") not in (None, "", "unknown"):
-                    if ag_rec.get("agent_status") == "blocked":
-                        blocked_on_start = True
-                    break
-                await asyncio.sleep(0.5)
-            if not blocked_on_start and agent_kind == "codex":
-                await asyncio.sleep(1.5)
-            try:
-                vis = await client.call("pane.read", {"pane_id": pane_id, "source": "visible", "format": "text"}, timeout=4.0)
-                vis_text = str((vis.get("read") or {}).get("text") or "")
-                if parse_blocked_screen(vis_text):
-                    blocked_on_start = True
-            except HerdrError:
-                pass
+        blocked_on_start = await self._start_agent_and_wait_ready(
+            client,
+            pane_id,
+            agent_name=agent_name,
+            agent_kind=agent_kind,
+            launch_args=launch_args,
+        )
 
         created = {
             "machine_id": machine_id, "workspace_id": ws_id, "pane_id": pane_id,
@@ -1550,15 +1568,20 @@ class HerdrService:
         launch_args, fork_mode = self._build_fork_args(
             runner, sess_val, model=next_model, effort=next_effort, permission=next_perm, mcp_script_path=mcp_script
         )
-        await client.call(
-            "agent.start",
-            {"name": agent_name, "kind": runner, "pane_id": new_pane_id, "args": launch_args, "timeout_ms": 45_000},
-            timeout=50.0,
+        blocked_on_start = await self._start_agent_and_wait_ready(
+            client,
+            new_pane_id,
+            agent_name=agent_name,
+            agent_kind=runner,
+            launch_args=launch_args,
         )
         handoff_draft = await self._build_handoff_draft(machine_id, pane_id) if fork_mode == "context_handoff" else ""
         if prompt.strip():
             full_prompt = f"{handoff_draft}{prompt.strip()}" if handoff_draft else prompt.strip()
-            await self.send_prompt(machine_id, new_pane_id, full_prompt, agent_name=agent_name)
+            if blocked_on_start:
+                self._queued_prompts[f"{machine_id}/{new_pane_id}"] = (full_prompt, None, agent_name)
+            else:
+                await self.send_prompt(machine_id, new_pane_id, full_prompt, agent_name=agent_name)
             handoff_draft = ""
         self._pane_settings.setdefault(f"{machine_id}/{new_pane_id}", {}).update({
             **({"model": next_model} if next_model else {}),
@@ -1582,6 +1605,7 @@ class HerdrService:
             "agent": runner,
             "agent_name": agent_name,
             "fork_mode": fork_mode,
+            "blocked_on_start": blocked_on_start,
             "source_session_id": sess_val,
             "worktree_branch": resolved_branch,
             "cwd": target_cwd,
@@ -2170,6 +2194,7 @@ class HerdrService:
         pane_id: str,
         *,
         option: int | None = None,
+        options: list[int] | None = None,
         text: str | None = None,
         cancel: bool = False,
         expected_fingerprint: str = "",
@@ -2191,23 +2216,24 @@ class HerdrService:
                     raw_fp = raw_fallback_prompt(vis_text).get("fingerprint") if vis_text.strip() else ""
                     if raw_fp != expected_fingerprint:
                         raise HerdrError("stale_prompt", "屏幕上的确认内容已变化，请刷新后再确认")
-                if cancel or option == 2:
+                fallback_opt = option if option is not None else (options[0] if options and len(options) == 1 else None)
+                if cancel or fallback_opt == 2:
                     steps: list[dict[str, Any]] = [{"keys": ["esc"]}]
-                elif option == 1:
+                elif fallback_opt == 1:
                     steps = [{"keys": ["enter"]}]
-                elif text and option is None and (self._find_pane_meta(machine_id, pane_id) or {}).get("agent_status") == "blocked":
+                elif text and fallback_opt is None and (self._find_pane_meta(machine_id, pane_id) or {}).get("agent_status") == "blocked":
                     steps = [{"text": text}, {"keys": ["enter"]}]
                 else:
                     raise HerdrError("no_prompt", "当前屏幕未检测到等待确认的选项")
             else:
                 if expected_fingerprint and prompt.get("fingerprint") != expected_fingerprint:
                     raise HerdrError("stale_prompt", "屏幕上的确认内容已变化，请刷新后再确认")
-                if option is None and text:
+                if option is None and options is None and text:
                     custom = [o["number"] for o in prompt["options"] if o.get("allows_text")]
                     if len(custom) == 1:
                         option = custom[0]
                 try:
-                    steps = build_answer_steps(prompt, option=option, text=text, cancel=cancel)
+                    steps = build_answer_steps(prompt, option=option, options=options, text=text, cancel=cancel)
                 except ValueError as exc:
                     raise HerdrError("bad_answer", str(exc)) from exc
 
