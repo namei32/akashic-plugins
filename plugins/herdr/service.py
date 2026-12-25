@@ -540,8 +540,12 @@ class HerdrService:
 
                 async def reconcile_loop() -> None:
                     wake = self._reconcile_wake.setdefault(machine_id, asyncio.Event())
+                    offline_streak = 0
                     while not stop.is_set():
                         wake.clear()
+                        online = bool(self._snapshots.get(machine_id, {}).get("online"))
+                        if online:
+                            offline_streak = 0
                         idle_interval = (
                             25.0
                             if cfg.transport != "windows_host" or getattr(client, "_subscription_ready", False)
@@ -549,11 +553,16 @@ class HerdrService:
                         )
                         if cfg.transport != "windows_host":
                             idle_interval = 30.0
-                        interval = 3.0 if self._has_active_work(machine_id) else idle_interval
-                        if self._snapshots.get(machine_id, {}).get("online"):
-                            interval = self.watches.interval(machine_id, interval)
+                        if not online and not self.watches.active(machine_id):
+                            offline_streak += 1
+                            interval = min(60.0, 15.0 * (2 ** min(offline_streak - 1, 2)))
+                        else:
+                            interval = 3.0 if self._has_active_work(machine_id) else idle_interval
+                            if online:
+                                interval = self.watches.interval(machine_id, interval)
                         try:
                             await asyncio.wait_for(wake.wait(), timeout=interval)
+                            offline_streak = 0
                         except TimeoutError:
                             await self.refresh_machine(machine_id)
 
@@ -857,6 +866,9 @@ class HerdrService:
             existing = self._clients.get(machine_id)
             if isinstance(existing, RemoteHerdrClient):
                 existing.reset_circuit()
+                if existing.machine.transport == "windows_host":
+                    asyncio.create_task(existing.wake_subscription())
+            self._wake(machine_id)
         if refresh or machine_id not in self._snapshots:
             return await self.refresh_machine(machine_id)
         return self._snapshots[machine_id]
@@ -1748,11 +1760,19 @@ class HerdrService:
 
             if runner == "codex":
                 supported_effs = match.get("efforts", []) if isinstance(match, dict) else []
-                if target_effort and (target_effort not in _EFFORT or (isinstance(supported_effs, list) and supported_effs and target_effort not in supported_effs)):
-                    raise HerdrError("bad_request", "目标模型不支持该推理强度")
+                if target_effort:
+                    if isinstance(supported_effs, list) and supported_effs:
+                        if target_effort not in supported_effs:
+                            raise HerdrError("bad_request", "目标模型不支持该推理强度")
+                    elif target_effort not in _EFFORT:
+                        raise HerdrError("bad_request", "目标模型不支持该推理强度")
                 tui_ok = False
                 actual_effort = target_effort
-                if isinstance(match, dict) and (pane.get("interactive_ready") or status in ("idle", "done")):
+                if (
+                    isinstance(match, dict)
+                    and (not target_effort or target_effort in _EFFORT)
+                    and (pane.get("interactive_ready") or status in ("idle", "done"))
+                ):
                     try:
                         actual_effort = await switch_model(client.call, pane_id, target_model, str(match["label"]), target_effort)
                         tui_ok = True

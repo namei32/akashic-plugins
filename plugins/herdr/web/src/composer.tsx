@@ -33,6 +33,7 @@ export const EFFORT_LABELS_ZH: Record<string, string> = {
   xhigh: "极高",
   max: "最高",
   ultra: "极致",
+  persistent: "持续",
 };
 
 export function effortsForRunner(runner: string, harness?: HarnessDescriptor): readonly string[] {

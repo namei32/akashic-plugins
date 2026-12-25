@@ -19,6 +19,7 @@ _EFFORT = {
     "xhigh": "Extra high",
     "max": "Max",
     "ultra": "Ultra",
+    "persistent": "Persistent",
 }
 _IDLE_PLACEHOLDER_HINTS = (
     "ask codex",
@@ -116,13 +117,26 @@ async def switch_model(call: Call, pane_id: str, model: str, label: str, effort:
         await keys("enter")
         header = f"Select Reasoning Level for {label}"
         menu = await wait_for(lambda text: header in text and "esc back" in text, "无法确认 Codex 推理强度菜单")
-        if effort in {"max", "ultra"}:
-            await select(menu, header, "More reasoning…")
-            await keys("enter")
-            header = "Advanced Reasoning"
-            menu = await wait_for(lambda text: header in text and "esc back" in text, "无法确认 Codex 高级推理菜单")
         if effort:
-            menu = await select(menu, header, _EFFORT[effort])
+            target_label = _EFFORT[effort]
+            if effort in {"max", "ultra", "persistent"} and target_label.casefold() not in menu.casefold():
+                await select(menu, header, "More reasoning…")
+                await keys("enter")
+                header = "Advanced Reasoning"
+                menu = await wait_for(lambda text: header in text and "esc back" in text, "无法确认 Codex 高级推理菜单")
+                menu = await select(menu, header, target_label)
+            else:
+                try:
+                    menu = await select(menu, header, target_label)
+                except HerdrError:
+                    if "More reasoning" in menu:
+                        await select(menu, header, "More reasoning…")
+                        await keys("enter")
+                        header = "Advanced Reasoning"
+                        menu = await wait_for(lambda text: header in text and "esc back" in text, "无法确认 Codex 高级推理菜单")
+                        menu = await select(menu, header, target_label)
+                    else:
+                        raise
         if "s session" not in menu:
             raise _fail("此 Codex 版本没有确认仅对当前会话生效的入口")
         confirmation = re.compile(rf"Model changed to {re.escape(model)}(?:\s+(\S+))?\s+for this session only", re.I)
