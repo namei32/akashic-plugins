@@ -12,6 +12,7 @@ from plugins.operations.contract import OPERATIONS_V1
 from plugins.tools.contract import TOOLS
 from plugins.ui.contract import UI
 from plugins.visuals.contract import VISUAL_RENDERER
+from plugins.watch.contract import WATCH_EVENTS
 
 from . import dashboard
 from .contract import HERDR_SERVICE
@@ -95,8 +96,13 @@ async def apply(ctx: Context) -> None:
         service.attach_design_bridge(child.require(DESIGN_BRIDGE))
         _ = await child.effect(lambda: service.detach_design_bridge, label="herdr-design-cleanup")
 
+    async def attach_watch_events(child: Context) -> None:
+        service.attach_watch_events(child.require(WATCH_EVENTS))
+        _ = await child.effect(lambda: service.detach_watch_events, label="herdr-watch-events-cleanup")
+
     _ = await ctx.inject((PROCESS_STREAMS,), attach_streams, name="herdr-host-streams")
     _ = await ctx.inject((VISUAL_RENDERER,), attach_visuals, name="herdr-visuals")
     _ = await ctx.inject((DESIGN_BRIDGE,), attach_design, name="herdr-design")
+    _ = await ctx.inject((WATCH_EVENTS,), attach_watch_events, name="herdr-watch-events")
     _ = await ctx.inject((UI, HERDR_SERVICE), register_ui, name="herdr-ui")
     _ = await ctx.inject((OPERATIONS_V1, HERDR_SERVICE), lambda child: register_operations(child, service), name="herdr-operations")
