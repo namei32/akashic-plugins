@@ -31,7 +31,6 @@ from .adapters import (
     lookup_agy_native_title,
     normalize_permission_mode,
     parse_transcript_chunk,
-    search_transcript_snippet,
 )
 from .blocked import (
     build_answer_steps,
@@ -2704,98 +2703,100 @@ class HerdrService:
             }
 
     async def search_sessions(self, query: str) -> dict[str, Any]:
-        """标题 + Transcript 尾窗正文全文搜索，返回命中片段。"""
+        """跨机器标题 + Transcript 尾窗正文全文搜索，返回命中片段（经机器桥兼容 host-bridge / SSH / Windows）。"""
         q = query.strip()
         if not q:
             return {"hits": []}
         q_low = q.lower()
-        hits: list[dict[str, Any]] = []
         snap = await self.fleet_snapshot(refresh=False)
+
+        # 按在线机器归集待检索正文窗格，并发通过各自客户端/轻桥检索。
+        machine_items: dict[str, list[dict[str, Any]]] = {}
+        rows: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any], bool]] = []
         for m in snap.get("machines", []):
             mid = str(m.get("id") or "")
-            is_local = m.get("transport") == "local"
+            online = bool(m.get("online"))
             for proj in m.get("projects", []):
                 proj_cwd = str(proj.get("cwd") or "")
                 for sess in proj.get("sessions", []):
                     pid = str(sess.get("pane_id") or "")
                     title = str(sess.get("title") or "")
-                    snippet = ""
                     title_hit = q_low in title.lower() or q_low in str(proj.get("label") or "").lower()
-                    if is_local and sess.get("agent"):
+                    rows.append((m, proj, sess, title_hit))
+                    if online and sess.get("agent") and pid:
                         agent_sess = sess.get("agent_session") if isinstance(sess.get("agent_session"), dict) else None
                         sess_cwd = str(sess.get("cwd") or proj_cwd)
-                        since_ms, excluded_ids, has_cwd_rival = self._pane_discovery_context(
-                            mid, pid, str(sess.get("agent") or ""), sess_cwd
-                        )
-                        tp = locate_local_transcript(
-                            str(sess.get("agent") or ""),
-                            str((agent_sess or {}).get("kind") or ""),
-                            str((agent_sess or {}).get("value") or ""),
-                            sess_cwd,
-                            pane_id=pid,
-                            terminal_title=str(sess.get("terminal_title") or ""),
-                            since_ms=since_ms,
-                            excluded_ids=excluded_ids,
-                            has_cwd_rival=has_cwd_rival,
-                        )
-                        if tp:
-                            snippet = search_transcript_snippet(tp, q)
-                    if title_hit or snippet:
-                        hits.append({
-                            "key": f"{mid}/{pid}",
-                            "machine_id": mid,
-                            "machine_label": str(m.get("label") or mid),
-                            "workspace_id": str(proj.get("workspace_id") or ""),
-                            "project_label": str(proj.get("label") or ""),
+                        ag = str(sess.get("agent") or "")
+                        since_ms, excluded_ids, has_cwd_rival = self._pane_discovery_context(mid, pid, ag, sess_cwd)
+                        machine_items.setdefault(mid, []).append({
                             "pane_id": pid,
-                            "title": title or str(sess.get("agent") or pid),
-                            "agent": str(sess.get("agent") or ""),
-                            "title_hit": title_hit,
-                            "snippet": snippet,
-                            "match_field": "title" if title_hit else "content",
+                            "agent": ag,
+                            "kind": str((agent_sess or {}).get("kind") or ""),
+                            "value": str((agent_sess or {}).get("value") or ""),
+                            "cwd": sess_cwd,
+                            "terminal_title": str(sess.get("terminal_title") or ""),
+                            "since_ms": since_ms,
+                            "excluded_ids": sorted(excluded_ids),
+                            "has_cwd_rival": has_cwd_rival,
                         })
+
+        async def _search_machine(mid: str, items: list[dict[str, Any]]) -> tuple[str, dict[str, str]]:
+            try:
+                client = self._client_for(mid)
+                if isinstance(client, RemoteHerdrClient) and client.is_circuit_open():
+                    return mid, {}
+                return mid, await client.search_transcripts(q, items)
+            except HerdrError:
+                return mid, {}
+
+        snippets_by_machine: dict[str, dict[str, str]] = {}
+        if machine_items:
+            results = await asyncio.gather(*(_search_machine(mid, items) for mid, items in machine_items.items()))
+            snippets_by_machine = dict(results)
+
+        hits: list[dict[str, Any]] = []
+        for m, proj, sess, title_hit in rows:
+            mid = str(m.get("id") or "")
+            pid = str(sess.get("pane_id") or "")
+            title = str(sess.get("title") or "")
+            snippet = snippets_by_machine.get(mid, {}).get(pid, "")
+            if title_hit or snippet:
+                hits.append({
+                    "key": f"{mid}/{pid}",
+                    "machine_id": mid,
+                    "machine_label": str(m.get("label") or mid),
+                    "workspace_id": str(proj.get("workspace_id") or ""),
+                    "project_label": str(proj.get("label") or ""),
+                    "pane_id": pid,
+                    "title": title or str(sess.get("agent") or pid),
+                    "agent": str(sess.get("agent") or ""),
+                    "title_hit": title_hit,
+                    "snippet": snippet,
+                    "match_field": "title" if title_hit else "content",
+                })
         return {"hits": hits}
 
     async def list_prs(self, machine_id: str, cwd: str) -> dict[str, Any]:
-        """轻量探测当前 git 仓库的开放 PR 及 CI 状态（60s 缓存）。"""
-        key = f"{machine_id}:{cwd}"
+        """轻量探测目标机器当前 git 仓库的开放 PR 及 CI 状态（经机器桥执行，60s 缓存）。"""
+        mid = machine_id.strip() or "local"
+        norm_cwd = cwd.strip()
+        if not norm_cwd:
+            return {"prs": []}
+        key = f"{mid}:{norm_cwd}"
         now = time.monotonic()
         cached = self._pr_cache.get(key)
         if cached and now - cached[0] < 60.0:
             return {"prs": cached[1]}
-        if machine_id != "local" or not cwd or not Path(cwd).is_dir():
-            return {"prs": []}
         try:
-            proc = await asyncio.create_subprocess_exec(
-                "gh", "pr", "list", "--limit", "5", "--json", "number,title,state,headRefName,url,statusCheckRollup",
-                cwd=cwd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=4.0)
-            if proc.returncode != 0:
-                self._pr_cache[key] = (now, [])
+            client = self._client_for(mid)
+            if isinstance(client, RemoteHerdrClient) and client.is_circuit_open():
                 return {"prs": []}
-            raw = json.loads(out.decode("utf-8", errors="replace"))
-            prs: list[dict[str, Any]] = []
-            for row in raw if isinstance(raw, list) else []:
-                checks = row.get("statusCheckRollup") or []
-                failing = any(str(c.get("conclusion") or "").upper() in {"FAILURE", "ERROR", "TIMED_OUT"} for c in checks if isinstance(c, dict))
-                pending = any(str(c.get("status") or "").upper() in {"IN_PROGRESS", "QUEUED", "PENDING"} for c in checks if isinstance(c, dict))
-                ci_state = "fail" if failing else ("pending" if pending else "pass")
-                prs.append({
-                    "number": row.get("number"),
-                    "title": str(row.get("title") or ""),
-                    "branch": str(row.get("headRefName") or ""),
-                    "url": str(row.get("url") or ""),
-                    "ci": ci_state,
-                    "checks": ci_state,
-                })
+            prs = await client.list_prs(norm_cwd)
             self._pr_cache[key] = (now, prs)
             return {"prs": prs}
         except Exception:
             logger.debug("PR lookup failed", exc_info=True)
-            self._pr_cache[key] = (now, [])
+            self._pr_cache[key] = (now - 45.0, [])
             return {"prs": []}
 
     async def mkdir(self, machine_id: str, parent: str, name: str) -> dict[str, Any]:

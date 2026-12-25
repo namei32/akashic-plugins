@@ -8,11 +8,12 @@ import secrets
 import shutil
 import stat
 import sys
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from .adapters import discover_commands
+from .adapters import discover_commands, locate_local_transcript, search_transcript_snippet
 from .model_catalog import PROBE_SOURCE, read_probe_output
 from .protocol import (
     MAX_LINE_BYTES,
@@ -417,6 +418,89 @@ class LocalHerdrClient:
 
     async def list_commands(self, agent: str, cwd: str = "", kind: str = "slash") -> list[dict[str, str]]:
         return await asyncio.to_thread(discover_commands, agent, cwd, kind)
+
+    async def search_transcripts(
+        self, query: str, items: list[dict[str, Any]], *, max_bytes: int = 512 * 1024
+    ) -> dict[str, str]:
+        q = query.strip()
+        if not q or not items:
+            return {}
+
+        def _scan() -> dict[str, str]:
+            deadline = time.monotonic() + 3.8
+            snippets: dict[str, str] = {}
+            cap = max(16 * 1024, min(512 * 1024, int(max_bytes)))
+            for item in items:
+                if time.monotonic() >= deadline:
+                    break
+                pid = str(item.get("pane_id") or "")
+                ag = str(item.get("agent") or "")
+                if not pid or not ag:
+                    continue
+                tp = locate_local_transcript(
+                    ag,
+                    str(item.get("kind") or ""),
+                    str(item.get("value") or ""),
+                    str(item.get("cwd") or ""),
+                    pane_id=pid,
+                    terminal_title=str(item.get("terminal_title") or ""),
+                    since_ms=float(item.get("since_ms") or 0.0),
+                    excluded_ids=set(item.get("excluded_ids") or ()),
+                    has_cwd_rival=bool(item.get("has_cwd_rival")),
+                )
+                if not tp:
+                    continue
+                hit = search_transcript_snippet(tp, q, max_bytes=cap)
+                if hit:
+                    snippets[pid] = hit
+            return snippets
+
+        return await asyncio.to_thread(_scan)
+
+    async def list_prs(self, cwd: str) -> list[dict[str, Any]]:
+        if not cwd or not Path(cwd).is_dir():
+            return []
+        gh_bin = shutil.which("gh") or str(Path.home() / ".local" / "bin" / "gh")
+        if not Path(gh_bin).is_file():
+            return []
+        env = {**os.environ, "GH_PROMPT_DISABLED": "1", "GIT_TERMINAL_PROMPT": "0"}
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                gh_bin, "pr", "list", "--limit", "5", "--json", "number,title,state,headRefName,url,statusCheckRollup",
+                cwd=cwd,
+                env=env,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                out, _ = await asyncio.wait_for(proc.communicate(), timeout=4.0)
+            finally:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+            if proc.returncode != 0:
+                return []
+            raw = json.loads(out.decode("utf-8", errors="replace"))
+        except Exception:
+            return []
+        prs: list[dict[str, Any]] = []
+        for row in raw if isinstance(raw, list) else []:
+            if not isinstance(row, dict):
+                continue
+            checks = row.get("statusCheckRollup") or []
+            failing = any(str(c.get("conclusion") or "").upper() in {"FAILURE", "ERROR", "TIMED_OUT"} for c in checks if isinstance(c, dict))
+            pending = any(str(c.get("status") or "").upper() in {"IN_PROGRESS", "QUEUED", "PENDING"} for c in checks if isinstance(c, dict))
+            ci_state = "fail" if failing else ("pending" if pending else "pass")
+            prs.append({
+                "number": row.get("number"),
+                "title": str(row.get("title") or ""),
+                "branch": str(row.get("headRefName") or ""),
+                "url": str(row.get("url") or ""),
+                "ci": ci_state,
+                "checks": ci_state,
+            })
+        return prs
 
     async def browse_workspace(self, cwd: str, rel_dir: str = "", *, show_hidden: bool = False) -> dict[str, Any]:
         return await browse_workspace_local(cwd, rel_dir, show_hidden=show_hidden)
