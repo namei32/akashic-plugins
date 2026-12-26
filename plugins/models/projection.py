@@ -3,7 +3,10 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
+from copy import copy
 from dataclasses import dataclass
 from itertools import chain
 from typing import Any, cast
@@ -50,10 +53,6 @@ from plugins.ui.contract import PartDisplayProvider, ThinkingDisplay
 
 from .blobs import ModelBlobStore, is_sha256_hex
 from .store import ModelCallReader
-
-_BLOB_THRESHOLD = 4096
-# plugins/jobs 直接读取 model.facts.reminder 确认后台任务通知，含该标记时保持内联。
-_JOB_NOTICE_MARKER = "这是后台执行结果通知，不是用户的新指令。"
 
 ContentRenderer = Callable[[ContentPart], Sequence[Mapping[str, Any]]]
 CallReader = Callable[[str], Mapping[str, Any]]
@@ -117,12 +116,9 @@ def response_facts(
     *,
     reminder: str | None = None,
     reminder_input_id: str | None = None,
-    live_context_sha256: str | None = None,
-    live_context_input_id: str | None = None,
     wire_tool_calls: Mapping[str, Mapping[str, object]] = {},
     content_refs: tuple[tuple[str, int], ...] = (),
     content_transformed: bool = False,
-    blobs: ModelBlobStore | None = None,
 ) -> ContentPart:
     """只保存调用账指针与协议重放所需事实，计费数据仍由 Model store 拥有。"""
     if response.call_record_id is None:
@@ -135,8 +131,6 @@ def response_facts(
     continuation = response.continuation
     if reminder_input_id is not None and reminder is None:
         raise ValueError("reminder Input 只能标记实际保存的 reminder")
-    if (live_context_sha256 is None) != (live_context_input_id is None):
-        raise ValueError("实时上下文摘要与 Input 身份必须同时提供")
     facts: dict[str, object] = {
         "call_record_id": response.call_record_id,
         "tool_ids": {
@@ -154,14 +148,6 @@ def response_facts(
             }
         ),
     }
-    if blobs is not None:
-        if reminder is not None and len(reminder.encode("utf-8")) > _BLOB_THRESHOLD and _JOB_NOTICE_MARKER not in reminder:
-            facts["reminder_blob"] = blobs.put(facts.pop("reminder"))
-        if facts["continuation"] is not None:
-            cont_blob = blobs.put_if_large(facts["continuation"], threshold=_BLOB_THRESHOLD)
-            if cont_blob is not None:
-                facts["continuation_blob"] = cont_blob
-                del facts["continuation"]
     if content_refs:
         facts["content_refs"] = content_refs
     if content_transformed:
@@ -174,12 +160,6 @@ def response_facts(
         assert reminder is not None
         facts["reminder_input_id"] = reminder_input_id
         facts["reminder_sha256"] = hashlib.sha256(reminder.encode("utf-8")).hexdigest()
-    if live_context_sha256 is not None:
-        assert live_context_input_id is not None
-        if not live_context_input_id or not is_sha256_hex(live_context_sha256):
-            raise ValueError("实时上下文身份无效")
-        facts["live_context_input_id"] = live_context_input_id
-        facts["live_context_sha256"] = live_context_sha256
     return ContentPart("model.facts", facts)
 
 
@@ -221,7 +201,7 @@ def check_facts(part: ContentPart) -> ContentReferences:
     new_fields = old_fields | {"wire_tool_calls", "reminder"}
     reminder_identity_fields = {"reminder_input_id", "reminder_sha256"}
     optional_fields = {
-        "content_refs", "content_transformed", "generation_rejection", "replay",
+        "content_refs", "content_transformed", "generation_rejection", "replay", "wire_content",
         "live_context_input_id", "live_context_sha256",
     }
     if normalized - optional_fields not in (old_fields, new_fields, new_fields | reminder_identity_fields):
@@ -237,6 +217,8 @@ def check_facts(part: ContentPart) -> ContentReferences:
             or not is_sha256_hex(live_digest)
         ):
             raise ValueError("实时上下文身份无效")
+    if "wire_content" in value and (not isinstance(value["wire_content"], str) or not value["wire_content"]):
+        raise ValueError("wire_content 必须是非空文本")
     if "generation_rejection" in value and value["generation_rejection"] not in ("length", "malformed_function_call"):
         raise ValueError("模型生成拒绝类型无效")
     if not isinstance(value["call_record_id"], str) or not value["call_record_id"]:
@@ -338,6 +320,7 @@ class MessageProjection:
         blobs: ModelBlobStore | None = None,
     ):
         self._model = model
+        self._blobs = blobs
         self._source = source
         self._render_content = render_content
         self._tool_name = tool_name
@@ -347,29 +330,11 @@ class MessageProjection:
         self._prepare_content = prepare_content
         self._tool_names = tool_names
         self._dynamic_content_kinds = dynamic_content_kinds
-        self._blobs = blobs
         self._last_estimate: tuple[ModelRequest, int, tuple[int, int] | None] | None = None
         self._facts: dict[str, tuple[Message, Mapping[str, Any] | None]] = {}
         self._view: _RenderView | None = None
         self._fold: _Fold | None = None
-        self._live_context_row: tuple[str, Mapping[str, Any]] | None = None
-        self._live_reminder_row: tuple[str, Mapping[str, Any]] | None = None
-
-    def _frozen_live_context(self, text: str) -> Mapping[str, Any]:
-        saved = self._live_context_row
-        if saved is not None and saved[0] == text:
-            return saved[1]
-        frozen = cast(Mapping[str, Any], freeze_json({"role": "user", "content": text}))
-        self._live_context_row = (text, frozen)
-        return frozen
-
-    def _frozen_live_reminder(self, text: str) -> Mapping[str, Any]:
-        saved = self._live_reminder_row
-        if saved is not None and saved[0] == text:
-            return saved[1]
-        frozen = cast(Mapping[str, Any], freeze_json({"role": "user", "content": text}))
-        self._live_reminder_row = (text, frozen)
-        return frozen
+        self._owner: ProjectionOwner | None = None
 
     @property
     def context_window(self) -> int | None:
@@ -403,8 +368,6 @@ class MessageProjection:
         *,
         reminder: str | None = None,
         reminder_input_id: str | None = None,
-        live_context_sha256: str | None = None,
-        live_context_input_id: str | None = None,
         actual_calls: Sequence[ToolCall | ContentPart] | None = None,
         content_refs: tuple[tuple[str, int], ...] = (),
         content_transformed: bool = False,
@@ -435,12 +398,9 @@ class MessageProjection:
             call_indices,
             reminder=reminder,
             reminder_input_id=reminder_input_id,
-            live_context_sha256=live_context_sha256,
-            live_context_input_id=live_context_input_id,
             wire_tool_calls=wire,
             content_refs=content_refs,
             content_transformed=content_transformed,
-            blobs=self._blobs,
         )
         assert response.call_record_id is not None
         receipt = self._read_call(response.call_record_id)
@@ -465,25 +425,35 @@ class MessageProjection:
         """按日志重建协议；交错输入保留，工具观察只在请求视图中与调用成组。"""
         keep = set(self._keep_input_ids)
         # 编排折叠：不可变前缀的预扫描（abandon、facts、调用账与 continuation）
-        # 只在追加尾部增量 apply；前缀身份变化或 abandon 进入尾部时整折叠重建，
+        # 只增量处理尾部；前缀身份变化或 abandon 进入尾部时整折叠重建，
         # 重建路径与原逐轮全量扫描逐行等价。参数（after_seq/keep/reminder/summary）
         # 不进折叠——它们只作用于折叠输出之上的每轮后处理。
-        inherited = self._facts
+        # 仅共享账本签发的已提交前缀。普通序列和事务内快照仍由本投影独占。
+        key = None
+        saved = None
         fold = self._fold
-        if fold is not None and not _fold_compatible(fold, messages):
+        if (self._owner is not None and type(messages) is MessageSnapshot
+                and messages.prefix_revision is not None and 0 < len(messages) <= 2048):
+            key = (messages.session_id, messages.prefix_revision, self._source, self._model.descriptor,
+                   self._tool_names, self._dynamic_content_kinds, after_seq, covered_message_ids,
+                   self._keep_input_ids if after_seq >= 0 or covered_message_ids else ())
+            if fold is None:
+                saved = self._owner.take(key)
+                if saved is not None:
+                    fold = saved.fold
+        inherited = self._facts
+        if fold is not None and _fold_compatible(fold, messages):
+            self._fold = None
+            try:
+                self._extend_fold(fold, messages, inherited, check_receipts=saved is not None)
+            except _FoldStale:
+                fold = None
+        else:
             fold = None
         if fold is None:
+            saved = None
             fold = _Fold()
             self._fold_rebuild(fold, messages, inherited)
-        else:
-            try:
-                for message in messages[fold.count:]:
-                    self._fold_apply(fold, message, inherited)
-            except _FoldStale:
-                fold = _Fold()
-                self._fold_rebuild(fold, messages, inherited)
-            else:
-                fold.prefix = messages
         self._fold = fold
         # 当前工作输入由 Turn owner 选定；摘要只替换历史，不吞掉本次要求。
         if len(keep) != len(self._keep_input_ids) or not keep <= fold.inputs:
@@ -503,28 +473,10 @@ class MessageProjection:
         continuation_summary = fold.cont_summary
         continuation_seq = fold.cont_seq
         continuation_transformed = fold.cont_transformed
-        current_reminder_sha256 = None if current_reminder_identity is None else current_reminder_identity[1]
-        live_context_sha256 = (
-            None
-            if current_context is None
-            else hashlib.sha256(current_context.encode("utf-8")).hexdigest()
-        )
-        # 实时材料不进重放事实：仅在同一 Input、同一提醒载体与相同摘要下才证明前缀未变而续接 opaque 状态；
-        # 规则增删改或进入下一轮 Input 时立即清空 continuation。
-        live_context_mismatch = (
-            (live_context_sha256 is not None or fold.cont_live_sha256 is not None)
-            and (
-                live_context_sha256 is None
-                or latest_input is None
-                or fold.cont_live_sha256 != live_context_sha256
-                or fold.cont_live_input_id != latest_input
-                or fold.cont_reminder_sha256 != current_reminder_sha256
-            )
-        )
         # 摘要明确开启新请求；原 opaque 保存在日志，只续接同一摘要后的响应。
         # 换模型、思考强度或注册表版本后 binding 不同：opaque 只属于原 binding，
         # 按当前完整消息投影开始请求，不把用户的切换变成会话故障。
-        if fresh or continuation_transformed or live_context_mismatch or summary_reference is not None and (
+        if fresh or continuation_transformed or summary_reference is not None and (
             continuation_summary != summary_reference or continuation_seq <= after_seq
         ) or continuation is not None and continuation.binding_id != self._model.descriptor.binding_id:
             continuation = None
@@ -535,12 +487,14 @@ class MessageProjection:
                 )
 
         # 2. 渲染读面只重编译变化；失败后丢弃未完成的派生状态，下次仍如实校验。
+        if saved is not None:
+            self._view = saved
         try:
             rows, content_refs, changed_content, sources = self._render_rows(
                 messages, fold, after_seq=after_seq, covered_message_ids=covered_message_ids,
                 current_reminder=current_reminder,
                 current_reminder_identity=current_reminder_identity,
-                current_context=current_context,
+                current_context=current_context, restored=saved is not None,
             )
             request = ModelRequest(
                 messages=rows, continuation=None if changed_content else continuation,
@@ -550,6 +504,8 @@ class MessageProjection:
             self._view = None
             raise
         self._facts = fold.facts
+        if key is not None and self._owner is not None and self._view is not None and not fold.has_summary:
+            self._owner.save(key, self._view)
         return request
 
     def _render_rows(
@@ -557,13 +513,14 @@ class MessageProjection:
         covered_message_ids: frozenset[str],
         current_reminder: str | None,
         current_reminder_identity: tuple[str, str] | None,
-        current_context: str | None,
+        current_context: str | None, restored: bool,
     ) -> tuple[list[Mapping[str, Any]], tuple[tuple[str, int], ...], bool, tuple[RequestSource, ...]]:
         """维护当前窗口的有序分段；日志变化编译正文，实时材料只在装配时插入。"""
         # 1. 窗口或日志前缀改变时重建同一读面，旧工具结果也重新检查可见调用。
         view = self._view
         if (view is None or view.fold is not fold or view.after_seq != after_seq
                 or view.covered_message_ids != covered_message_ids):
+            restored = False
             view = _RenderView(fold, after_seq, covered_message_ids)
             self._view = view
         tail = messages[view.count:]
@@ -578,8 +535,11 @@ class MessageProjection:
                 if caller in view.units:
                     dirty.add(caller)
         # 动态 renderer 仍按消息顺序调用；旧单元先于新增尾部，不能按 set 顺序执行。
-        changed = [view.units[key].message
-                   for key in sorted(dirty, key=lambda key: view.units[key].index)]
+        if restored:
+            changed = [unit.message for unit in view.units.values()]
+        else:
+            changed = [view.units[key].message
+                       for key in sorted(dirty, key=lambda key: view.units[key].index)]
         changed.extend(message for message in tail
                        if isinstance(message.body, (Input, Output))
                        and (message.seq > after_seq and message.message_id not in covered_message_ids
@@ -590,10 +550,16 @@ class MessageProjection:
             previous = view.units.get(message.message_id)
             if previous is None:
                 index = len(view.units)
-                reminder = view.first_reminder(message, resolve_reminder=self._resolve_reminder)
+                reminder = view.first_reminder(message)
             else:
                 index, reminder = previous.index, previous.reminder
-            unit = self._compile_unit(message, fold, transform, position=index,
+            # Check each part separately: even identical flattened blocks can claim different refs.
+            prepared = None
+            if restored and previous is not None and previous.static_parts is not None and cache_ok:
+                prepared = {i: tuple(self._render_content(part)) for i, part, _ in previous.static_parts}
+                if all(_same_json(prepared[i], saved) for i, _, saved in previous.static_parts):
+                    continue
+            unit = self._compile_unit(message, fold, transform, position=index, prepared=prepared,
                                       reminder=reminder, cache_ok=cache_ok, previous=previous)
             view.units[message.message_id] = unit
             if unit.dynamic:
@@ -647,11 +613,13 @@ class MessageProjection:
 
     def _compile_unit(
         self, message: Message, fold: _Fold, transform: ContentTransform | None, *,
+        prepared: dict[int, tuple[Mapping[str, Any], ...]] | None,
         position: int, reminder: str | None, cache_ok: bool, previous: _RenderedMessage | None,
     ) -> _RenderedMessage:
         """把一条可见消息及其工具观察编译成冻结行；不保存实时上下文。"""
         # 1. 转换器每轮由完整历史准备；首显候选在装配时与持久 seen 求差。
         changed_content = False
+        transformed_output = False
         limited_content = False
         # A whole batch shares one text budget, including parallel and multi-part results.
         batch_limit = min(50_000, self.context_window // 4) if self.context_window is not None else 50_000
@@ -660,15 +628,17 @@ class MessageProjection:
 
         def render(message: Message, index: int,
                    out_refs: list[tuple[str, int]]) -> tuple[Mapping[str, Any], ...]:
-            nonlocal changed_content
+            nonlocal changed_content, transformed_output
             assert not isinstance(message.body, Control)
             part = message.body.parts[index]
             assert isinstance(part, ContentPart)
             rendered = None if transform is None else transform(message, index)
             if rendered is not None:
                 changed_content = True
+                if isinstance(message.body, Output) and part.kind != "artifact_ref":
+                    transformed_output = True
             else:
-                blocks = tuple(self._render_content(part))
+                blocks = prepared[index] if prepared is not None else tuple(self._render_content(part))
                 complete = (
                     part.kind == "text" and len(blocks) == 1
                     and len(blocks[0]) == 2
@@ -695,7 +665,7 @@ class MessageProjection:
             return blocks
 
         def encode_arguments(arguments: Mapping[str, Any]) -> str:
-            return json.dumps(json_value(arguments), ensure_ascii=False, separators=(",", ":"))
+            return json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
 
         # 2. 现有协议配对与错误保持在唯一编译路径中。
         body = cast(Input | Output, message.body)
@@ -711,6 +681,7 @@ class MessageProjection:
         observations: list[Mapping[str, Any]] = []
         attached: list[Mapping[str, Any]] = []
         unsent: list[Mapping[str, Any]] = []
+        spans: list[tuple[int, ContentPart, int]] = []
         if reminder is not None:
             msg_rows.append({"role": "user", "content": reminder})
         # An abandon after a confirmed rejection hides this content; the ledger keeps it.
@@ -755,6 +726,7 @@ class MessageProjection:
                     attached.extend(render(message, index, msg_refs))
                 elif part.kind != "model.facts":
                     blocks.extend(render(message, index, msg_refs))
+                    spans.append((index, part, len(blocks)))
                 continue
             ref = CallRef(message.message_id, index)
             if ref in abandoned_calls:
@@ -832,6 +804,10 @@ class MessageProjection:
                 {"role": "tool", "tool_call_id": identity, "content": result_blocks}
             )
             msg_used.append(observation.message_id)
+        # 只恢复可见助手正文，不能覆盖拒绝占位、工具状态或内容转换。
+        if (model_facts is not None and "wire_content" in model_facts and not hidden
+                and message.message_id not in fold.abandoned and not transformed_output):
+            blocks = [{"type": "text", "text": model_facts["wire_content"]}]
         if blocks or calls:
             row: dict[str, Any] = {
                 "role": "user" if isinstance(body, Input) else "assistant",
@@ -844,7 +820,8 @@ class MessageProjection:
                 row["provider_metadata"] = response_metadata[message.message_id]
             # 思考内容属于产出它的模型：换模型后严格 provider 会拒收未知字段；需要该字段的 driver 自己回填空值。
             if (model_facts is not None and model_facts["thinking"] is not None and not hidden
-                    and message.message_id in fold.same_model_outputs):
+                    and _same_model(self._fold_receipt(fold, model_facts["call_record_id"])["binding"],
+                                    self._model.descriptor)):
                 row["reasoning_content"] = model_facts["thinking"]
             msg_rows.append(row)
             msg_rows.extend(observations)
@@ -859,7 +836,8 @@ class MessageProjection:
                 *attached,
             ]})
         # 提示只从本行派生，不进账本；历史重放逐字相同，所以缓存前缀稳定。放弃之后不再有断点可接。
-        if has_partial_text(body) and not hidden and message.message_id not in fold.abandoned:
+        partial = has_partial_text(body)
+        if partial and not hidden and message.message_id not in fold.abandoned:
             msg_rows.append({"role": "user", "content": [{"type": "text", "text": _PARTIAL_TEXT_HINT}]})
 
         # 3. 行在此冻结；动态 kind、外部引用与实际转换命中均保留逐轮重算。
@@ -874,11 +852,24 @@ class MessageProjection:
             prior = previous.rows
             msg_rows = [prior[i] if i < len(prior) and _same_json(row, prior[i]) else row
                         for i, row in enumerate(msg_rows)]
+        rows = cast(tuple[Mapping[str, Any], ...], freeze_json(msg_rows))
+        # Save slices of the frozen row, never mutable renderer output. Wire replay can
+        # replace the rendered blocks, so its row cannot prove what each part produced.
+        static_parts = None
+        if (not dynamic and not hidden and not partial and not call_count
+                and (model_facts is None or "wire_content" not in model_facts)
+                and not any(isinstance(part, ContentPart) and part.kind == "model.tool_rejection"
+                            for part in body.parts)):
+            content = rows[-1]["content"] if blocks else ()
+            start = 0
+            parts: list[tuple[int, ContentPart, tuple[Mapping[str, Any], ...]]] = []
+            for index, part, end in spans:
+                parts.append((index, part, content[start:end]))
+                start = end
+            static_parts = tuple(parts)
         return _RenderedMessage(
-            message, position, reminder,
-            cast(tuple[Mapping[str, Any], ...], freeze_json(msg_rows)),
-            # The fixed model and immutable batch keep a limited plain-text view cacheable.
-            tuple(msg_refs), tuple(msg_used), changed_content or limited_content, dynamic,
+            message, position, reminder, rows,
+            tuple(msg_refs), tuple(msg_used), changed_content or limited_content, dynamic, static_parts,
         )
 
     def _fold_rebuild(
@@ -915,32 +906,63 @@ class MessageProjection:
         # 调用账 owner 批量读取窄字段；插件自带 reader 保持原调用合同。
         read_call = self._read_call
         if isinstance(read_call, ModelCallReader):
-            call_ids = tuple(dict.fromkeys(value["call_record_id"] for value in fold.recorded.values()))
-            receipts = read_call.replay(call_ids, allow_missing=True)
-            fold.receipts.update((call_id, receipts.get(call_id)) for call_id in call_ids)
+            fold.receipts.update(read_call.replay(
+                tuple(value["call_record_id"] for value in fold.recorded.values())
+            ))
         for message in messages:
             self._fold_main(fold, message, inherited)
         fold.count = len(messages)
         fold.prefix = messages
 
-    def _fold_apply(
-        self,
-        fold: _Fold,
-        message: Message,
-        inherited: Mapping[str, tuple[Message, Mapping[str, Any] | None]],
+    def _extend_fold(
+        self, fold: _Fold, messages: Sequence[Message],
+        inherited: Mapping[str, tuple[Message, Mapping[str, Any] | None]], *, check_receipts: bool,
     ) -> None:
-        """把一条追加消息折进编排状态；abandon 影响已折前缀，整体失效重建。"""
-        if isinstance(message.body, Control) and message.body.action == "abandon":
-            raise _FoldStale
-        self._fold_meta(fold, message)
-        self._fold_facts(fold, message, inherited)
-        self._fold_main(fold, message, inherited)
-        fold.count += 1
+        """先收集新增调用，再在同一调用账版本上核对旧回执并读取新回执。"""
+        tail = messages[fold.count:]
+        for message in tail:
+            if isinstance(message.body, Control) and message.body.action == "abandon":
+                raise _FoldStale
+            self._fold_meta(fold, message)
+            self._fold_facts(fold, message, inherited)
+
+        # replay 只保留本次读取的记录。单查尾部会让下轮无法证明历史回执未变。
+        if check_receipts and fold.recorded:
+            if not isinstance(self._read_call, ModelCallReader):
+                raise _FoldStale
+            current = self._read_call.replay(tuple(value["call_record_id"] for value in fold.recorded.values()))
+            if any(current[key] is not value for key, value in fold.receipts.items()):
+                raise _FoldStale
+            fold.receipts.update(current)
+        for message in tail:
+            self._fold_main(fold, message, inherited)
+        fold.count = len(messages)
+        fold.prefix = messages
 
     def _fold_meta(self, fold: _Fold, message: Message) -> None:
         if isinstance(message.body, Input) and message.source == self._source:
             fold.inputs.add(message.message_id)
             fold.latest_input = message.message_id
+
+    def _resolve_fact_blobs(self, facts: Mapping[str, Any]) -> Mapping[str, Any]:
+        """只在回放旧记录时展开大字段，保持账本原文和新消息格式不变。"""
+        if "reminder_blob" not in facts and "continuation_blob" not in facts:
+            return facts
+        if self._blobs is None:
+            raise ValueError("历史模型消息需要原始 blob 目录")
+        resolved = dict(facts)
+        if "reminder_blob" in resolved:
+            reminder = self._blobs.get(resolved.pop("reminder_blob"))
+            if not isinstance(reminder, str):
+                raise ValueError("model reminder_blob 内容不是文本")
+            if "reminder_sha256" in facts and hashlib.sha256(reminder.encode("utf-8")).hexdigest() != facts["reminder_sha256"]:
+                raise ValueError("model reminder_blob 与 reminder_sha256 不一致")
+            resolved["reminder"] = reminder
+        if "continuation_blob" in resolved:
+            continuation = self._blobs.get(resolved.pop("continuation_blob"))
+            _check_continuation_object(continuation, facts.get("replay"))
+            resolved["continuation"] = continuation
+        return resolved
 
     def _fold_facts(
         self,
@@ -962,7 +984,7 @@ class MessageProjection:
             value = None
             if recorded:
                 _ = check_facts(recorded[0])
-                value = cast(Mapping[str, Any], recorded[0].value)
+                value = self._resolve_fact_blobs(cast(Mapping[str, Any], recorded[0].value))
         fold.facts[message.message_id] = (message, value)
         if value is not None:
             fold.recorded[message.message_id] = value
@@ -970,21 +992,17 @@ class MessageProjection:
                 for ref in value.get("content_refs", ()):
                     fold.content_refs.add(tuple(ref))
 
-    def _fold_receipt(self, fold: _Fold, call_id: str) -> Mapping[str, Any] | None:
-        """查询回执并保存结果，缺行由历史投影处理。"""
-        if call_id not in fold.receipts:
+    def _fold_receipt(self, fold: _Fold, call_id: str) -> Mapping[str, Any]:
+        """成功结算的回执不可变，每条记录在折叠生命周期内只读一次。"""
+        receipt = fold.receipts.get(call_id)
+        if receipt is None:
             read_call = self._read_call
             if isinstance(read_call, ModelCallReader):
-                receipt = read_call.replay((call_id,), allow_missing=True).get(call_id)
+                receipt = read_call.replay((call_id,))[call_id]
             else:
-                try:
-                    receipt = read_call(call_id)
-                except KeyError as error:
-                    if error.args != (call_id,):
-                        raise
-                    receipt = None
+                receipt = read_call(call_id)
             fold.receipts[call_id] = receipt
-        return fold.receipts[call_id]
+        return receipt
 
     def _fold_main(
         self,
@@ -995,9 +1013,6 @@ class MessageProjection:
         body = message.body
         if isinstance(body, Control) and body.action == "abandon" and message.source == self._source:
             fold.continuation = None
-            fold.cont_live_input_id = None
-            fold.cont_live_sha256 = None
-            fold.cont_reminder_sha256 = None
         if isinstance(body, ToolResult):
             # 已放弃调用的结算回执仍要配对渲染；call/result 邻接关系不能断。
             if body.call_ref in fold.results:
@@ -1008,43 +1023,30 @@ class MessageProjection:
         value = fold.recorded.get(message.message_id)
         if value is None:
             return
-        call_id = value["call_record_id"]
-        receipt = self._fold_receipt(fold, call_id)
-        replay = value.get("replay")
-        if replay is not None and receipt is not None and replay["binding_id"] != receipt["binding"]["binding_id"]:
-            raise ValueError("模型历史重放绑定与调用记录不符")
-        descriptor = self._model.descriptor
-        if receipt is not None and receipt["state"] == "success":
-            binding = receipt["binding"]
-            binding_id = binding["binding_id"]
-            same_model = _same_model(binding, descriptor)
-            metadata = receipt.get("provider_metadata")
-            if binding_id == descriptor.binding_id:
-                estimated = receipt.get("estimated_input_tokens")
-                usage = receipt.get("usage")
-                actual = None if usage is None else usage["input_tokens"]
-                if message.source == self._source and estimated is not None and actual is not None:
-                    if type(estimated) is not int or estimated <= 0 or type(actual) is not int or actual < 0:
-                        raise ValueError("模型 token 校准记录损坏")
-                    # 字符估算最多差约 3 倍（1 字符 1 token）。远超它的 usage 与请求大小无关：压缩后比例只会更离谱，
-                    # 用它校准会让每条输入都付一次摘要费。这里不看窗口，静默超窗（200 + 超窗 usage）仍能触发压缩。
-                    fold.token_calibration = None if actual > estimated * _MAX_USAGE_RATIO else (estimated, actual)
-        elif receipt is None or receipt["state"] == "started":
-            # 旧 Output 已提交时仍可读出正文和工具配对；原生续接需要可信 binding。
-            binding_id = None if replay is None else replay["binding_id"]
-            same_model = binding_id == descriptor.binding_id
-            metadata = None
-        else:
+        receipt = self._fold_receipt(fold, value["call_record_id"])
+        if receipt["state"] != "success":
             raise ValueError("已提交模型事实必须引用成功结算的真实调用")
-        if same_model:
-            fold.same_model_outputs.add(message.message_id)
-            # 原生部件（Gemini thoughtSignature）属于产出它的模型，不随重启或保存设置失效；校准仍跟实例走。
-            if (metadata is None and replay is not None and binding_id == descriptor.binding_id
-                    and not value.get("content_transformed", False)):
-                metadata = replay["provider_metadata"]
-            # Input transforms clear opaque continuation, not this new response's native parts.
-            if metadata is not None:
-                fold.response_metadata[message.message_id] = metadata
+        replay = value.get("replay")
+        if replay is not None and replay["binding_id"] != receipt["binding"]["binding_id"]:
+            raise ValueError("模型历史重放绑定与调用记录不符")
+        if receipt["binding"]["binding_id"] == self._model.descriptor.binding_id:
+            estimated = receipt.get("estimated_input_tokens")
+            usage = receipt.get("usage")
+            actual = None if usage is None else usage["input_tokens"]
+            if message.source == self._source and estimated is not None and actual is not None:
+                if type(estimated) is not int or estimated <= 0 or type(actual) is not int or actual < 0:
+                    raise ValueError("模型 token 校准记录损坏")
+                # 字符估算最多差约 3 倍（1 字符 1 token）。远超它的 usage 与请求大小无关：压缩后比例只会更离谱，
+                # 用它校准会让每条输入都付一次摘要费。这里不看窗口，静默超窗（200 + 超窗 usage）仍能触发压缩。
+                fold.token_calibration = None if actual > estimated * _MAX_USAGE_RATIO else (estimated, actual)
+        # 原生部件（Gemini thoughtSignature）属于产出它的模型，不随重启或保存设置失效；校准仍跟实例走。
+        metadata = receipt.get("provider_metadata")
+        if (metadata is None and replay is not None and replay["binding_id"] == self._model.descriptor.binding_id
+                and not value.get("content_transformed", False)):
+            metadata = replay["provider_metadata"]
+        # Input transforms clear opaque continuation, not this new response's native parts.
+        if metadata is not None and _same_model(receipt["binding"], self._model.descriptor):
+            fold.response_metadata[message.message_id] = metadata
         previous = inherited.get(message.message_id)
         if previous is None or previous[0] is not message:
             indices = {
@@ -1054,57 +1056,31 @@ class MessageProjection:
             }
             if set(value["tool_ids"]) != indices:
                 raise ValueError("模型工具 ID 不匹配实际 Output 调用位置")
-        state = self._resolve_continuation(value, replay)
+        state = value["continuation"]
         message_continuation = (
             None
-            if state is None or binding_id is None
+            if state is None
             else ModelContinuation(state["binding_id"], state["payload"])
         )
         if (
             message_continuation is not None
-            and message_continuation.binding_id != binding_id
+            and message_continuation.binding_id != receipt["binding"]["binding_id"]
         ):
             raise ValueError("continuation 不属于记录中的模型")
         if message.source == self._source and message.message_id not in fold.abandoned:
             fold.continuation = message_continuation
             fold.cont_transformed = value.get("content_transformed", False)
             fold.cont_seq = message.seq
-            fold.cont_live_input_id = cast(str | None, value.get("live_context_input_id"))
-            fold.cont_live_sha256 = cast(str | None, value.get("live_context_sha256"))
-            fold.cont_reminder_sha256 = cast(str | None, value.get("reminder_sha256"))
             summaries = [
                 part for part in body.parts
                 if isinstance(part, ContentPart) and part.kind == "context.summary"
             ]
+            fold.has_summary |= bool(summaries)
             if len(summaries) > 1:
                 raise ValueError("同一模型 Output 只能使用一份摘要")
             fold.cont_summary = (
                 self._check_summary(summaries[0]).binding_ids[0] if summaries else None
             )
-
-    def _read_blob(self, digest: str) -> Any:
-        if self._blobs is None:
-            raise ValueError("缺少 model blob 存储，无法读取外置字段")
-        return self._blobs.get(digest)
-
-    def _resolve_reminder(self, facts: Mapping[str, Any]) -> str | None:
-        if "reminder_blob" not in facts:
-            return cast(str | None, facts.get("reminder"))
-        resolved = self._read_blob(cast(str, facts["reminder_blob"]))
-        if not isinstance(resolved, str):
-            raise ValueError("model reminder_blob 内容不是文本")
-        if "reminder_sha256" in facts and hashlib.sha256(resolved.encode("utf-8")).hexdigest() != facts["reminder_sha256"]:
-            raise ValueError("model reminder_blob 与 reminder_sha256 不一致")
-        return resolved
-
-    def _resolve_continuation(
-        self, value: Mapping[str, Any], replay: Mapping[Any, Any] | None,
-    ) -> Mapping[str, Any] | None:
-        if "continuation_blob" not in value:
-            return cast(Mapping[str, Any] | None, value["continuation"])
-        resolved = self._read_blob(cast(str, value["continuation_blob"]))
-        _check_continuation_object(resolved, replay)
-        return cast(Mapping[str, Any], resolved)
 
 
 _EXTERNAL_PART_KINDS = frozenset({"artifact_ref", "reply_ref"})
@@ -1120,7 +1096,7 @@ def _same_model(binding: Mapping[str, Any], descriptor: BoundModelDescriptor) ->
 
 
 class _FoldStale(Exception):
-    """追加尾部出现 abandon：编排折叠失效，回退全量重建。"""
+    """放弃控制或调用账变化使已折叠的前缀失效。"""
 
 
 _MAX_USAGE_RATIO = 8
@@ -1130,16 +1106,16 @@ class _Fold:
     """render 编排层的不可变前缀折叠；字段即原三趟预扫描的终态。"""
 
     __slots__ = (
-        "count", "prefix", "inputs", "latest_input",
+        "count", "prefix", "has_summary", "inputs", "latest_input",
         "abandoned", "abandoned_calls", "rejected", "facts", "recorded", "results",
-        "receipts", "same_model_outputs", "response_metadata", "content_refs", "token_calibration",
+        "receipts", "response_metadata", "content_refs", "token_calibration",
         "continuation", "cont_summary", "cont_seq", "cont_transformed",
-        "cont_live_input_id", "cont_live_sha256", "cont_reminder_sha256",
     )
 
     def __init__(self) -> None:
         self.count = 0
         self.prefix: Sequence[Message] = ()
+        self.has_summary = False
         self.inputs: set[str] = set()
         self.latest_input: str | None = None
         self.abandoned: set[str] = set()
@@ -1148,8 +1124,7 @@ class _Fold:
         self.facts: dict[str, tuple[Message, Mapping[str, Any] | None]] = {}
         self.recorded: dict[str, Mapping[str, Any]] = {}
         self.results: dict[CallRef, Message] = {}
-        self.receipts: dict[str, Mapping[str, Any] | None] = {}
-        self.same_model_outputs: set[str] = set()
+        self.receipts: dict[str, Mapping[str, Any]] = {}
         self.response_metadata: dict[str, Mapping[str, Any]] = {}
         self.content_refs: set[tuple[str, int]] = set()
         self.token_calibration: tuple[int, int] | None = None
@@ -1157,9 +1132,6 @@ class _Fold:
         self.cont_summary: str | None = None
         self.cont_seq = -1
         self.cont_transformed = False
-        self.cont_live_input_id: str | None = None
-        self.cont_live_sha256: str | None = None
-        self.cont_reminder_sha256: str | None = None
 
 
 def _fold_compatible(fold: _Fold, messages: Sequence[Message]) -> bool:
@@ -1187,6 +1159,7 @@ class _RenderedMessage:
     used: tuple[str, ...]
     transformed: bool
     dynamic: bool
+    static_parts: tuple[tuple[int, ContentPart, tuple[Mapping[str, Any], ...]], ...] | None
 
 
 def _append_ephemeral_context(rows: list[Mapping[str, Any]], injected: set[int], text: str) -> None:
@@ -1246,27 +1219,14 @@ class _RenderView:
         key = self.open_reminders.get(source)
         return key if key is not None and self.units[key].reminder == reminder else None
 
-    def first_reminder(
-        self,
-        message: Message,
-        *,
-        resolve_reminder: Callable[[Mapping[str, Any]], str | None] | None = None,
-    ) -> str | None:
+    def first_reminder(self, message: Message) -> str | None:
         """按可见消息顺序登记提醒，只有首次使用它的消息需要渲染正文。"""
         facts = self.fold.recorded.get(message.message_id)
-        reminder = (
-            None
-            if facts is None
-            else (
-                resolve_reminder(facts)
-                if resolve_reminder is not None
-                else cast(str | None, facts.get("reminder"))
-            )
-        )
         # 1. 有 Input 的提醒沿用已记录的身份和摘要。
-        if facts is None or reminder is None:
+        if facts is None or facts.get("reminder") is None:
             self.open_reminders.pop(message.source, None)
             return None
+        reminder = cast(str, facts["reminder"])
         if "reminder_input_id" in facts:
             self.open_reminders.pop(message.source, None)
             identity = (cast(str, facts["reminder_input_id"]), cast(str, facts["reminder_sha256"]))
@@ -1301,15 +1261,17 @@ def _same_json(value: Any, saved: Any) -> bool:
         return True
     # 冻结行只含 JSON 值；常见标量不需要执行容器的 ABC 查询。
     saved_type = type(saved)
-    if saved_type in (str, int, float, bool, type(None)):
+    if saved_type is float:
+        return type(value) is float and value.hex() == saved.hex()
+    if saved_type in (str, int, bool, type(None)):
         return type(value) is saved_type and value == saved
     if isinstance(saved, dict):
         if not isinstance(value, dict) and not isinstance(value, Mapping):
             return False
         if len(value) != len(saved):
             return False
-        for key, item in value.items():
-            if not isinstance(key, str) or key not in saved or not _same_json(item, saved[key]):
+        for (key, item), (old_key, old_item) in zip(value.items(), saved.items(), strict=True):
+            if not isinstance(key, str) or key != old_key or not _same_json(item, old_item):
                 return False
         return True
     if isinstance(saved, tuple):
@@ -1324,13 +1286,45 @@ def _same_json(value: Any, saved: Any) -> bool:
 
 
 class ProjectionOwner:
-    """直接签发模型 owner 的投影，不建立第二份请求状态。"""
+    """每代模型服务只保留最近四个窗口，缓存不持有回合的回调或工具许可。"""
 
     def __init__(self, *, blobs: ModelBlobStore | None = None) -> None:
         self._blobs = blobs
+        self._views: OrderedDict[tuple[object, ...], _RenderView] = OrderedDict()
+        self._lock = threading.Lock()
 
-    def create(self, model: BoundChatModel, **kwargs: Any) -> MessageProjection:
-        return MessageProjection(model, **kwargs, blobs=self._blobs)
+    def create(self, model: BoundChatModel, **options: Any) -> MessageProjection:
+        projection = MessageProjection(model, **options, blobs=self._blobs)
+        projection._owner = self
+        return projection
+
+    def take(self, key: tuple[object, ...]) -> _RenderView | None:
+        with self._lock:
+            return self._views.pop(key, None)
+
+    def save(self, key: tuple[object, ...], view: _RenderView) -> None:
+        """发布独立副本；原投影仍可追加或失败，不能污染另一回合。"""
+        saved = copy(view)
+        saved.fold = copy(view.fold)
+        # 不持有会随账本不断增长的底层前缀。下轮按版本和逐条对象身份核对。
+        saved.fold.prefix = tuple(view.fold.prefix)
+        saved.fold.inputs = view.fold.inputs.copy()
+        saved.fold.facts = view.fold.facts.copy()
+        saved.fold.recorded = view.fold.recorded.copy()
+        saved.fold.results = view.fold.results.copy()
+        saved.fold.receipts = view.fold.receipts.copy()
+        saved.fold.response_metadata = view.fold.response_metadata.copy()
+        saved.fold.content_refs = view.fold.content_refs.copy()
+        # abandoned 和 abandoned_calls 只在全量重建时写入。
+        saved.units = view.units.copy()
+        saved.reminders = view.reminders.copy()
+        saved.open_reminders = view.open_reminders.copy()
+        saved.dynamic = view.dynamic.copy()
+        with self._lock:
+            self._views[key] = saved
+            self._views.move_to_end(key)
+            if len(self._views) > 4:
+                self._views.popitem(last=False)
 
 
 class MessageChecksOwner:

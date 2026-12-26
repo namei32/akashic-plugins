@@ -27,12 +27,9 @@ def default_local_machine(session: str = "default", socket_path: str = "", herdr
 class MachineRegistry:
     """管理本机与远端 SSH 机器配置；本机节点始终保留不可删除。"""
 
-    def __init__(
-        self, data_root: Path, local_defaults: MachineConfig | None = None, *, windows_host: MachineConfig | None = None
-    ) -> None:
+    def __init__(self, data_root: Path, local_defaults: MachineConfig | None = None) -> None:
         self._file = data_root / "machines.json"
         self._local_defaults = local_defaults or default_local_machine()
-        self._windows_host = windows_host
         self._machines: dict[str, MachineConfig] = {}
         self.load()
 
@@ -50,10 +47,6 @@ class MachineRegistry:
                         items[cfg.id] = cfg
             except (OSError, json.JSONDecodeError):
                 pass
-        if self._windows_host is not None:
-            if self._windows_host.id in items:
-                raise HerdrError("conflict", f"Windows 宿主 ID 已被现有机器使用：{self._windows_host.id}")
-            items[self._windows_host.id] = self._windows_host
         self._machines = items
 
     def _parse_row(self, row: Any, *, allow_privileged: bool = False) -> MachineConfig | None:
@@ -103,7 +96,7 @@ class MachineRegistry:
                 "socket_path": m.socket_path,
                 "herdr_bin": m.herdr_bin,
             }
-            for m in machines.values() if m.transport != "windows_host"
+            for m in machines.values()
         ]
         tmp = self._file.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -116,8 +109,6 @@ class MachineRegistry:
         return self._machines.get(machine_id)
 
     def upsert(self, row: dict[str, Any]) -> MachineConfig:
-        if self._windows_host is not None and str(row.get("id") or "").strip().lower() == self._windows_host.id:
-            raise HerdrError("forbidden", "Windows 宿主由服务端配置管理")
         cfg = self._parse_row(row, allow_privileged=False)
         if not cfg:
             raise HerdrError("bad_request", "机器 ID 需为小写字母/数字/短横线")
@@ -130,8 +121,6 @@ class MachineRegistry:
         return cfg
 
     def remove(self, machine_id: str) -> None:
-        if self._windows_host is not None and machine_id == self._windows_host.id:
-            raise HerdrError("forbidden", "Windows 宿主由服务端配置管理")
         if machine_id == "local":
             raise HerdrError("forbidden", "本机节点不可删除")
         if machine_id not in self._machines:

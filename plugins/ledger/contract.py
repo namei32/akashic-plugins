@@ -280,7 +280,7 @@ _PART_TOOL_CALL_FIELDS = frozenset({"kind", "binding_id", "arguments"})
 
 
 def _object(value: object, fields: AbstractSet[str]) -> dict[str, object]:
-    if not isinstance(value, dict) or value.keys() != fields:
+    if not isinstance(value, dict) or set(cast(dict[object, object], value)) != fields:
         raise ValueError(f"消息对象字段必须为 {sorted(fields)}")
     return cast(dict[str, object], value)
 
@@ -308,7 +308,6 @@ def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 
 _BODY_JSON = json.JSONDecoder(object_pairs_hook=_unique_fields)
-_TRUSTED_JSON = json.JSONDecoder().decode
 
 _CONTROL_FIELDS = frozenset({"kind", "action", "through_seq", "reason"})
 _BODY_FIELDS = {
@@ -318,7 +317,10 @@ _BODY_FIELDS = {
 }
 
 
-def _decode_body_object(raw: object) -> Body:
+def decode_body(payload: str) -> Body:
+    """在持久化边界拒绝未知结构；值域与不变量归消息构造函数。"""
+    # 共享 decoder 不持有解析状态；长会话整段恢复时避免逐条重建。
+    raw: object = _BODY_JSON.decode(payload)
     if not isinstance(raw, dict):
         raise ValueError("消息 body 必须是对象")
     data = cast(dict[str, object], raw)
@@ -355,17 +357,6 @@ def _decode_body_object(raw: object) -> Body:
     if row["outcome"] == "unknown":
         object.__setattr__(result, "_legacy_unknown", True)
     return result
-
-
-def decode_body(payload: str) -> Body:
-    """在持久化边界拒绝未知结构与重复键；值域与不变量归消息构造函数。"""
-    # 共享 decoder 不持有解析状态；长会话整段恢复时避免逐条重建。
-    return _decode_body_object(_BODY_JSON.decode(payload))
-
-
-def decode_trusted_body(payload: str) -> Body:
-    """解码由 Ledger 以 sort_keys 编码落盘的正文，省去嵌套对象的逐键 Python 回调。"""
-    return _decode_body_object(_TRUSTED_JSON(payload))
 
 
 _ATTACHMENT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$")
@@ -952,6 +943,10 @@ class OwnerStore(Protocol):
     def check_access(self, *capabilities: MessageReader | MessageWriter) -> None: ...
 
     def read(self, key: str) -> OwnerRecord | None: ...
+
+    async def read_committed_async(self, key: str) -> OwnerRecord | None:
+        """读取最新已提交记录，独立于调用者固定的快照；遇忙时在线程中等待。"""
+        ...
 
     def list(self) -> tuple[tuple[str, OwnerRecord], ...]: ...
 

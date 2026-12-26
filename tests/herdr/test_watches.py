@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from plugins.herdr.blocked import detect_missed_blocker, is_startup_waiting_screen
 from plugins.herdr.client import LocalHerdrClient
 from plugins.herdr.protocol import (
     MachineConfig,
@@ -83,7 +84,7 @@ async def test_serial_refresh_and_ui_isolation(tmp_path: Path) -> None:
     svc = HerdrService(tmp_path)
     bind(svc)
     w = svc.watches.start("s", pane(snapshot()), settle_seconds=0)
-    client = Mock(machine=svc.registry.get("local"))
+    client = Mock(machine=svc.registry.get("local"), call=AsyncMock(return_value={"read": {"text": ""}}))
     svc._clients["local"] = client
     gate = asyncio.Event()
     calls = 0
@@ -115,7 +116,7 @@ async def test_serial_refresh_and_ui_isolation(tmp_path: Path) -> None:
 async def test_reconcile_wakes_and_rechecks_timer(tmp_path: Path) -> None:
     svc = HerdrService(tmp_path)
     jobs = bind(svc)
-    client = Mock(machine=svc.registry.get("local"))
+    client = Mock(machine=svc.registry.get("local"), call=AsyncMock(return_value={"read": {"text": ""}}))
     svc._clients["local"] = client
     client.snapshot = AsyncMock(side_effect=[raw(), raw("done", 4), raw("idle", 4)])
     ready = asyncio.Event()
@@ -278,7 +279,7 @@ async def test_downgrade_recovery_and_bridge(tmp_path: Path, monkeypatch: pytest
 async def test_old_snapshot_cannot_fail_new_watch(tmp_path: Path) -> None:
     svc = HerdrService(tmp_path)
     jobs = bind(svc)
-    client = Mock(machine=svc.registry.get("local"))
+    client = Mock(machine=svc.registry.get("local"), call=AsyncMock(return_value={"read": {"text": ""}}))
     svc._clients["local"] = client
     gate = asyncio.Event()
 
@@ -316,3 +317,189 @@ async def test_rebind_preserves_one_watch_and_bounds_history(tmp_path: Path) -> 
         manager.start("s", pane(snapshot()))
     states = [w["state"] for w in json.loads(manager.path.read_text())]
     assert states.count("cancelled") == 50 and states.count("settled") == states.count("watching") == 1
+
+
+CODEX_TRUST_WRAPPED = """
+  Folder access
+  /home/huashen/coding/huayue-bench
+
+  Trust this folder? Codex can read, edit, and run
+  files here, subject to your permission settings.
+  Folder settings can run code automatically, even
+  without a model request. Continue only if you
+  trust these files. Your trust decision will be
+  saved.
+
+› 1. Trust and continue
+  2. Back to Agent Command Center
+
+  enter continue · esc back · ^c quit
+"""
+
+CODEX_STARTUP_WAIT = """
+  >_ OpenAI Codex (v0.177.3)
+     /home/huashen/coding/huayue-bench
+
+› Reply with OK only
+
+  Waiting for startup  · esc cancel
+"""
+
+CODEX_IDLE_COMPOSER = """
+  Here is a summary:
+  1. First item
+  2. Second item
+
+› Ask Codex to do anything
+
+  ? for shortcuts
+"""
+
+
+def test_detect_missed_blocker_and_startup_wait() -> None:
+    prompt = detect_missed_blocker(CODEX_TRUST_WRAPPED, allow_generic=False)
+    assert prompt is not None
+    assert "Trust this folder?" in prompt["question"]
+    assert prompt["options"][0]["label"] == "Trust and continue"
+    assert prompt["fingerprint"]
+
+    legacy_agy = """
+  Do you trust the contents of this project?
+  › 1. Yes, I trust this folder
+    2. No, exit
+  ↑/↓ Navigate · enter Confirm
+"""
+    assert detect_missed_blocker(legacy_agy, allow_generic=False) is not None
+    assert not is_startup_waiting_screen(CODEX_TRUST_WRAPPED)
+    assert is_startup_waiting_screen(CODEX_STARTUP_WAIT)
+    assert detect_missed_blocker(CODEX_STARTUP_WAIT, allow_generic=True) is None
+    assert detect_missed_blocker(CODEX_IDLE_COMPOSER, allow_generic=True) is None
+    assert detect_missed_blocker(CODEX_IDLE_COMPOSER, allow_generic=False) is None
+
+    # Generic unknown startup dialog is caught before work starts, ignored after work starts.
+    unknown_dialog = """
+  Enable experimental mode?
+  › 1. Yes
+    2. No
+  enter continue · esc cancel
+"""
+    assert detect_missed_blocker(unknown_dialog, allow_generic=True) is not None
+    assert detect_missed_blocker(unknown_dialog, allow_generic=False) is None
+
+
+@pytest.mark.asyncio
+async def test_refresh_wakes_on_wrapped_trust_dialog_and_waits_on_startup(tmp_path: Path) -> None:
+    svc = HerdrService(tmp_path)
+    jobs = bind(svc)
+    client = Mock(machine=svc.registry.get("local"))
+    svc._clients["local"] = client
+
+    # 1. Herdr still reports idle/seq=3 while Codex renders wrapped Folder access prompt.
+    w = svc.watches.start("s", pane(snapshot("idle", 3)), settle_seconds=0)
+    assert w is not None
+    client.snapshot = AsyncMock(return_value=raw("idle", 3))
+    client.call = AsyncMock(return_value={"read": {"text": CODEX_TRUST_WRAPPED}})
+    await svc.refresh_machine("local")
+    outcome = await asyncio.wait_for(jobs[0].settled(), 1)
+    assert outcome and outcome.status == "completed"
+    assert outcome.detail.startswith("waiting_for_input:")
+    assert "Trust this folder?" in outcome.detail
+    assert pane(svc._snapshots["local"])["agent_status"] == "blocked"
+
+    # 2. After answering, Waiting for startup prevents false early completion on idle baseline_status="blocked".
+    w2 = svc.watches.start("s", pane(svc._snapshots["local"]), settle_seconds=0, answering=True)
+    assert w2 is not None and w2.answering
+    client.call = AsyncMock(return_value={"read": {"text": CODEX_STARTUP_WAIT}})
+    await svc.refresh_machine("local")
+    assert w2.state == "watching" and w2.pending_since_ms is None
+
+    # 3. Once working, refresh does not call pane.read.
+    client.call.reset_mock()
+    client.snapshot = AsyncMock(return_value=raw("working", 4))
+    await svc.refresh_machine("local")
+    assert w2.seen_working and w2.seen_seq_advance
+    client.call.assert_not_awaited()
+
+    # 4. Normal completion still wakes once done.
+    client.snapshot = AsyncMock(return_value=raw("done", 5))
+    client.call = AsyncMock(return_value={"read": {"text": CODEX_IDLE_COMPOSER}})
+    await svc.refresh_machine("local")
+    outcome2 = await asyncio.wait_for(jobs[1].settled(), 1)
+    assert outcome2 and outcome2.status == "completed" and "waiting_for_input" not in outcome2.detail
+
+
+@pytest.mark.asyncio
+async def test_agy_question_beats_done_and_title_alone_is_not_enough(tmp_path: Path) -> None:
+    svc = HerdrService(tmp_path)
+    jobs = bind(svc)
+    current = raw("done", 6)
+    current["panes"][0].update(agent="agy", terminal_title="⚑ 1 needs you · Antigravity CLI")
+    question = "Question 1/1: Choose a color?\n> 1. Red\n  2. Blue\n↑/↓ Navigate · enter Select · esc Skip"
+    client = Mock(machine=svc.registry.get("local"))
+    client.snapshot = AsyncMock(return_value=current)
+    client.foreground_profile = AsyncMock(return_value={})
+    client.call = AsyncMock(return_value={"read": {"text": question}})
+    svc._clients["local"] = client
+    # 1. 不需要预先监听。用户打开对话时也要能看到待答问题。
+    assert pane(await svc.refresh_machine("local"))["agent_status"] == "blocked"
+    client.call.return_value = {"read": {"text": "Done.\n──────\n>\n──────\n? for shortcuts"}}
+    assert pane(await svc.refresh_machine("local"))["agent_status"] == "done"
+    current["panes"][0]["terminal_title"] = "A regular chat"
+    client.call.reset_mock()
+    await svc.refresh_machine("local")
+    client.call.assert_not_awaited()
+
+    # 2. 即使标题缺失，已经在等本轮工作的会话也应收到需要输入的通知。
+    assert svc.watches.start("s", {**pane(snapshot("working", 5)), "agent": "agy"}, settle_seconds=0)
+    client.call.return_value = {"read": {"text": question}}
+    assert pane(await svc.refresh_machine("local"))["agent_status"] == "blocked"
+    result = await asyncio.wait_for(jobs[0].settled(), 1)
+    assert result and result.detail.startswith("waiting_for_input: Question 1/1: Choose a color?")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["blocked", "done"])
+async def test_next_question_without_an_agent_transition(tmp_path: Path, status: str) -> None:
+    svc = HerdrService(tmp_path)
+    jobs = bind(svc)
+    current = raw(status, 30)
+    current["panes"][0].update(agent="agy", terminal_title="⚑ 1 needs you")
+    first = "Question 1/2: Which season?\n> 1. [ ] Spring\n  2. [ ] Winter\n↑/↓ Navigate · enter Select"
+    second = "Question 2/2: Which time?\n> 1. Day\n  2. Night\n↑/↓ Navigate · enter Submit All"
+    client = Mock(machine=svc.registry.get("local"), snapshot=AsyncMock(return_value=current))
+    client.foreground_profile = AsyncMock(return_value={})
+    client.call = AsyncMock(return_value={"read": {"text": first}})
+    svc._clients["local"] = client
+    w = svc.watches.start("s", pane(await svc.refresh_machine("local")), answering=True)
+    assert w
+    client.call.return_value = {"read": {"text": first.replace("[ ] Spring", "[x] Spring")}}
+    await svc.refresh_machine("local")
+    assert w.state == "watching"
+    client.call.return_value = {"read": {"text": second}}
+    await svc.refresh_machine("local")
+    result = await asyncio.wait_for(jobs[0].settled(), 1)
+    assert result and "waiting_for_input: Question 2/2: Which time?" in result.detail
+
+
+@pytest.mark.asyncio
+async def test_write_in_seq_change_is_still_the_same_agy_question(tmp_path: Path) -> None:
+    svc = HerdrService(tmp_path)
+    jobs = bind(svc)
+    current = raw("blocked", 57)
+    current["panes"][0].update(agent="agy", terminal_title="⚑ 1 needs you")
+    options = "Question 1/1: Which fruit?\n  1. Pear\n  2. Banana\n> 3. Write-in...\n"
+    client = Mock(machine=svc.registry.get("local"), snapshot=AsyncMock(return_value=current))
+    client.foreground_profile = AsyncMock(return_value={})
+    client.call = AsyncMock(return_value={"read": {"text": options + "↑/↓ Navigate · enter Write-in · esc Skip"}})
+    svc._clients["local"] = client
+    w = svc.watches.start("s", pane(await svc.refresh_machine("local")), answering=True, settle_seconds=0)
+    assert w
+    current["panes"][0]["agent_status"] = "done"
+    current["agents"][0]["state_change_seq"] = 58
+    client.call.return_value = {"read": {"text": options + "\n  Your answer:\n  Mango\n\n  enter Submit · esc Back"}}
+    assert pane(await svc.refresh_machine("local"))["agent_status"] == "blocked"
+    assert w.state == "watching"
+    client.call.return_value = {"read": {"text": "Mango\n──────\n>\n──────\n? for shortcuts"}}
+    _ = await svc.refresh_machine("local")
+    result = await asyncio.wait_for(jobs[0].settled(), 1)
+    assert result and result.detail == "agy · done"

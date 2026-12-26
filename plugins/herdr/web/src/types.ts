@@ -47,11 +47,14 @@ export interface RailActionLike {
   readonly onActivate: () => void;
 }
 
+export type CodexSpeed = "default" | "fast" | "ultrafast";
+
 export interface HarnessModelOption {
   readonly id: string;
   readonly label: string;
   readonly note: string;
   readonly efforts?: readonly string[];
+  readonly speeds?: readonly CodexSpeed[];
   readonly default_effort?: string;
   readonly context_window?: number;
   readonly vision?: boolean;
@@ -99,9 +102,9 @@ export interface HerdrSessionMeta {
   readonly exited: boolean;
   readonly model?: string;
   readonly effort?: string;
+  readonly speed?: CodexSpeed;
   readonly pinned?: boolean;
   readonly muted?: boolean;
-  readonly unread_done?: boolean;
   readonly archived?: boolean;
   readonly sleeping?: boolean;
   readonly last_active_ms?: number;
@@ -116,18 +119,13 @@ export interface HerdrProjectMeta {
   readonly cwd: string;
   readonly branch: string;
   readonly active: boolean;
-  readonly is_worktree?: boolean;
-  readonly parent_workspace_id?: string;
-  readonly repo_root?: string;
-  readonly repo_name?: string;
-  readonly worktree_path?: string;
   readonly sessions: readonly HerdrSessionMeta[];
 }
 
 export interface HerdrMachineMeta {
   readonly id: string;
   readonly label: string;
-  readonly transport: "local" | "ssh" | "windows_host";
+  readonly transport: "local" | "ssh";
   readonly ssh_target: string;
   readonly session: string;
   readonly online: boolean;
@@ -140,7 +138,6 @@ export interface FleetSnapshot {
   readonly harnesses: readonly HarnessDescriptor[];
   readonly blocked_count: number;
   readonly working_count: number;
-  readonly done_count?: number;
   readonly archived_count?: number;
   readonly recent_dirs?: Record<string, readonly string[]>;
   readonly worktree_prefs?: Record<string, { enabled?: boolean; branch?: string }>;
@@ -181,6 +178,7 @@ export interface ToolDesignPayload {
 export interface HerdrCapabilities {
   readonly visuals: boolean;
   readonly design: boolean;
+  readonly codex_speed_switch?: boolean;
 }
 
 export interface HerdrVisualDocument {
@@ -229,7 +227,7 @@ export interface ApprovalOption {
 }
 
 export interface BlockedApproval {
-  readonly kind: "choice" | "checkbox" | "raw";
+  readonly kind: "choice" | "checkbox" | "choices" | "confirm" | "agy_approval" | "raw";
   readonly question: string;
   readonly context: string;
   readonly options: readonly ApprovalOption[];
@@ -245,6 +243,7 @@ export interface SessionSettings {
   readonly model?: string;
   readonly model_label?: string;
   readonly effort?: string;
+  readonly speed?: CodexSpeed;
   readonly cwd?: string;
   readonly git_branch?: string;
   readonly permission?: string;

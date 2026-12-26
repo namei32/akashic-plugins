@@ -4,7 +4,7 @@ from __future__ import annotations
 from contextlib import AbstractAsyncContextManager
 from typing import Protocol, Literal
 from agent.plugin_composition import ServiceKey
-from plugins.context.contract import EMBEDDING_MEMORY_PLUGIN as EMBEDDING_MEMORY_PLUGIN
+from plugins.akasha.contract import EMBEDDING_MEMORY_PLUGIN as EMBEDDING_MEMORY_PLUGIN
 from .api import Browse, Correction, Merge, Similar, SourceRetraction
 
 

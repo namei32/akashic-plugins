@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import plugins.models.contract as _models_contract
 from plugins.models.contract import stream_text
 
 from core.common.diagnostic_log import log_timing
@@ -13,17 +14,21 @@ import asyncio
 import json
 import zlib
 import math
+import os
 import re
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+import ssl
+from functools import lru_cache
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, cast
 from urllib.parse import urlsplit
 
 import httpx
+from httpx._decoders import LineDecoder
 
 from core.net.http import HttpClient, StreamProgress, finish_response
 
-from core.common.frozen_json import freeze_json
+from core.common.frozen_json import freeze_json, frozen_memo
 
 from plugins.models.contract import (
     EmbeddingResult,
@@ -73,6 +78,21 @@ from plugins.models.contract import (
 
 from .plan_quota import read_plan_quota
 
+
+def _legacy_tool_chars(tool: Mapping[str, Any]) -> int:
+    return frozen_memo(tool, "models.tool_chars", lambda: len(
+        json.dumps(tool, ensure_ascii=False, separators=(",", ":"), default=dict)
+    ))
+
+
+def _legacy_tools_chars(tools: Sequence[Mapping[str, Any]]) -> int:
+    return 2 + max(0, len(tools) - 1) + sum(_legacy_tool_chars(tool) for tool in tools)
+
+
+# 原地升级时，驱动可先重载，模型合同要等进程重启才更新。
+tools_chars = getattr(_models_contract, "tools_chars", _legacy_tools_chars)
+
+
 _THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 
 
@@ -102,14 +122,6 @@ class _ModelConfig:
     embedding_batch_size: int
 
 
-@dataclass(frozen=True, slots=True)
-class _ChatRow:
-    source: Mapping[str, Any]
-    fill_reasoning: bool
-    encoded: bytes
-    images: tuple[bytes, ...]
-
-
 class _BoundChat:
     def __init__(
         self,
@@ -124,12 +136,6 @@ class _BoundChat:
         self._descriptor = descriptor
         self._config = config
         self._http = http
-        self._message_sizes: dict[int, tuple[Mapping[str, Any], int, int]] = {}
-        self._message_size_totals: tuple[tuple[int, ...], int, int] | None = None
-        self._tool_size: tuple[object, int] | None = None
-        # 原冻结行只编译一次；图片发射位置仍由本轮工具配对决定。
-        self._chat_rows: dict[int, _ChatRow] = {}
-        self._tools_json: tuple[object, bytes] | None = None
 
     @property
     def max_tool_schemas(self) -> int | None:
@@ -199,16 +205,11 @@ class _BoundChat:
             index = 0
 
         # 2. 缓存只拥有单行变换；跨行配对状态每次从当前窗口重建。
-        cache: dict[int, _ChatRow] = {}
         images: list[bytes] = []
         pending_calls: set[str] = set()
         for row in messages[index:]:
-            identity = id(row)
-            entry = self._chat_rows.get(identity)
-            if entry is None or entry.source is not row or entry.fill_reasoning != fill_reasoning:
-                entry = _compile_chat_row(row, fill_reasoning)
-            cache[identity] = entry
-            images.extend(entry.images)
+            encoded, pictures = _compile_chat_row(row, fill_reasoning)
+            images.extend(pictures)
             role = str(row.get("role") or "")
             if role == "assistant" and row.get("tool_calls"):
                 if images and pending_calls:
@@ -216,22 +217,16 @@ class _BoundChat:
                 pending_calls = {call["id"] for call in row["tool_calls"]}
             elif role == "tool":
                 pending_calls.discard(row["tool_call_id"])
-            parts.append(entry.encoded)
+            parts.append(encoded)
             if images and not pending_calls:
                 parts.append(b'{"role":"user","content":[' + b",".join(images) + b"]}")
                 images = []
         if images:
             raise InvalidRequestError("图片所在工具请求缺少结果，不能重排为有效历史").exception()
-        self._chat_rows = cache
         return b"[" + b",".join(parts) + b"]"
 
     def _encode_tools(self, tools: Sequence[Mapping[str, Any]]) -> bytes:
-        saved = self._tools_json
-        if saved is not None and saved[0] is tools:
-            return saved[1]
-        encoded = _json_dumps_bytes(tools)
-        self._tools_json = (tools, encoded)
-        return encoded
+        return b"[" + b",".join(_json_dumps_bytes(tool) for tool in tools) + b"]"
 
     def estimate_context_tokens(
         self,
@@ -239,13 +234,7 @@ class _BoundChat:
         tools: Sequence[Mapping[str, Any]] = (),
     ) -> int:
         """固定 schema 只编码一次；消息仍按原公式合计后取整。"""
-        frozen_tools = freeze_json(tools)
-        saved = self._tool_size
-        if saved is not None and saved[0] is frozen_tools:
-            chars = saved[1]
-        else:
-            chars = len(json.dumps(frozen_tools, ensure_ascii=False, separators=(",", ":"), default=dict))
-            self._tool_size = (frozen_tools, chars)
+        chars = tools_chars(cast(Sequence[Mapping[str, Any]], freeze_json(tools)))
         return max(1, chars // 3 + self.estimate_appended_message_tokens(messages))
 
     def estimate_appended_message_tokens(
@@ -253,36 +242,11 @@ class _BoundChat:
         messages: Sequence[Mapping[str, Any]],
     ) -> int:
         """仅复用同一个深冻结消息的长度；动态内容和普通可变输入重新计算。"""
-        previous = self._message_sizes
-        frozen_rows: list[Mapping[str, Any]] = []
-        frozen_ids: list[int] = []
+        text_chars = image_tokens = 0
         for message in messages:
-            frozen = cast(Mapping[str, Any], freeze_json(message))
-            frozen_rows.append(frozen)
-            frozen_ids.append(id(frozen))
-        sizes: dict[int, tuple[Mapping[str, Any], int, int]] = {}
-        for frozen, identity in zip(frozen_rows, frozen_ids, strict=False):
-            saved = previous.get(identity)
-            if saved is None or saved[0] is not frozen:
-                chars, images = message_size(frozen)
-                saved = (frozen, chars, images)
-            sizes[identity] = saved
-        # 窗口只追加时合计只算尾部；前缀身份逐位一致才能沿用旧合计。
-        text_chars = image_tokens = start = 0
-        totals = self._message_size_totals
-        if totals is not None:
-            old_ids, text_chars, image_tokens = totals
-            if len(old_ids) <= len(frozen_ids) and old_ids == tuple(frozen_ids[:len(old_ids)]):
-                start = len(old_ids)
-            else:
-                text_chars = image_tokens = 0
-        for identity in frozen_ids[start:]:
-            saved = sizes[identity]
-            text_chars += saved[1]
-            image_tokens += saved[2]
-        # 只保留本次输入，切窗或结束 scope 后不保留被排除的历史。
-        self._message_sizes = sizes
-        self._message_size_totals = (tuple(frozen_ids), text_chars, image_tokens)
+            chars, images = message_size(cast(Mapping[str, Any], freeze_json(message)))
+            text_chars += chars
+            image_tokens += images
         return max(1, text_chars // 3 + image_tokens) if messages else 0
 
 
@@ -600,9 +564,9 @@ def _model_config(config: Mapping[str, Any]) -> _ModelConfig:
 
 def _json_dumps_bytes(value: object) -> bytes:
     """与 httpx encode_json 相同的字节格式，供请求体增量拼装复用。"""
-    return json.dumps(
+    return frozen_memo(value, "openai_compatible.wire_json", lambda: json.dumps(
         value, ensure_ascii=False, separators=(",", ":"), allow_nan=False
-    ).encode("utf-8")
+    ).encode("utf-8"))
 
 
 def _chat_body(
@@ -849,47 +813,101 @@ async def _consume_stream(
     legacy_candidate: str | None = None
     progress = StreamProgress(progress_timeout)
     body = NonStreamBody()
+    decode = json.JSONDecoder().raw_decode
+    texts = response.aiter_text()
+    parts: list[str] = []
+    phase = ""
+    needs_flush = False
+
+    async def flush(*, final: bool = False) -> None:
+        """在下一次网络等待前交付已解析片段，保留实际增量数。"""
+        nonlocal needs_flush
+        if parts:
+            value = {phase: "".join(parts)}
+            if len(parts) > 1:
+                value["output_deltas"] = str(len(parts))
+            parts.clear()
+            needs_flush = not final
+            if final:
+                value["flush"] = "1"
+            await _emit_delta(on_delta, value)
+        elif final and needs_flush:
+            needs_flush = False
+            await _emit_delta(on_delta, {"flush": "1"})
+
+    async def emit(key: str, piece: str) -> None:
+        """首字立即计时，后续仅合并同一读缓冲区内的同类片段。"""
+        nonlocal phase, needs_flush
+        if phase != key:
+            if parts:
+                await flush()
+            phase = key
+            needs_flush = False
+            await _emit_delta(on_delta, {key: piece})
+        else:
+            parts.append(piece)
+
+    async def lines() -> AsyncIterator[str]:
+        """沿用 httpx 的跨包分行规则，只让上游读取占用进展预算。"""
+        decoder = LineDecoder()
+        async for text in progress.read(texts):
+            for line in decoder.decode(text):
+                if line:
+                    yield line
+            if parts:
+                await flush()
+        for line in decoder.flush():
+            yield line
+
     try:
-        lines = response.aiter_lines()
-        async for line in progress.read(lines):
-            if not line.startswith("data:"):
+        async for line in lines():
+            if line.startswith("data: "):
+                data = line[6:].strip()
+            elif line.startswith("data:"):
+                data = line[5:].strip()
+            else:
                 if body.feed(line):
                     break
                 continue
             body.frame()
-            data = line[5:].strip()
             if not data:
                 continue
             if data == "[DONE]":
                 completed = True
-                await finish_response(lines)
+                await flush(final=True)
+                await finish_response(texts)
                 break
             try:
-                chunk = json.loads(data)
+                # 已去除首尾空白，直接读一个 JSON 值。仍拒绝同一帧中的尾随内容。
+                chunk, end = decode(data)
+                if end != len(data):
+                    raise json.JSONDecodeError("Extra data", data, end)
             except json.JSONDecodeError as error:
                 raise TransportError("stream contains invalid JSON").exception() from error
             if not isinstance(chunk, dict):
                 raise TransportError("stream chunk must be an object").exception()
             check_chat_response_error(chunk, secret=secret)
             raw_usage = chunk.get("usage")
-            if isinstance(raw_usage, Mapping):
+            if isinstance(raw_usage, dict):
                 usage = _usage(raw_usage)
             choices = chunk.get("choices")
             if not isinstance(choices, list) or not choices:
                 continue
             choice = choices[0]
-            if not isinstance(choice, Mapping):
+            if not isinstance(choice, dict):
                 raise TransportError("stream choice must be an object").exception()
             raw_finish = choice.get("finish_reason")
             if raw_finish is not None:
                 finish_reason = str(raw_finish)
             delta = choice.get("delta")
-            if not isinstance(delta, Mapping):
+            if not isinstance(delta, dict):
                 continue
             raw_calls = delta.get("tool_calls")
             if isinstance(raw_calls, list) and raw_calls:
                 response_delta_seen = True
-                tool_seen = True
+                if not tool_seen:
+                    await flush(final=True)
+                    tool_seen = True
                 if _merge_tool_deltas(calls, raw_calls):
                     progress.advance()
             reasoning = delta.get("reasoning_content")
@@ -901,32 +919,31 @@ async def _consume_stream(
                 if not native_reasoning_seen:
                     native_reasoning_seen = True
                     held_content = legacy_candidate or pending_content
-                    if held_content and not tool_seen:
-                        await _emit_delta(
-                            on_delta,
-                            {"content_delta": held_content},
-                        )
+                    if held_content and not tool_seen and on_delta is not None:
+                        await emit("content_delta", held_content)
                     pending_content = ""
                     legacy_candidate = None
                 thinking.append(reasoning)
-                if not tool_seen:
-                    await _emit_delta(on_delta, {"thinking_delta": reasoning})
+                if not tool_seen and on_delta is not None:
+                    await emit("thinking_delta", reasoning)
             piece = delta.get("content")
             if isinstance(piece, str) and piece:
                 progress.advance()
                 response_delta_seen = True
                 content.append(piece)
-                if native_reasoning_seen:
-                    if not tool_seen:
-                        await _emit_delta(on_delta, {"content_delta": piece})
+                if tool_seen or on_delta is None:
+                    continue
+                if native_reasoning_seen or (not pending_content and legacy_candidate is None and "<" not in piece):
+                    await emit("content_delta", piece)
                 elif legacy_candidate is not None:
                     legacy_candidate += piece
                 else:
                     ready, pending_content, legacy_candidate = (
                         _hold_legacy_thinking_candidate(pending_content + piece)
                     )
-                    if ready and not tool_seen:
-                        await _emit_delta(on_delta, {"content_delta": ready})
+                    if ready:
+                        await emit("content_delta", ready)
+        await flush(final=True)
     except asyncio.CancelledError as error:
         if response_delta_seen:
             setattr(error, "response_delta_seen", True)
@@ -937,6 +954,13 @@ async def _consume_stream(
         failure = ModelTimeoutError(f"模型流超过 {progress_timeout:g} 秒没有有效进展").exception()
         raise _StreamReadError(failure, response_delta_seen=response_delta_seen) from error
     except Exception as error:
+        try:
+            if parts:
+                await flush(final=True)
+        except asyncio.CancelledError as cancelled:
+            if response_delta_seen:
+                setattr(cancelled, "response_delta_seen", True)
+            raise
         raise _StreamReadError(
             error, response_delta_seen=response_delta_seen
         ) from error
@@ -961,11 +985,13 @@ async def _consume_stream(
                 finish_reason,
             )
             if candidate_thinking:
-                await _emit_delta(on_delta, {"thinking_delta": candidate_thinking})
-            if candidate_content:
-                await _emit_delta(on_delta, {"content_delta": candidate_content})
-        elif pending_content:
-            await _emit_delta(on_delta, {"content_delta": pending_content})
+                await emit("thinking_delta", candidate_thinking)
+        else:
+            candidate_content = pending_content
+        if candidate_content:
+            # 旧标签可能在流结束后才确定是正文，同阶段的尾段也要同步发布。
+            await emit("content_delta", candidate_content)
+            await flush(final=True)
     return LLMResponse(
         # 半截工具调用的文本不算截断正文，交给 ReAct 按拒绝提示处理。
         content=None if finish_reason == "length" and calls else parsed_content,
@@ -998,6 +1024,14 @@ async def _emit_delta(
         raise _CallbackError(error) from error
 
 
+@lru_cache(maxsize=1)
+def _default_ssl_context(
+    cert_file: str | None, cert_dir: str | None, keylog: str | None, file_version: tuple[int, ...] | None,
+) -> ssl.SSLContext:
+    """环境变化时重建，沿用 HTTPX 的 CA 优先级和默认 certifi 信任库。"""
+    return httpx.create_ssl_context()
+
+
 def _client(connection: _ConnectionConfig, token: str | None = None) -> httpx.AsyncClient:
     headers = {} if token is None else {"Authorization": f"Bearer {token}"}
     timeout = httpx.Timeout(
@@ -1006,8 +1040,18 @@ def _client(connection: _ConnectionConfig, token: str | None = None) -> httpx.As
         write=connection.connect_timeout,
         pool=connection.connect_timeout,
     )
+    cert_file = os.environ.get("SSL_CERT_FILE")
+    version = None
+    if cert_file:
+        # 读取 CA 会改变 atime，只有文件替换或内容、权限变化需要重新加载。
+        info = os.stat(cert_file)
+        version = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    context = _default_ssl_context(
+        cert_file, os.environ.get("SSL_CERT_DIR"), os.environ.get("SSLKEYLOGFILE"), version,
+    )
     return httpx.AsyncClient(
         base_url=connection.base_url,
+        verify=context,
         headers=headers,
         timeout=timeout,
         follow_redirects=False,
@@ -1140,7 +1184,17 @@ def _json_bytes_object(content: bytes) -> dict[str, Any]:
     return cast(dict[str, Any], payload)
 
 
-def _compile_chat_row(message: Mapping[str, Any], fill_reasoning: bool) -> _ChatRow:
+def _compile_chat_row(
+    message: Mapping[str, Any], fill_reasoning: bool,
+) -> tuple[bytes, tuple[bytes, ...]]:
+    """只记纯协议字节，不持有源行或驱动对象。补推理字段的模式单独缓存。"""
+    key = "openai_compatible.row.reasoning" if fill_reasoning else "openai_compatible.row"
+    return frozen_memo(message, key, lambda: _encode_chat_row(message, fill_reasoning))
+
+
+def _encode_chat_row(
+    message: Mapping[str, Any], fill_reasoning: bool,
+) -> tuple[bytes, tuple[bytes, ...]]:
     """将冻结行编译成协议正文与待发射图片，只在字段改变时复制。"""
     role = str(message.get("role") or "")
     content = message.get("content")
@@ -1180,7 +1234,7 @@ def _compile_chat_row(message: Mapping[str, Any], fill_reasoning: bool) -> _Chat
         if item is None:
             item = dict(message)
         item["reasoning_content"] = ""
-    return _ChatRow(message, fill_reasoning, _json_dumps_bytes(message if item is None else item), images)
+    return _json_dumps_bytes(message if item is None else item), images
 
 
 __all__ = ["definition"]

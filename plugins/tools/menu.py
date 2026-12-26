@@ -10,8 +10,7 @@ from typing import Any, cast
 from plugins.ledger.contract import Bindings, ContentPart
 from plugins.models.contract import ToolCall as ModelToolCall
 from plugins.ledger.contract import CallRef, ToolCall
-from core.common.file_io import run_file_io
-from core.common.frozen_json import freeze_json
+from core.common.frozen_json import freeze_json, frozen_memo
 from plugins.tools.contract import (
     CommitAfter as CommitAfter,
     NestedToolRef,
@@ -27,6 +26,8 @@ from .plugin import TOOLS
 
 logger = logging.getLogger(__name__)
 _SERIAL_NOTED: set[str] = set()
+_FROZEN_OBJECT = type(freeze_json({}))
+_MAX_INLINE_SCHEMAS = 16
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +73,16 @@ class NativePresentation:
             ))
         return self._schemas
 
+    def _try_schemas(self) -> tuple[Mapping[str, Any], ...] | None:
+        """Only wrap a bounded number of already frozen descriptions on the event loop."""
+        if self._schemas is not None:
+            return self._schemas
+        if len(self._descriptions) > _MAX_INLINE_SCHEMAS:
+            return None
+        if any(type(item) is not _FROZEN_OBJECT for item in self._descriptions.values()):
+            return None
+        return self.schemas
+
     @property
     def system_prompt(self) -> str:
         return ""
@@ -86,14 +97,14 @@ class NativePresentation:
 
 
 def tool_schema(description: Mapping[str, object]) -> Mapping[str, Any]:
-    return {
+    return frozen_memo(description, "tools.function_schema", lambda: cast(Mapping[str, Any], freeze_json({
         "type": "function",
         "function": {
             "name": description["name"],
             "description": description["description"],
             "parameters": description["parameters"],
         },
-    }
+    })))
 
 
 class ToolMenu:
@@ -147,6 +158,13 @@ class ToolMenu:
     @property
     def schemas(self) -> tuple[Mapping[str, Any], ...]:
         return self._presentation.schemas
+
+    def try_schemas(self) -> tuple[Mapping[str, Any], ...] | None:
+        """Return ready or cheap frozen schemas, or None to defer work to a worker."""
+        # Only the concrete class can opt in. A subclass may override schemas with lazy I/O.
+        presentation = self._presentation
+        probe = vars(type(presentation)).get("_try_schemas")
+        return probe(presentation) if probe is not None else None
 
     @property
     def names(self) -> frozenset[str]:
@@ -205,31 +223,23 @@ class ToolMenu:
         if call.binding_id not in self._bound.values():
             raise PermissionError("工具请求不属于本次获授 view")
 
+    def _nested_tools(self, parent: str) -> Mapping[str, NestedToolRef]:
+        return {
+            name: NestedToolRef(
+                name=name, owner=str(desc.get("owner") or ""),
+                description=desc, binding_id=identity,
+            )
+            for name, identity in self._bound.items()
+            if identity != parent
+            and (desc := self._descriptions_map[name]).get("exclusive_batch") is not True
+        }
+
     async def execute(self, call: CallRef, *, commit_after: CommitAfter | None = None) -> Result:
         opened = self._reply(call)
         reply = await opened if inspect.isawaitable(opened) else opened
         try:
-            request = await run_file_io(reply.request)
-            parent_source = await run_file_io(reply.source)
-            parent_key = durable_call_key(call)
             scope = _MenuNestedToolScope(
-                execution=self._execution,
-                reply=reply,
-                parent_key=parent_key,
-                parent_source=parent_source,
-                tools={
-                    name: NestedToolRef(
-                        name=name,
-                        owner=str(desc.get("owner") or ""),
-                        description=desc,
-                        binding_id=identity,
-                    )
-                    for name, identity in self._bound.items()
-                    if identity != request.binding_id
-                    and (desc := self._descriptions_map.get(name)) is not None
-                    and desc.get("exclusive_batch") is not True
-                },
-                parallel_names=self._parallel_names,
+                self._execution, reply, self._nested_tools, self._parallel_names,
             )
             token = push_nested_tool_scope(scope)
             try:
@@ -253,45 +263,40 @@ class _MenuNestedToolScope:
     """将当前菜单获授的非自引用工具安全暴露给嵌套编排工具（如 codemode）。"""
 
     def __init__(
-        self,
-        *,
-        execution: ToolExecution,
-        reply: MessageReply,
-        parent_key: str,
-        parent_source: object,
-        tools: dict[str, NestedToolRef],
+        self, execution: ToolExecution, reply: MessageReply,
+        build_tools: Callable[[str], Mapping[str, NestedToolRef]],
         parallel_names: frozenset[str],
     ) -> None:
         self._execution = execution
-        self._reply = reply
-        self._parent_key = parent_key
-        self._parent_source = parent_source
-        self._tools = tools
+        self._build_tools = build_tools
         self._parallel_names = parallel_names
+        self._tools: Mapping[str, NestedToolRef] | None = None
+        self._reply = reply
         self._seq = 0
         self._serial_lock = asyncio.Lock()
 
     @property
     def tools(self) -> Mapping[str, NestedToolRef]:
+        if self._tools is None:
+            self._tools = self._build_tools(self._reply.request().binding_id)
         return self._tools
 
     async def call(self, name: str, arguments: Mapping[str, object]) -> Result:
-        ref = self._tools.get(name)
+        ref = self.tools.get(name)
         if ref is None:
             return Result(
                 "error",
                 (ContentPart("text", f"工具不存在或未获授给当前会话: {name}"),),
             )
         self._seq += 1
-        nested_key = f"{self._parent_key}:nested:{self._seq}:{name}"
+        nested_key = f"{durable_call_key(self._reply.call_ref)}:nested:{self._seq}:{name}"
 
         def check_active() -> None:
             with self._reply.reader.read_snapshot():
                 self._reply.check_start(None)
 
-        from plugins.tools.contract import CallSource
-
-        src = cast(CallSource, self._parent_source)
+        # Parent preparation already loaded this fixed prefix on the file worker.
+        src = self._reply.source()
         if name in self._parallel_names:
             return await self._execution.execute_nested(
                 nested_key, ref.binding_id, arguments, source=src, check_active=check_active,

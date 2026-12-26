@@ -3,9 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
-import hashlib
 import json
-import time
 from typing import Any
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
@@ -38,9 +36,11 @@ def _http_error(exc: Exception) -> HTTPException:
             "no_prompt": 409,
             "stale_prompt": 409,
             "model_switch_unavailable": 409,
+            "agent_busy": 409,
+            "input_in_use": 409,
+            "pane_changed": 409,
             "invalid_machine": 400,
             "partial_send": 502,
-            "not_supported": 501,
         }
         return HTTPException(code_map.get(exc.code, 502), str(exc))
     if isinstance(exc, ValueError):
@@ -282,55 +282,15 @@ def register(app: FastAPI, context: DashboardContext) -> None:
                 cwd=str(payload.get("cwd") or ""),
                 workspace_id=str(payload.get("workspace_id") or ""),
                 worktree_branch=str(payload.get("worktree_branch") or ""),
-                create_worktree=_parse_bool(payload.get("create_worktree"), default=False, field="create_worktree"),
                 agent_kind=str(payload.get("agent_kind") or "codex"),
                 model=str(payload.get("model") or ""),
                 effort=str(payload.get("effort") or ""),
+                speed=str(payload.get("speed") or ""),
                 permission=str(payload.get("permission") or ""),
                 title=str(payload.get("title") or ""),
                 prompt=str(payload.get("prompt") or ""),
                 image_paths=imgs,
             )
-        except Exception as exc:
-            raise _http_error(exc) from exc
-
-    @app.post("/api/dashboard/herdr/sessions/fork")
-    async def fork_session(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
-        try:
-            return await svc().fork_session(
-                machine_id=str(payload.get("machine_id") or "local"),
-                pane_id=str(payload.get("pane_id") or ""),
-                worktree_branch=str(payload.get("worktree_branch") or ""),
-                create_worktree=_parse_bool(payload.get("create_worktree"), default=False, field="create_worktree"),
-                model=str(payload.get("model") or ""),
-                effort=str(payload.get("effort") or ""),
-                permission=str(payload.get("permission") or ""),
-                title=str(payload.get("title") or ""),
-                prompt=str(payload.get("prompt") or ""),
-            )
-        except Exception as exc:
-            raise _http_error(exc) from exc
-
-    @app.post("/api/dashboard/herdr/worktrees")
-    async def create_worktree(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
-        try:
-            return await svc().create_worktree(
-                str(payload.get("machine_id") or "local"),
-                str(payload.get("workspace_id") or ""),
-                str(payload.get("branch") or ""),
-            )
-        except Exception as exc:
-            raise _http_error(exc) from exc
-
-    @app.delete("/api/dashboard/herdr/worktrees")
-    async def remove_worktree(
-        machine_id: str = Query(default="local", min_length=1, max_length=64),
-        workspace_id: str = Query(default="", max_length=128),
-        path: str = Query(default="", max_length=1024),
-        force: bool = Query(default=False),
-    ) -> dict[str, Any]:
-        try:
-            return await svc().remove_worktree(machine_id, workspace_id, path, force=force)
         except Exception as exc:
             raise _http_error(exc) from exc
 
@@ -427,19 +387,6 @@ def register(app: FastAPI, context: DashboardContext) -> None:
         except Exception as exc:
             raise _http_error(exc) from exc
 
-    @app.post("/api/dashboard/herdr/ack")
-    async def ack_session(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
-        try:
-            pane_id = str(payload.get("pane_id") or "").strip()
-            if not pane_id:
-                raise HerdrError("bad_request", "pane_id 不能为空")
-            return svc().ack_session(
-                str(payload.get("machine_id") or "local"),
-                pane_id,
-            )
-        except Exception as exc:
-            raise _http_error(exc) from exc
-
     @app.post("/api/dashboard/herdr/rename")
     async def rename_session(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         try:
@@ -476,6 +423,7 @@ def register(app: FastAPI, context: DashboardContext) -> None:
             return await svc().restart_session(
                 str(payload.get("machine_id") or "local"),
                 str(payload.get("pane_id") or ""),
+                speed=str(payload.get("speed") or ""),
             )
         except Exception as exc:
             raise _http_error(exc) from exc
@@ -637,12 +585,16 @@ def register(app: FastAPI, context: DashboardContext) -> None:
                 opt = int(raw_opt)
             raw_text = payload.get("text")
             txt = str(raw_text) if isinstance(raw_text, str) else None
+            selected: list[int] | None = payload.get("options")
+            if selected is not None and (not isinstance(selected, list) or any(type(i) is not int for i in selected)):
+                raise HerdrError("bad_answer", "options 必须为选项编号列表")
             return await svc().answer_blocked(
                 str(payload.get("machine_id") or "local"),
                 str(payload.get("pane_id") or ""),
                 option=opt,
+                options=selected,
                 text=txt,
-                cancel=bool(payload.get("cancel", False)),
+                cancel=_parse_bool(payload.get("cancel"), field="cancel"),
                 expected_fingerprint=str(payload.get("expected_fingerprint") or ""),
             )
         except Exception as exc:
@@ -692,59 +644,6 @@ def register(app: FastAPI, context: DashboardContext) -> None:
         except Exception as exc:
             raise _http_error(exc) from exc
 
-    async def _wait_ws_disconnect(socket: WebSocket) -> None:
-        try:
-            while True:
-                msg = await socket.receive()
-                if msg.get("type") == "websocket.disconnect":
-                    return
-        except (WebSocketDisconnect, RuntimeError):
-            return
-
-    async def _wait_machine_event(
-        queue: asyncio.Queue[dict[str, Any]],
-        machine_id: str,
-        timeout: float,
-        extra_wake: asyncio.Event | None = None,
-    ) -> bool:
-        """等待目标机器事件或显式唤醒事件，超时返回 False；收到事件后顺带排空突发队列。"""
-        deadline = time.monotonic() + timeout
-        while True:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                return False
-            get_task = asyncio.create_task(queue.get())
-            tasks: set[asyncio.Task[Any]] = {get_task}
-            wake_task: asyncio.Task[bool] | None = None
-            if extra_wake is not None:
-                if extra_wake.is_set():
-                    extra_wake.clear()
-                    get_task.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await get_task
-                    return True
-                wake_task = asyncio.create_task(extra_wake.wait())
-                tasks.add(wake_task)
-            try:
-                done, pending = await asyncio.wait(tasks, timeout=left, return_when=asyncio.FIRST_COMPLETED)
-            finally:
-                for t in tasks:
-                    if not t.done():
-                        t.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-            if not done:
-                return False
-            if wake_task is not None and wake_task in done:
-                if extra_wake is not None:
-                    extra_wake.clear()
-                return True
-            ev = get_task.result() if get_task in done and not get_task.cancelled() else {}
-            if ev.get("machine_id") in (None, "", machine_id):
-                while not queue.empty():
-                    with suppress(asyncio.QueueEmpty):
-                        queue.get_nowait()
-                return True
-
     @app.websocket("/api/dashboard/herdr/chat-ws")
     async def chat_stream_ws(
         socket: WebSocket,
@@ -752,70 +651,33 @@ def register(app: FastAPI, context: DashboardContext) -> None:
         pane_id: str = Query(min_length=1, max_length=128),
         from_offset: int = Query(default=0, ge=0),
     ) -> None:
-        """单会话专用字节偏移增量流（事件唤醒 + 空闲 stat 预检 + 20s 心跳，避免僵尸协程泄漏）。"""
+        """单会话专用字节偏移增量流（每 400ms 仅推新增行与状态/审批差异，避免全量轮询跳动）。"""
         await socket.accept()
         service = svc()
-        queue = service.subscribe_updates()
-
-        async def _stream() -> None:
-            cur_offset = from_offset
-            last_sig = ""
-            last_tp: str | None = None
-            last_stat_sig: tuple[int, int] | None = None
-            last_status = ""
-            last_has_approval = False
-            woke_by_event = True
-            last_send = time.monotonic()
+        cur_offset = from_offset
+        last_sig = ""
+        last_tp: str | None = None
+        try:
             while True:
-                if (
-                    not woke_by_event
-                    and last_status == "idle"
-                    and not last_has_approval
-                    and last_tp
-                    and cur_offset > 0
-                ):
-                    stat_sig = await service.file_stat_sig(machine_id, last_tp)
-                    if stat_sig is not None and stat_sig == last_stat_sig:
-                        now = time.monotonic()
-                        if now - last_send >= 20.0:
-                            await socket.send_text('{"type":"ping"}')
-                            last_send = now
-                        woke_by_event = await _wait_machine_event(queue, machine_id, 4.0)
-                        continue
                 try:
                     res = await service.get_chat(machine_id, pane_id, from_offset=cur_offset, mode="since")
-                except HerdrUnavailableError:
-                    woke_by_event = await _wait_machine_event(queue, machine_id, 1.5)
-                    continue
                 except HerdrError as exc:
                     if exc.code in {"pane_not_found", "not_found"}:
                         await socket.send_text(json.dumps({"type": "closed", "message": str(exc)}, ensure_ascii=False))
-                        return
-                    woke_by_event = await _wait_machine_event(queue, machine_id, 1.0)
-                    continue
-                except Exception:
-                    woke_by_event = await _wait_machine_event(queue, machine_id, 1.5)
+                        break
+                    await asyncio.sleep(1.0)
                     continue
                 tp = res.get("transcript_path")
-                late_large = bool(tp and last_tp is None and cur_offset == 0 and int(res.get("size") or 0) > 512 * 1024)
-                if (tp and last_tp and tp != last_tp) or late_large:
+                if tp and last_tp and tp != last_tp:
                     res = await service.get_chat(machine_id, pane_id, mode="tail", limit=60)
                     res["reset"] = True
                 if tp:
                     last_tp = str(tp)
-                raw_off = res.get("offset")
-                next_off = int(raw_off) if raw_off is not None else cur_offset
-                st = str(res.get("status") or "")
-                last_status = st
-                last_has_approval = isinstance(res.get("approval"), dict)
-                if last_tp and st == "idle" and not last_has_approval:
-                    last_stat_sig = await service.file_stat_sig(machine_id, last_tp)
-                else:
-                    last_stat_sig = None
+                next_off = int(res.get("offset") or cur_offset)
                 sig = json.dumps(
                     {
-                        "status": st,
-                        "approval": (res.get("approval") or {}).get("fingerprint") if last_has_approval else None,
+                        "status": res.get("status"),
+                        "approval": (res.get("approval") or {}).get("fingerprint") if isinstance(res.get("approval"), dict) else None,
                         "settings": res.get("settings"),
                         "pending_model": res.get("pending_model"),
                         "pending_permission": res.get("pending_permission"),
@@ -824,127 +686,16 @@ def register(app: FastAPI, context: DashboardContext) -> None:
                     sort_keys=True,
                     ensure_ascii=False,
                 )
-                now = time.monotonic()
                 if res.get("reset") or res.get("items") or sig != last_sig or next_off != cur_offset:
                     cur_offset = next_off
                     last_sig = sig
                     await socket.send_text(json.dumps({"type": "delta", **res}, ensure_ascii=False))
-                    last_send = now
-                elif now - last_send >= 20.0:
-                    await socket.send_text('{"type":"ping"}')
-                    last_send = now
-                delay = 0.6 if st == "working" else (1.5 if st == "blocked" else 4.0)
-                woke_by_event = await _wait_machine_event(queue, machine_id, delay)
-
-        stream_task = asyncio.create_task(_stream())
-        disc_task = asyncio.create_task(_wait_ws_disconnect(socket))
-        try:
-            done, pending = await asyncio.wait({stream_task, disc_task}, return_when=asyncio.FIRST_COMPLETED)
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-            for task in done:
-                if task.cancelled():
-                    continue
-                exc = task.exception()
-                if exc and not isinstance(exc, (WebSocketDisconnect, RuntimeError, asyncio.CancelledError)):
-                    raise exc
-        except (WebSocketDisconnect, RuntimeError, asyncio.CancelledError):
+                st = str(res.get("status") or "")
+                delay = 0.45 if st == "working" else (1.0 if st == "blocked" else 2.5)
+                await asyncio.sleep(delay)
+        except (WebSocketDisconnect, RuntimeError):
             pass
         finally:
-            for task in (stream_task, disc_task):
-                if not task.done():
-                    task.cancel()
-            service.unsubscribe_updates(queue)
-            if socket.client_state is WebSocketState.CONNECTED:
-                with suppress(Exception):
-                    await socket.close(code=1000)
-
-    @app.websocket("/api/dashboard/herdr/screen-ws")
-    async def screen_stream_ws(
-        socket: WebSocket,
-        machine_id: str = Query(min_length=1, max_length=64),
-        pane_id: str = Query(min_length=1, max_length=128),
-        lines: int = Query(default=200, ge=10, le=500),
-        fmt: str = Query(default="ansi", max_length=8),
-    ) -> None:
-        """窗格终端屏幕哈希去重推送流（仅在 revision 或文本哈希变化时推帧，支持客户端 pull 唤醒）。"""
-        await socket.accept()
-        clean_fmt = fmt.strip().lower()
-        if clean_fmt not in {"text", "ansi"}:
-            await socket.close(code=1008, reason="fmt 仅支持 text 或 ansi")
-            return
-        service = svc()
-        queue = service.subscribe_updates()
-        pull_now = asyncio.Event()
-
-        async def _recv() -> None:
-            try:
-                while True:
-                    msg = await socket.receive()
-                    if msg.get("type") == "websocket.disconnect":
-                        return
-                    raw_text = msg.get("text")
-                    if isinstance(raw_text, str) and '"pull"' in raw_text:
-                        pull_now.set()
-            except (WebSocketDisconnect, RuntimeError):
-                return
-
-        async def _stream() -> None:
-            last_key: tuple[int, str] | None = None
-            last_send = time.monotonic()
-            while True:
-                try:
-                    res = await service.read_screen(machine_id, pane_id, lines=lines, fmt=clean_fmt)
-                except HerdrUnavailableError:
-                    await _wait_machine_event(queue, machine_id, 1.8, pull_now)
-                    continue
-                except HerdrError as exc:
-                    if exc.code in {"pane_not_found", "not_found"}:
-                        await socket.send_text(json.dumps({"type": "closed", "message": str(exc)}, ensure_ascii=False))
-                        return
-                    await _wait_machine_event(queue, machine_id, 1.2, pull_now)
-                    continue
-                except Exception:
-                    await _wait_machine_event(queue, machine_id, 1.8, pull_now)
-                    continue
-                text = str(res.get("text") or "")
-                rev = int(res.get("revision") or 0)
-                digest = hashlib.blake2b(text.encode("utf-8", errors="replace"), digest_size=8).hexdigest()
-                cur_key = (rev, digest)
-                now = time.monotonic()
-                if cur_key != last_key:
-                    last_key = cur_key
-                    await socket.send_text(json.dumps({"type": "screen", **res}, ensure_ascii=False))
-                    last_send = now
-                elif now - last_send >= 20.0:
-                    await socket.send_text('{"type":"ping"}')
-                    last_send = now
-                pane = service.pane_meta(machine_id, pane_id)
-                st = str((pane or {}).get("agent_status") or "")
-                delay = 0.5 if st in ("working", "blocked") else 1.8
-                await _wait_machine_event(queue, machine_id, delay, pull_now)
-
-        stream_task = asyncio.create_task(_stream())
-        recv_task = asyncio.create_task(_recv())
-        try:
-            done, pending = await asyncio.wait({stream_task, recv_task}, return_when=asyncio.FIRST_COMPLETED)
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-            for task in done:
-                if task.cancelled():
-                    continue
-                exc = task.exception()
-                if exc and not isinstance(exc, (WebSocketDisconnect, RuntimeError, asyncio.CancelledError)):
-                    raise exc
-        except (WebSocketDisconnect, RuntimeError, asyncio.CancelledError):
-            pass
-        finally:
-            for task in (stream_task, recv_task):
-                if not task.done():
-                    task.cancel()
-            service.unsubscribe_updates(queue)
             if socket.client_state is WebSocketState.CONNECTED:
                 with suppress(Exception):
                     await socket.close(code=1000)
@@ -954,34 +705,16 @@ def register(app: FastAPI, context: DashboardContext) -> None:
         await socket.accept()
         service = svc()
         queue = service.subscribe_updates()
-
-        async def _pump() -> None:
+        try:
             while True:
                 try:
                     event = await asyncio.wait_for(queue.get(), timeout=25.0)
                     await socket.send_text(json.dumps(event, ensure_ascii=False))
                 except asyncio.TimeoutError:
                     await socket.send_text('{"type":"ping"}')
-
-        pump_task = asyncio.create_task(_pump())
-        disc_task = asyncio.create_task(_wait_ws_disconnect(socket))
-        try:
-            done, pending = await asyncio.wait({pump_task, disc_task}, return_when=asyncio.FIRST_COMPLETED)
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-            for task in done:
-                if task.cancelled():
-                    continue
-                exc = task.exception()
-                if exc and not isinstance(exc, (WebSocketDisconnect, RuntimeError, asyncio.CancelledError)):
-                    raise exc
-        except (WebSocketDisconnect, RuntimeError, asyncio.CancelledError):
+        except (WebSocketDisconnect, RuntimeError):
             pass
         finally:
-            for task in (pump_task, disc_task):
-                if not task.done():
-                    task.cancel()
             service.unsubscribe_updates(queue)
             if socket.client_state is WebSocketState.CONNECTED:
                 with suppress(RuntimeError):

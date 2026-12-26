@@ -3,7 +3,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExterna
 import { createRoot } from "react-dom/client";
 import type { WebHostContextV1, WebUiDisposer } from "@akashic/web-ui-v1";
 import "./style.css";
-import { HerdrApi, machineImagePath, type ForkSessionResult } from "./api";
+import { HerdrApi, machineImagePath } from "./api";
 import { bindSpaceFactories, SpaceFactories, useSpaceFactories } from "./factories";
 import type { ConversationSurfaceState, SurfaceSuggestProvider } from "@akashic/conversation-ui-v1";
 import type { SpaceHeaderActionItem } from "@akashic/space-ui-v1";
@@ -11,6 +11,7 @@ import { ApprovalCard, ChangedFilesBar, HerdrImage, HerdrVisualCard, PendingMode
 import { extractChangedFiles, extractTurnAnchors, toTimeline } from "./timeline";
 import {
   catalogProblem,
+  selectMachine,
   HerdrPaneModel,
   HerdrTools,
   permissionLabel,
@@ -18,7 +19,7 @@ import {
   runnerDisplayName,
   type NewSessionSelection,
 } from "./composer";
-import { ForkSessionDialog, MachineManagerDialog, NewProjectDialog } from "./machine-dialog";
+import { MachineManagerDialog, NewProjectDialog } from "./machine-dialog";
 import { HERDR_ICON_SVG, HerdrSidebar } from "./sidebar";
 import {
   defaultWorkbenchLayout,
@@ -74,35 +75,16 @@ function timeOfDayGreeting(): string {
   return "晚上好";
 }
 
-const EFFORT_ALIASES: Record<string, string> = {
-  none: "none", 无: "none",
-  minimal: "minimal", 极低: "minimal",
-  low: "low", 低: "low",
-  medium: "medium", med: "medium", 中: "medium",
-  high: "high", 高: "high",
-  xhigh: "xhigh", 极高: "xhigh",
-  max: "max", 最高: "max",
-  ultra: "ultra", 极致: "ultra",
-};
-
 const SharedConversation = memo(function SharedConversation({
   state,
   navigation,
-  buildHeaderActions,
-  compact,
-  railCollapsed,
+  headerActions,
 }: {
   state: ConversationSurfaceState;
   navigation?: ReactNode;
-  buildHeaderActions: (compact: boolean, railCollapsed: boolean) => ReactNode;
-  compact: boolean;
-  railCollapsed: boolean;
+  headerActions?: ReactNode;
 }) {
   const { ConversationContent } = useSpaceFactories();
-  const headerActions = useMemo(
-    () => buildHeaderActions(compact, railCollapsed),
-    [buildHeaderActions, compact, railCollapsed],
-  );
   const mergedState = useMemo(
     () => ({
       ...state,
@@ -189,33 +171,7 @@ function mergeChatItems(prev: ChatItem[], incoming: readonly ChatItem[], prepend
 }
 
 function fleetSignature(snap: FleetSnapshot): string {
-  return JSON.stringify(snap, (key, value) => (key === "revision" ? undefined : value));
-}
-
-const NOTIFY_PREF_KEY = "akashic.herdr.desktop-notify";
-
-function readNotifyPref(): boolean {
-  try {
-    return localStorage.getItem(NOTIFY_PREF_KEY) === "on";
-  } catch {
-    return false;
-  }
-}
-
-function spaceStatusFromFleet(snap: FleetSnapshot): SpaceStatus {
-  const doneCount = snap.done_count ?? 0;
-  return {
-    alert: snap.blocked_count > 0,
-    live: snap.working_count > 0,
-    summary:
-      snap.blocked_count > 0
-        ? `${snap.blocked_count} 待确认`
-        : doneCount > 0
-          ? `${doneCount} 已完成`
-          : snap.working_count > 0
-            ? `${snap.working_count} 运行中`
-            : undefined,
-  };
+  return JSON.stringify(snap);
 }
 
 function HerdrSpaceApp({
@@ -238,7 +194,6 @@ function HerdrSpaceApp({
   const [approval, setApproval] = useState<BlockedApproval | null>(null);
   const [pendingModel, setPendingModel] = useState<PendingModelSwitch | null>(null);
   const [pendingPermission, setPendingPermission] = useState<string | null>(null);
-  const [switchingPermission, setSwitchingPermission] = useState(false);
   const [catalogMap, setCatalogMap] = useState<Record<string, ModelCatalog>>({});
   const [catalogGeneration, setCatalogGeneration] = useState(0);
   const forceCatalogRefreshRef = useRef(false);
@@ -250,13 +205,6 @@ function HerdrSpaceApp({
   const [busyAnswer, setBusyAnswer] = useState(false);
   const [machinesModalOpen, setMachinesModalOpen] = useState(false);
   const [newProjectMachine, setNewProjectMachine] = useState<HerdrMachineMeta | null>(null);
-  const [forkTarget, setForkTarget] = useState<{
-    machine: HerdrMachineMeta;
-    project: HerdrProjectMeta;
-    session: HerdrSessionMeta;
-    defaultWorktree: boolean;
-  } | null>(null);
-  const pendingDraftRef = useRef<{ key: string; text: string } | null>(null);
   const [actionErr, setActionErr] = useState("");
   const [previewLightbox, setPreviewLightbox] = useState<{ url: string; revokeOnClose: boolean } | null>(null);
   const openLightbox = useCallback((url: string, revokeOnClose = false) => {
@@ -279,9 +227,8 @@ function HerdrSpaceApp({
       });
     };
   }, []);
-  const [paneModels, setPaneModels] = useState<Record<string, { model: string; effort: string }>>({});
   const [paneSettings, setPaneSettings] = useState<Record<string, SessionSettings>>({});
-  const [switchingModel, setSwitchingModel] = useState(false);
+  const [changes, setChanges] = useState<Record<string, "model" | "permission" | "speed">>({});
   const [workbenchLayoutsByKey, setWorkbenchLayoutsByKey] = useState<Record<string, WorkbenchLayout>>({});
   const [workbenchNarrow, setWorkbenchNarrow] = useState(false);
   const [designAttention, setDesignAttention] = useState(false);
@@ -290,13 +237,9 @@ function HerdrSpaceApp({
   const [focusFile, setFocusFile] = useState<string | null>(null);
   const [focusDiffFile, setFocusDiffFile] = useState<string | null>(null);
   const [findOpen, setFindOpen] = useState(false);
-  const [chatWsNonce, setChatWsNonce] = useState(0);
   const workspaceRef = useRef<HTMLDivElement>(null);
   const [prMap, setPrMap] = useState<Record<string, readonly PrInfo[]>>({});
   const [archivedItems, setArchivedItems] = useState<readonly ArchivedSessionItem[]>([]);
-  const [desktopNotifyEnabled, setDesktopNotifyEnabled] = useState<boolean>(readNotifyPref);
-  const desktopNotifyRef = useRef(desktopNotifyEnabled);
-  desktopNotifyRef.current = desktopNotifyEnabled;
   const [undoToast, setUndoToast] = useState<{ machineId: string; paneId: string; label: string } | null>(null);
   const undoTimerRef = useRef(0);
   const [selection, setSelection] = useState<NewSessionSelection>({
@@ -307,6 +250,7 @@ function HerdrSpaceApp({
     agentKind: "codex",
     model: "",
     effort: "",
+    speed: "",
     permission: "on_request",
   });
 
@@ -346,8 +290,6 @@ function HerdrSpaceApp({
     }
     return null;
   }, [active, fleet]);
-  const activeMetaRef = useRef(activeMeta);
-  activeMetaRef.current = activeMeta;
 
   const modelMachine = active?.machineId ?? selection.machineId;
   const modelRunner = active ? activeMeta?.session.agent || "" : selection.agentKind;
@@ -401,7 +343,16 @@ function HerdrSpaceApp({
     async (refresh = false) => {
       try {
         const snap = await api.fleet(refresh);
-        statusBus.publish(spaceStatusFromFleet(snap));
+        statusBus.publish({
+          alert: snap.blocked_count > 0,
+          live: snap.working_count > 0,
+          summary:
+            snap.blocked_count > 0
+              ? `${snap.blocked_count} 待确认`
+              : snap.working_count > 0
+                ? `${snap.working_count} 运行中`
+                : undefined,
+        });
         const sig = fleetSignature(snap);
         if (sig !== fleetSigRef.current) {
           fleetSigRef.current = sig;
@@ -410,18 +361,14 @@ function HerdrSpaceApp({
         setSelection((prev) => {
           const m = snap.machines.find((x) => x.id === prev.machineId) ?? snap.machines[0];
           if (!m) return prev;
-          const p =
-            m.projects.find((x) => x.workspace_id === prev.workspaceId) ??
-            (prev.cwd ? m.projects.find((x) => x.cwd === prev.cwd) : undefined) ??
-            m.projects[0];
+          const p = m.projects.find((x) => x.workspace_id === prev.workspaceId) ?? m.projects[0];
           const nextWorkspaceId = p?.workspace_id ?? "";
           const nextCwd = p?.cwd ?? prev.cwd;
           if (prev.machineId === m.id && prev.workspaceId === nextWorkspaceId && prev.cwd === nextCwd) {
             return prev;
           }
           return {
-            ...prev,
-            machineId: m.id,
+            ...selectMachine(prev, m.id),
             workspaceId: nextWorkspaceId,
             cwd: nextCwd,
           };
@@ -691,89 +638,14 @@ function HerdrSpaceApp({
       try {
         ws = new WebSocket(api.eventsUrl());
         ws.onmessage = (ev) => {
-          let parsed: {
-            type?: string;
-            machine_id?: string;
-            machine_label?: string;
-            workspace_id?: string;
-            project_label?: string;
-            pane_id?: string;
-            title?: string;
-            online?: boolean;
-            error?: string;
-            kind?: string;
-          } = {};
           try {
-            parsed = JSON.parse(String(ev.data)) as typeof parsed;
-            if (parsed.type === "ping") return;
+            const msg = JSON.parse(String(ev.data)) as { type?: string };
+            if (msg.type === "ping") return;
           } catch {
             return;
           }
-          if (parsed.type === "attention" && parsed.machine_id && parsed.pane_id) {
-            void loadFleet(false);
-            const targetKey = `${parsed.machine_id}/${parsed.pane_id}`;
-            const shouldNotify =
-              desktopNotifyRef.current &&
-              typeof Notification !== "undefined" &&
-              Notification.permission === "granted" &&
-              (document.hidden || !isSpaceActiveRef.current || targetKey !== activeKeyRef.current);
-            if (shouldNotify) {
-              try {
-                const isBlocked = parsed.kind === "blocked";
-                const n = new Notification(
-                  isBlocked ? "Herdr · 需要确认" : "Herdr · 任务已完成",
-                  {
-                    body: `${parsed.title || parsed.pane_id}${parsed.project_label ? ` · ${parsed.project_label}` : ""}`,
-                    tag: `herdr:${targetKey}`,
-                  },
-                );
-                n.onclick = () => {
-                  window.focus();
-                  spaces?.activate("herdr");
-                  setActive({
-                    machineId: parsed.machine_id!,
-                    workspaceId: parsed.workspace_id || "",
-                    paneId: parsed.pane_id!,
-                  });
-                  if (!isBlocked) {
-                    void api.ackSession(parsed.machine_id!, parsed.pane_id!).then(() => loadFleet(false)).catch(() => {});
-                  }
-                  n.close();
-                };
-              } catch {
-                // 忽略不支持 Notification 构造器的宿主环境
-              }
-            }
-            return;
-          }
           if (!isSpaceActiveRef.current) return;
-          if (
-            parsed.type === "switch_failed" &&
-            activeRef.current &&
-            parsed.machine_id === activeRef.current.machineId &&
-            parsed.pane_id === activeRef.current.paneId
-          ) {
-            if (parsed.kind === "permission") setPendingPermission(null);
-            else if (parsed.kind === "model") setPendingModel(null);
-            else {
-              setPendingModel(null);
-              setPendingPermission(null);
-            }
-            setActionErr(parsed.error || "切换未生效，请重试");
-          }
           scheduleFleet();
-          if (
-            parsed.type === "status" &&
-            parsed.online === true &&
-            activeRef.current &&
-            parsed.machine_id === activeRef.current.machineId &&
-            paneClosedRef.current
-          ) {
-            paneClosedRef.current = false;
-            setActionErr("");
-            setChatWsNonce((n) => n + 1);
-            return;
-          }
           if (activeRef.current && !paneClosedRef.current && !wsConnectedRef.current) {
             void pollChat(activeRef.current, false);
           }
@@ -856,7 +728,6 @@ function HerdrSpaceApp({
             if (msg.type === "closed") {
               paneClosedRef.current = true;
               setApproval(null);
-              setActionErr("该窗格已关闭，如为瞬时断连请点击刷新恢复同步。");
               return;
             }
             if (msg.type === "delta" || msg.type === "state") {
@@ -894,7 +765,7 @@ function HerdrSpaceApp({
       window.clearInterval(fallbackInterval);
       chatWs?.close();
     };
-  }, [active, api, applyChatDelta, chatWsNonce, isSpaceActive, pollChat]);
+  }, [active, api, applyChatDelta, isSpaceActive, pollChat]);
 
   const updateWorkbenchLayout = useCallback((next: WorkbenchLayout) => {
     const key = activeKeyRef.current;
@@ -943,20 +814,6 @@ function HerdrSpaceApp({
       textarea.dispatchEvent(new Event("input", { bubbles: true }));
     }
   }, []);
-
-  // Agy 等走上下文交接分叉的新窗格挂载后，将交接草稿填入输入框供用户审阅发送（不静默代发消耗额度）。
-  useEffect(() => {
-    if (!active || !pendingDraftRef.current) return;
-    const key = `${active.machineId}/${active.paneId}`;
-    if (pendingDraftRef.current.key !== key) return;
-    const timer = window.setTimeout(() => {
-      if (pendingDraftRef.current?.key !== key) return;
-      const text = pendingDraftRef.current.text;
-      pendingDraftRef.current = null;
-      handleInsertRefToComposer(text);
-    }, 150);
-    return () => window.clearTimeout(timer);
-  }, [active, handleInsertRefToComposer]);
 
   // 预热当前运行器的 $/\/ 补全命令目录（含 Codex $skills 与 Agy /workflows + $skills）。
   useEffect(() => {
@@ -1056,9 +913,6 @@ function HerdrSpaceApp({
   }, [api, modelMachine, modelRunner, activeCwd]);
 
   const handleStartNew = useCallback((machineId?: string, project?: HerdrProjectMeta) => {
-    const inherited = !machineId ? activeMetaRef.current : null;
-    const targetMachineId = machineId ?? inherited?.machine.id;
-    const targetProject = project ?? inherited?.project;
     setActive(null);
     setTranscript(null);
     setHasOlder(false);
@@ -1071,24 +925,33 @@ function HerdrSpaceApp({
     setStopping(false);
     setReadState("ready");
     setFindOpen(false);
-    setSelection((prev) => ({
-      ...prev,
-      ...(targetMachineId
-        ? {
-            machineId: targetMachineId,
-            workspaceId: targetProject?.workspace_id ?? (prev.machineId === targetMachineId ? prev.workspaceId : ""),
-            cwd: targetProject?.cwd ?? (prev.machineId === targetMachineId ? prev.cwd : ""),
-          }
-        : {}),
-      worktreeBranch: "",
-      createWorktree: false,
-    }));
+    if (machineId) {
+      setSelection((prev) => ({
+        ...selectMachine(prev, machineId),
+        workspaceId: project?.workspace_id ?? (prev.machineId === machineId ? prev.workspaceId : ""),
+        cwd: project?.cwd ?? (prev.machineId === machineId ? prev.cwd : ""),
+      }));
+    }
   }, []);
 
-  const handlePeekScreen = useCallback(
+  const handleSelectSession = useCallback(
     (machine: HerdrMachineMeta, project: HerdrProjectMeta, session: HerdrSessionMeta) => {
       setOptimistic(null);
       setFindOpen(false);
+      setActive((prev) =>
+        prev &&
+        prev.machineId === machine.id &&
+        prev.workspaceId === project.workspace_id &&
+        prev.paneId === session.pane_id
+          ? prev
+          : { machineId: machine.id, workspaceId: project.workspace_id, paneId: session.pane_id },
+      );
+    },
+    [],
+  );
+
+  const handlePeekScreen = useCallback(
+    (machine: HerdrMachineMeta, project: HerdrProjectMeta, session: HerdrSessionMeta) => {
       const key = `${machine.id}/${session.pane_id}`;
       const prev = readWorkbenchLayout(key);
       const next: WorkbenchLayout = { ...openWorkbenchTool(prev, "terminal", { newInstance: false }), maximized: false };
@@ -1104,76 +967,6 @@ function HerdrSpaceApp({
       );
     },
     [],
-  );
-
-  const handleToggleDesktopNotify = useCallback(() => {
-    if (desktopNotifyRef.current) {
-      setDesktopNotifyEnabled(false);
-      try {
-        localStorage.setItem(NOTIFY_PREF_KEY, "off");
-      } catch {
-        // 忽略存储限制
-      }
-      return;
-    }
-    if (typeof Notification === "undefined") {
-      setActionErr("当前浏览器不支持桌面通知提醒");
-      return;
-    }
-    if (Notification.permission === "granted") {
-      setDesktopNotifyEnabled(true);
-      try {
-        localStorage.setItem(NOTIFY_PREF_KEY, "on");
-      } catch {
-        // 忽略存储限制
-      }
-      return;
-    }
-    if (Notification.permission === "denied") {
-      setActionErr("桌面通知权限已被浏览器拦截，请在站点设置中开启");
-      return;
-    }
-    void Notification.requestPermission().then((perm) => {
-      if (perm === "granted") {
-        setDesktopNotifyEnabled(true);
-        try {
-          localStorage.setItem(NOTIFY_PREF_KEY, "on");
-        } catch {
-          // 忽略存储限制
-        }
-      } else {
-        setActionErr("未获得桌面通知权限，已保持关闭");
-      }
-    });
-  }, []);
-
-  // 当前正在查看的窗格若产生未读完成点，在可见状态下自动消点。
-  useEffect(() => {
-    if (!active || !activeMeta?.session.unread_done || !isSpaceActive || document.hidden) return;
-    void api.ackSession(active.machineId, active.paneId).then(() => loadFleet(false)).catch(() => {});
-  }, [active, activeMeta?.session.unread_done, api, isSpaceActive, loadFleet]);
-
-  const handleSelectSession = useCallback(
-    (machine: HerdrMachineMeta, project: HerdrProjectMeta, session: HerdrSessionMeta) => {
-      if (session.unread_done) {
-        void api.ackSession(machine.id, session.pane_id).then(() => loadFleet(false)).catch(() => {});
-      }
-      if (machine.transport === "windows_host" && !session.agent) {
-        handlePeekScreen(machine, project, session);
-        return;
-      }
-      setOptimistic(null);
-      setFindOpen(false);
-      setActive((prev) =>
-        prev &&
-        prev.machineId === machine.id &&
-        prev.workspaceId === project.workspace_id &&
-        prev.paneId === session.pane_id
-          ? prev
-          : { machineId: machine.id, workspaceId: project.workspace_id, paneId: session.pane_id },
-      );
-    },
-    [api, handlePeekScreen, loadFleet],
   );
 
   const handleCloseSession = useCallback(
@@ -1260,107 +1053,6 @@ function HerdrSpaceApp({
   const handleRefreshFleet = useCallback(() => void loadFleet(true), [loadFleet]);
   const handleCloseFind = useCallback(() => setFindOpen(false), []);
 
-  const handleForkResult = useCallback(
-    (res: ForkSessionResult) => {
-      const key = `${res.machine_id}/${res.pane_id}`;
-      if (res.handoff_draft) pendingDraftRef.current = { key, text: res.handoff_draft };
-      setOptimistic(null);
-      setFindOpen(false);
-      setActionErr("");
-      setActive({ machineId: res.machine_id, workspaceId: res.workspace_id, paneId: res.pane_id });
-      void loadFleet(true);
-    },
-    [loadFleet],
-  );
-  const handleOpenFork = useCallback(
-    (m: HerdrMachineMeta, p: HerdrProjectMeta, s: HerdrSessionMeta, withWorktree: boolean) => {
-      setForkTarget({ machine: m, project: p, session: s, defaultWorktree: withWorktree });
-    },
-    [],
-  );
-  const handleCreateWorktree = useCallback(
-    (m: HerdrMachineMeta, p: HerdrProjectMeta) => {
-      setActionErr("");
-      void api
-        .createWorktree(m.id, p.workspace_id)
-        .then((wt) => {
-          handleStartNew(m.id);
-          setSelection((prev) => ({
-            ...prev,
-            machineId: wt.machine_id,
-            workspaceId: wt.workspace_id,
-            cwd: wt.path,
-            worktreeBranch: "",
-            createWorktree: false,
-          }));
-          void loadFleet(true);
-        })
-        .catch((e) => setActionErr(e instanceof Error ? e.message : String(e)));
-    },
-    [api, handleStartNew, loadFleet],
-  );
-  const handleOpenProjectDiff = useCallback(
-    (m: HerdrMachineMeta, p: HerdrProjectMeta) => {
-      const target =
-        p.sessions.find((s) => !s.archived && activeRef.current?.machineId === m.id && activeRef.current?.paneId === s.pane_id) ??
-        p.sessions.find((s) => !s.archived);
-      if (!target) {
-        handleStartNew(m.id, p);
-        setActionErr("该工作区暂无会话，请先启动会话后查看 Diff");
-        return;
-      }
-      const key = `${m.id}/${target.pane_id}`;
-      const prev = readWorkbenchLayout(key);
-      const next: WorkbenchLayout = { ...openWorkbenchTool(prev, "git", { newInstance: false }), maximized: false };
-      saveWorkbenchLayout(key, next);
-      setWorkbenchLayoutsByKey((prevMap) => ({ ...prevMap, [key]: next }));
-      setActive({ machineId: m.id, workspaceId: p.workspace_id, paneId: target.pane_id });
-    },
-    [handleStartNew],
-  );
-  const handleRemoveWorktree = useCallback(
-    async (m: HerdrMachineMeta, p: HerdrProjectMeta, force: boolean) => {
-      setActionErr("");
-      try {
-        await api.removeWorktree(m.id, p.workspace_id, p.worktree_path || p.cwd, force);
-        if (activeRef.current?.machineId === m.id && p.sessions.some((s) => s.pane_id === activeRef.current?.paneId)) {
-          handleStartNew(m.id);
-        }
-        await loadFleet(true);
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        setActionErr(force ? msg : `${msg}（如确认丢弃未提交改动，可在菜单中选择「强制清理 Worktree」）`);
-        throw e;
-      }
-    },
-    [api, handleStartNew, loadFleet],
-  );
-  const applyPaneModel = useCallback(
-    async (machineId: string, paneId: string, model: string, effort: string) => {
-      const reqKey = `${machineId}/${paneId}`;
-      setSwitchingModel(true);
-      setActionErr("");
-      try {
-        const result = await api.setSessionModel(machineId, paneId, model, effort);
-        if (result.queued) {
-          if (activeKeyRef.current === reqKey) setPendingModel({ model: result.model, effort: result.effort });
-        } else {
-          if (activeKeyRef.current === reqKey) setPendingModel(null);
-          setPaneModels((previous) => ({ ...previous, [reqKey]: { model: result.model, effort: result.effort } }));
-          setPaneSettings((previous) => ({
-            ...previous,
-            [reqKey]: { ...previous[reqKey], model: result.model, effort: result.effort },
-          }));
-        }
-      } catch (e) {
-        if (activeKeyRef.current === reqKey) setActionErr(e instanceof Error ? e.message : String(e));
-      } finally {
-        if (activeKeyRef.current === reqKey) setSwitchingModel(false);
-      }
-    },
-    [api],
-  );
-
   const selectedKey = active ? `${active.machineId}/${active.paneId}` : null;
   // 切窗格后，旧消息不能借新机器的权限取图。等该窗格的缓存或响应就绪再展示。
   const items = transcript?.key === selectedKey ? transcript.items : EMPTY_ITEMS;
@@ -1380,6 +1072,9 @@ function HerdrSpaceApp({
     });
     try {
       const machineId = active?.machineId ?? selection.machineId;
+      if (!active && selection.model && !chosenModel) {
+        throw new Error("目标机器的可用模型已变化，请重新选择模型。");
+      }
       const imagePaths: string[] = [];
       for (const file of files) {
         if (!file.mediaType?.startsWith("image/") || !file.url) throw new Error("Herdr 仅支持图片附件。");
@@ -1389,67 +1084,31 @@ function HerdrSpaceApp({
         );
       }
       if (!active) {
-        const effectiveEffort = selection.effort;
+        const effectiveEffort = chosenModel ? selection.effort : "";
         const res = await api.createSession({
           machine_id: selection.machineId,
           workspace_id: selection.workspaceId,
           cwd: selection.cwd,
           worktree_branch: selection.worktreeBranch,
-          create_worktree: Boolean(selection.createWorktree),
           agent_kind: selection.agentKind,
           model: chosenModel,
           effort: effectiveEffort,
+          speed: selection.agentKind === "codex" && selection.speed ? selection.speed : undefined,
           permission: resolvePermissionForRunner(selection.agentKind, selection.permission, activeHarness),
           prompt: text,
           image_paths: imagePaths,
         });
         const key = `${res.machine_id}/${res.pane_id}`;
         const id = `herdr:${key}`;
-        if (chosenModel || effectiveEffort) {
-          setPaneModels((previous) => ({ ...previous, [key]: { model: chosenModel, effort: effectiveEffort } }));
+        if (chosenModel) {
+          setPaneSettings((previous) => ({ ...previous, [key]: { model: chosenModel, effort: effectiveEffort } }));
         }
-        setSelection((prev) => (prev.worktreeBranch || prev.createWorktree ? { ...prev, worktreeBranch: "", createWorktree: false } : prev));
         if (!activeRef.current) {
           setOptimistic((prev) => (prev?.target === surfaceId ? { ...prev, target: id } : prev));
           setActive({ machineId: res.machine_id, workspaceId: res.workspace_id, paneId: res.pane_id });
         }
         void loadFleet(true);
         return id;
-      }
-      if (imagePaths.length === 0) {
-        const trimmed = text.trim();
-        if (trimmed === "/compact") {
-          setOptimistic(null);
-          await api.compactSession(active.machineId, active.paneId);
-          void pollChat(active, false);
-          return undefined;
-        }
-        if (trimmed === "/diff") {
-          setOptimistic(null);
-          openWorkbenchTab("git");
-          return undefined;
-        }
-        if (trimmed === "/fork" || trimmed.startsWith("/fork ")) {
-          setOptimistic(null);
-          const branchArg = trimmed.slice(5).trim();
-          const res = await api.forkSession({
-            machine_id: active.machineId,
-            pane_id: active.paneId,
-            create_worktree: Boolean(branchArg),
-            worktree_branch: branchArg,
-          });
-          handleForkResult(res);
-          return `herdr:${res.machine_id}/${res.pane_id}`;
-        }
-        if (trimmed === "/effort" || trimmed.startsWith("/effort ")) {
-          setOptimistic(null);
-          const arg = trimmed.slice(7).trim().toLowerCase();
-          const mapped = EFFORT_ALIASES[arg];
-          if (!mapped) throw new Error("用法：/effort low|medium|high|xhigh|max（或 低/中/高/极高/最高）");
-          const curModel = currentPaneModel?.model || activeMeta?.session.model || currentSettings?.model || "";
-          await applyPaneModel(active.machineId, active.paneId, curModel, mapped);
-          return undefined;
-        }
       }
       await api.sendPrompt(active.machineId, active.paneId, text, imagePaths);
       void pollChat(active, false);
@@ -1523,7 +1182,7 @@ function HerdrSpaceApp({
     : Boolean(machine?.online) && (!catalog || catalog.state === "ready" || catalog.state === "unsupported");
 
   const currentSettings = selectedKey ? paneSettings[selectedKey] : undefined;
-  const currentPaneModel = selectedKey ? paneModels[selectedKey] : undefined;
+  const changing = selectedKey ? changes[selectedKey] : undefined;
   const sessionTitle = activeMeta
     ? (() => {
         const raw = (activeMeta.session.title || "").trim();
@@ -1639,28 +1298,6 @@ function HerdrSpaceApp({
     (compact: boolean, railCollapsed: boolean): ReactNode => {
       const items: SpaceHeaderActionItem[] = active
         ? [
-            ...(activeMeta?.session.agent
-              ? [
-                  {
-                    id: "fork",
-                    label: "分叉对话",
-                    hint: "从当前对话分叉一条新分支 (Fork)",
-                    icon: (
-                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                        <circle cx="12" cy="18" r="3" />
-                        <circle cx="6" cy="6" r="3" />
-                        <circle cx="18" cy="6" r="3" />
-                        <path d="M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9" />
-                        <path d="M12 12v3" />
-                      </svg>
-                    ),
-                    onSelect: () => {
-                      const meta = activeMetaRef.current;
-                      if (meta) setForkTarget({ machine: meta.machine, project: meta.project, session: meta.session, defaultWorktree: false });
-                    },
-                  } satisfies SpaceHeaderActionItem,
-                ]
-              : []),
             {
               id: "find",
               label: "在对话中查找",
@@ -1723,10 +1360,8 @@ function HerdrSpaceApp({
               onSelect: () => {
                 const cur = activeRef.current;
                 if (cur) {
-                  paneClosedRef.current = false;
-                  setActionErr("");
                   paneCacheRef.current.delete(`${cur.machineId}/${cur.paneId}`);
-                  setChatWsNonce((n) => n + 1);
+                  void pollChat(cur, true);
                 }
               },
             },
@@ -1748,12 +1383,12 @@ function HerdrSpaceApp({
       active,
       activeMeta?.machine.id,
       activeMeta?.project,
-      activeMeta?.session.agent,
       designAttention,
       findOpen,
       handleStartNew,
       hideDesktopWorkbenchToggle,
       openWorkbenchTab,
+      pollChat,
       updateWorkbenchLayout,
       workbenchLayout,
     ],
@@ -1773,6 +1408,15 @@ function HerdrSpaceApp({
     [],
   );
 
+  // 请求完成时用户可能已切到其他会话，只解除发起请求的窗格。
+  const finishChange = useCallback((key: string) => {
+    setChanges((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  }, []);
+
   const toolsSlot = useMemo(
     () =>
       active ? (
@@ -1781,21 +1425,57 @@ function HerdrSpaceApp({
           catalog={catalog}
           harness={activeHarness}
           runner={activeMeta?.session.agent || ""}
-          model={currentPaneModel?.model || activeMeta?.session.model || ""}
-          effort={currentPaneModel?.effort || activeMeta?.session.effort || ""}
+          model={currentSettings?.model || activeMeta?.session.model || ""}
+          effort={currentSettings?.effort || activeMeta?.session.effort || ""}
+          speed={currentSettings?.speed || activeMeta?.session.speed}
           settings={currentSettings}
           permission={activeMeta?.session.permission || currentSettings?.permission}
           pendingModel={pendingModel ?? activeMeta?.session.pending_model}
           pendingPermission={pendingPermission ?? activeMeta?.session.pending_permission}
           running={isRunning}
           online={Boolean(activeMeta?.machine.online)}
-          switching={switchingModel}
-          switchingPermission={switchingPermission}
+          switching={Boolean(changing)}
+          canRestart={readState === "ready" && (paneStatus === "idle" || paneStatus === "done")}
           refresh={triggerCatalogRefresh}
-          apply={(model, effort) => applyPaneModel(active.machineId, active.paneId, model, effort)}
+          changeSpeed={caps.codex_speed_switch ? async (speed) => {
+            const reqKey = `${active.machineId}/${active.paneId}`;
+            setChanges((prev) => ({ ...prev, [reqKey]: "speed" }));
+            setActionErr("");
+            try {
+              const result = await api.restartSession(active.machineId, active.paneId, speed);
+              if (!result.ok || result.speed !== speed) throw new Error("未确认 Codex 速度，请刷新会话查看。");
+              setPaneSettings((prev) => ({ ...prev, [reqKey]: { ...prev[reqKey], speed } }));
+              void loadFleet(true);
+            } catch (e) {
+              if (activeKeyRef.current === reqKey) setActionErr(e instanceof Error ? e.message : String(e));
+            } finally {
+              finishChange(reqKey);
+            }
+          } : undefined}
+          apply={async (model, effort) => {
+            const reqKey = `${active.machineId}/${active.paneId}`;
+            setChanges((prev) => ({ ...prev, [reqKey]: "model" }));
+            setActionErr("");
+            try {
+              const result = await api.setSessionModel(active.machineId, active.paneId, model, effort);
+              if (result.queued) {
+                if (activeKeyRef.current === reqKey) setPendingModel({ model: result.model, effort: result.effort });
+              } else {
+                if (activeKeyRef.current === reqKey) setPendingModel(null);
+                setPaneSettings((previous) => ({
+                  ...previous,
+                  [reqKey]: { ...previous[reqKey], model: result.model, effort: result.effort },
+                }));
+              }
+            } catch (e) {
+              if (activeKeyRef.current === reqKey) setActionErr(e instanceof Error ? e.message : String(e));
+            } finally {
+              finishChange(reqKey);
+            }
+          }}
           onChangePermission={async (mode) => {
             const reqKey = `${active.machineId}/${active.paneId}`;
-            setSwitchingPermission(true);
+            setChanges((prev) => ({ ...prev, [reqKey]: "permission" }));
             setActionErr("");
             try {
               const res = await api.setPermissionMode(active.machineId, active.paneId, mode);
@@ -1812,7 +1492,15 @@ function HerdrSpaceApp({
             } catch (e) {
               if (activeKeyRef.current === reqKey) setActionErr(e instanceof Error ? e.message : String(e));
             } finally {
-              if (activeKeyRef.current === reqKey) setSwitchingPermission(false);
+              finishChange(reqKey);
+            }
+          }}
+          onCompact={async () => {
+            try {
+              await api.compactSession(active.machineId, active.paneId);
+              void pollChat(active, false);
+            } catch (e) {
+              setActionErr(e instanceof Error ? e.message : String(e));
             }
           }}
         />
@@ -1832,20 +1520,22 @@ function HerdrSpaceApp({
       activeHarness,
       activeMeta,
       api,
-      applyPaneModel,
       catalog,
-      currentPaneModel,
+      caps.codex_speed_switch,
+      changing,
+      paneStatus,
+      readState,
       currentSettings,
+      finishChange,
       fleet,
       handleOpenMachines,
       isRunning,
       loadFleet,
       pendingModel,
       pendingPermission,
+      pollChat,
       selection,
       surfaceId,
-      switchingModel,
-      switchingPermission,
       triggerCatalogRefresh,
     ],
   );
@@ -1862,7 +1552,7 @@ function HerdrSpaceApp({
           ) : null}
           {approval ? (
             <ApprovalCard
-              key={approval.fingerprint}
+              key={`${surfaceId}/${approval.fingerprint}`}
               approval={approval}
               busy={busyAnswer}
               shortcutsEnabled={!(workbenchLayout.open && (workbenchLayout.maximized || workbenchNarrow))}
@@ -1885,6 +1575,7 @@ function HerdrSpaceApp({
       pendingPermission,
       pollChat,
       stableAnswer,
+      surfaceId,
       workbenchLayout.maximized,
       workbenchLayout.open,
       workbenchNarrow,
@@ -1909,18 +1600,16 @@ function HerdrSpaceApp({
   const surfaceSubtitle = activeMeta
     ? `${activeMeta.machine.label} / ${activeMeta.project.label}${activeMeta.project.branch ? ` (${activeMeta.project.branch})` : ""}`
     : undefined;
-  const surfaceSendProblem = switchingModel
-    ? "正在切换模型，请稍候…"
-    : switchingPermission
+  const surfaceSendProblem = changing === "model" || changing === "speed"
+    ? (changing === "speed" ? "正在切换速度并续接原对话…" : "正在切换模型，请稍候…")
+    : changing === "permission"
       ? "正在应用审批模式，请稍候…"
       : machine && !machine.online
         ? "机器未连接"
         : active
-          ? paneStatus === "blocked" && Boolean(approval)
-            ? "当前正在等待审批，请先处理上方审批卡片。"
-            : readState === "unavailable"
-              ? "暂无法读取该会话，请刷新或查看终端。"
-              : undefined
+          ? readState === "unavailable"
+            ? "暂无法读取该会话，请刷新或查看终端。"
+            : undefined
           : catalog && catalog.state !== "ready" && catalog.state !== "unsupported"
             ? catalogProblem(catalog)
             : undefined;
@@ -1932,8 +1621,7 @@ function HerdrSpaceApp({
         : "正在等待结构化消息…"
     : undefined;
   const surfaceCanSend =
-    !switchingModel &&
-    !switchingPermission &&
+    !changing &&
     (active ? machineOnline && !(paneStatus === "blocked" && Boolean(approval)) && readState !== "unavailable" : canStart);
 
   const surfaceState = useMemo<ConversationSurfaceState>(
@@ -1998,10 +1686,6 @@ function HerdrSpaceApp({
     ],
   );
 
-  const handleClearFocusFile = useCallback(() => setFocusFile(null), []);
-  const handleClearFocusDiffFile = useCallback(() => setFocusDiffFile(null), []);
-  const handleWorkbenchFleetChanged = useCallback(() => void loadFleet(true), [loadFleet]);
-
   return (
     <ChatSpaceShell
       className="herdr-root"
@@ -2024,15 +1708,9 @@ function HerdrSpaceApp({
           onRenameSession={handleRenameSession}
           onArchiveSession={handleArchiveSessionProp}
           onRestartSession={handleRestartSession}
-          onForkSession={handleOpenFork}
-          onCreateWorktree={handleCreateWorktree}
-          onOpenProjectDiff={handleOpenProjectDiff}
-          onRemoveWorktree={handleRemoveWorktree}
           onPeekScreen={handlePeekScreen}
           onOpenNewProject={handleOpenNewProject}
           onOpenMachines={handleOpenMachines}
-          desktopNotifyEnabled={desktopNotifyEnabled}
-          onToggleDesktopNotify={handleToggleDesktopNotify}
           onRefresh={handleRefreshFleet}
           onCloseDrawer={closeDrawer}
           onAfterCloseDrawer={afterClose}
@@ -2048,9 +1726,7 @@ function HerdrSpaceApp({
             <SharedConversation
               state={surfaceState}
               navigation={navigationTrigger}
-              buildHeaderActions={buildHeaderActions}
-              compact={compact}
-              railCollapsed={rail.collapsed}
+              headerActions={buildHeaderActions(compact, rail.collapsed)}
             />
 
             {active && activeMeta ? (
@@ -2063,16 +1739,15 @@ function HerdrSpaceApp({
                 session={activeMeta.session}
                 layout={workbenchLayout}
                 onChangeLayout={updateWorkbenchLayout}
-                visualsEnabled={caps.visuals && activeMeta.machine.transport !== "windows_host"}
-                designEnabled={caps.design && activeMeta.machine.transport !== "windows_host"}
-                isSpaceActive={isSpaceActive}
+                visualsEnabled={caps.visuals}
+                designEnabled={caps.design}
                 onRevealDesign={handleRevealDesign}
                 focusFile={focusFile}
                 focusDiffFile={focusDiffFile}
-                onClearFocusFile={handleClearFocusFile}
-                onClearFocusDiffFile={handleClearFocusDiffFile}
+                onClearFocusFile={() => setFocusFile(null)}
+                onClearFocusDiffFile={() => setFocusDiffFile(null)}
                 onOpenImage={openLightbox}
-                onFleetChanged={handleWorkbenchFleetChanged}
+                onFleetChanged={() => void loadFleet(true)}
                 onSendRef={handleInsertRefToComposer}
                 onNarrowChange={setWorkbenchNarrow}
               />
@@ -2120,35 +1795,13 @@ function HerdrSpaceApp({
               onCreated={(picked) => {
                 if (picked) {
                   setSelection((prev) => ({
-                    ...prev,
-                    machineId: picked.machineId,
-                    workspaceId: picked.workspaceId || prev.workspaceId,
+                    ...selectMachine(prev, picked.machineId),
                     cwd: picked.cwd,
                     worktreeBranch: picked.worktreeBranch,
-                    createWorktree: picked.createWorktree,
                   }));
                 }
                 void loadFleet(true);
               }}
-            />
-          )}
-
-          {forkTarget && (
-            <ForkSessionDialog
-              api={api}
-              machine={forkTarget.machine}
-              project={forkTarget.project}
-              session={forkTarget.session}
-              harness={fleet?.harnesses.find((h) => h.id === (forkTarget.session.agent || "").trim().toLowerCase())}
-              defaultWorktree={forkTarget.defaultWorktree}
-              defaultEffort={
-                paneModels[`${forkTarget.machine.id}/${forkTarget.session.pane_id}`]?.effort ||
-                paneSettings[`${forkTarget.machine.id}/${forkTarget.session.pane_id}`]?.effort ||
-                forkTarget.session.effort ||
-                ""
-              }
-              onClose={() => setForkTarget(null)}
-              onForked={handleForkResult}
             />
           )}
         </>
@@ -2166,7 +1819,16 @@ export function activate(ctx: WebHostContextV1): WebUiDisposer {
     if (typeof document !== "undefined" && document.hidden) return;
     try {
       const snap = await api.fleet(false);
-      statusBus.publish(spaceStatusFromFleet(snap));
+      statusBus.publish({
+        alert: snap.blocked_count > 0,
+        live: snap.working_count > 0,
+        summary:
+          snap.blocked_count > 0
+            ? `${snap.blocked_count} 待确认`
+            : snap.working_count > 0
+              ? `${snap.working_count} 运行中`
+              : undefined,
+      });
     } catch {
       // 忽略静默轮询失败
     }

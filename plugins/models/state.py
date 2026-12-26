@@ -8,7 +8,6 @@ import math
 import random
 import re
 import secrets
-import sqlite3
 from urllib.parse import urlsplit
 import threading
 import time
@@ -192,6 +191,7 @@ class _BoundChat:
         driver: DriverChatModel,
         store: ModelsStore,
         *,
+        scope: _DriverScope | None = None,
         root_instance: str = _LOCAL_ROOT,
         max_attempts: int | None = 1,
         generation_timeout: float = 3600.0,
@@ -199,6 +199,7 @@ class _BoundChat:
         self._descriptor = descriptor
         self._driver = driver
         self._store = store
+        self._scope = scope
         self._root_instance = root_instance
         self._max_attempts = None if max_attempts is None else max(1, max_attempts)
         self._generation_timeout = generation_timeout
@@ -210,6 +211,8 @@ class _BoundChat:
 
     async def complete(self, request: ModelRequest) -> LLMResponse:
         """先登记真实调用，再计时并按实际响应结算。"""
+        if self._scope is not None and self._scope.closed:
+            raise RuntimeError("model execution 已结束")
         continuation = request.continuation
         if (
             continuation is not None
@@ -219,7 +222,7 @@ class _BoundChat:
         digest = _request_digest(request, self._request_encodings)
         if request.request_key is None:
             # 无 key 调用是独立效果身份：单次尝试记账，不共享回执也不占用重试预算。
-            return await self._composed(request, await self._attempts(
+            return self._composed(request, await self._attempts(
                 request, f"anonymous:{secrets.token_hex(8)}", digest, budget=1
             ))
         request_key = request.request_key
@@ -257,19 +260,16 @@ class _BoundChat:
         else:
             if not shared.done():
                 shared.set_result(result)
-            return await self._composed(request, result)
+            return self._composed(request, result)
         finally:
             live_runs.pop(run_key, None)
 
     # 成功调用记下各部分份额：估算与写入都在文件线程，写入走常驻 WAL 连接不等 fsync；失败只记日志，不影响回答。
-    async def _composed(self, request: ModelRequest, response: LLMResponse) -> LLMResponse:
+    def _composed(self, request: ModelRequest, response: LLMResponse) -> LLMResponse:
         log, call_id = self._store.composition, response.call_record_id
         if log is None or call_id is None:
             return response
-        try:
-            await run_file_io(lambda: log.put(call_id, measure(request)))
-        except (sqlite3.Error, OSError, ValueError, TypeError):
-            logger.warning("context composition record failed call=%s", call_id, exc_info=True)
+        log.enqueue(call_id, lambda: measure(request))
         return response
 
     def key_recovery(self, request_key: str) -> str:
@@ -309,9 +309,11 @@ class _BoundChat:
 
     async def _scan(
         self, request_key: str, digest: str, *, budget: int | None,
+        records: tuple[Mapping[str, Any], ...] | None = None,
     ) -> tuple[LLMResponse | None, tuple[Mapping[str, Any], ...]]:
         """同 key 账目核对：成功重放；孤儿结算；存活或身份不明的 attempt 阻断。"""
-        records = await run_file_io(partial(self._store.calls_for_key, request_key))
+        if records is None:
+            records = await run_file_io(partial(self._store.calls_for_key, request_key))
         settled = False
         for record in records:
             if record["request_digest"] != digest:
@@ -393,6 +395,49 @@ class _BoundChat:
         if cancelled is not None:
             raise cancelled
 
+    async def _admit(
+        self, request_key: str, digest: str, budget: int | None, *, scan: bool,
+    ) -> tuple[str | None, LLMResponse | None, tuple[Mapping[str, Any], ...]]:
+        """提交后在线程内保存 ID，取消时仍能结算未发送的调用。"""
+        call_id: str | None = None
+        store = self._store
+        owner_id = (
+            f"{store.host_epoch or 0}:{_PROCESS_INSTANCE}"
+            f":{self._root_instance}:{secrets.token_hex(8)}"
+        )
+
+        def start_call() -> tuple[Mapping[str, Any], ...]:
+            nonlocal call_id
+            start = store.try_start_keyed_call if scan else store.resume_call
+            result = start(self._descriptor, digest, request_key=request_key,
+                           owner_id=owner_id, max_attempts=budget)
+            if isinstance(result, str):
+                call_id = result
+                return ()
+            return result
+
+        try:
+            records = await run_file_io(start_call)
+        except asyncio.CancelledError as cancelled:
+            if call_id is not None:
+                await self._finish_call(partial(
+                    store.finish_call, call_id, usage=None,
+                    failure="CancelledError", send_evidence="unsent",
+                ), cancelled)
+            raise
+        except (RuntimeError, TimeoutError) as error:
+            # 退避结束到再次登记之间，另一 owner 可能已成功结算。
+            if not ModelError.matches(error, ModelUnavailableError):
+                raise
+            replayed, records = await self._scan(request_key, digest, budget=budget)
+            if replayed is None:
+                raise
+            return None, replayed, records
+        if call_id is not None:
+            return call_id, None, ()
+        replayed, records = await self._scan(request_key, digest, budget=budget, records=records)
+        return None, replayed, records
+
     async def _attempts(
         self, request: ModelRequest, request_key: str, digest: str, *,
         budget: int | None = None,
@@ -403,8 +448,8 @@ class _BoundChat:
         if request.max_attempts is not None:
             budget = request.max_attempts if budget is None else min(budget, request.max_attempts)
         while True:
-            # 1. 读取原请求回执和退避；成功只回放，终态不重新领取额度。
-            replayed, records = await self._scan(request_key, digest, budget=budget)
+            # 1. 新 key 在同一事务内检查并登记，旧 key 保留原恢复流程。
+            call_id, replayed, records = await self._admit(request_key, digest, budget, scan=True)
             if replayed is not None:
                 return replayed
             # 预算是耐久事实：连续 complete、关闭重开、进程重启都不刷新；
@@ -445,38 +490,11 @@ class _BoundChat:
                     # 等待可取消；已结算的失败与允许时间保留，恢复按剩余额度继续。
                     log_timing("model.retry.wait", request_id=request_key, counts={"attempt": len(records) + 1})
                     await _wait_retry(delay, request.retry_wake, None if budget is None else budget - len(records))
-            # 2. 先原子登记新的物理尝试，再调用单次 driver。
-            owner_id = (
-                f"{self._store.host_epoch or 0}:{_PROCESS_INSTANCE}"
-                f":{self._root_instance}:{secrets.token_hex(8)}"
-            )
-            store, descriptor = self._store, self._descriptor
-            call_id: str | None = None
-
-            def start_call() -> None:
-                nonlocal call_id
-                call_id = store.resume_call(
-                    descriptor, digest, request_key=request_key,
-                    owner_id=owner_id, max_attempts=budget,
-                )
-
-            try:
-                await run_file_io(start_call)
-            except asyncio.CancelledError as cancelled:
-                # 线程已排空；已提交的 ID 必须结算，provider 此时尚未调用。
-                if call_id is not None:
-                    await self._finish_call(partial(
-                        self._store.finish_call, call_id, usage=None,
-                        failure="CancelledError", send_evidence="unsent",
-                    ), cancelled)
-                raise
-            except (RuntimeError, TimeoutError) as _model_error:
-                if not (ModelError.matches(_model_error, ModelUnavailableError)):
-                    raise
-                replayed, _ = await self._scan(request_key, digest, budget=budget)
+            # 2. 旧 key 经恢复裁决后仍须在写事务内重新核对。
+            if call_id is None:
+                call_id, replayed, _ = await self._admit(request_key, digest, budget, scan=False)
                 if replayed is not None:
                     return replayed
-                raise
             assert call_id is not None
             log_timing("model.attempt.recorded", operation_id=call_id, request_id=request_key, counts={"attempt": len(records) + 1})
             started_call_id = call_id
@@ -618,9 +636,9 @@ class _BoundChat:
                         # 预算用完时先说结论和下一步，最后一次失败原因放在后面。
                         failure = ModelError.change(failure, response_delta_seen=partial_response, message=(
                             f"上游连续失败 {len(records) + 1} 次，已停止重试；已完成的工具结果仍保留，"
-                            f"可以发「继续」重试。\n最后一次失败：模型 {descriptor.model} 调用失败：{failure}"
+                            f"可以发「继续」重试。\n最后一次失败：模型 {self._descriptor.model} 调用失败：{failure}"
                         ) if exhausted else (
-                            f"模型 {descriptor.model} 调用失败：{failure}\n"
+                            f"模型 {self._descriptor.model} 调用失败：{failure}\n"
                             f"已尝试 {len(records) + 1}{limit} 次{attempts_note}。{stop_reason}"
                         ))
                     try:
@@ -700,7 +718,9 @@ class _BoundEmbedding:
         self,
         descriptor: EmbeddingSpaceDescriptor,
         driver: DriverEmbeddingModel,
+        scope: _DriverScope | None = None,
     ) -> None:
+        self._scope = scope
         self._descriptor = descriptor
         self._driver = driver
 
@@ -709,6 +729,8 @@ class _BoundEmbedding:
         return self._descriptor
 
     async def embed(self, texts: Sequence[str]) -> EmbeddingResult:
+        if self._scope is not None and self._scope.closed:
+            raise RuntimeError("model execution 已结束")
         result = await self._driver.embed(texts)
         if any(len(vector) != self._descriptor.dimensions for vector in result.vectors):
             actual = sorted({len(vector) for vector in result.vectors})
@@ -748,35 +770,108 @@ class _SelectedChat:
     effort: str | None
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, eq=False)
 class _ConnectionHolder:
+    registration: _DriverRegistration
+    connection: StoredConnection
+    revision: int | None
+    effect: Effect = field(init=False)
     driver: DriverConnection | None = None
 
 
-async def _close_connection(holder: _ConnectionHolder) -> None:
-    """Close one driver connection inside its owning Fiber Effect."""
+class _DriverPool:
+    """按归还顺序保留空闲连接，每个 ID 最多 4 条，整个 Root 最多 16 条。"""
 
-    driver = holder.driver
-    if driver is not None and driver.close is not None:
-        await driver.close()
+    def __init__(self, registrations: Mapping[str, _DriverRegistration]) -> None:
+        self._registrations = registrations
+        self._idle: list[_ConnectionHolder] = []
+        self._slots: dict[str, list[_ConnectionHolder]] = {}
+        self.revision = -1
+
+    async def advance(self, revision: int) -> None:
+        """旧的冻结快照仍能执行，但不能让池退回旧版本。"""
+        if revision > self.revision:
+            self.revision = revision
+            await self.drain()
+
+    async def drain(self, registration: _DriverRegistration | None = None) -> None:
+        """先同步移出全部目标，再逐个等待所属 Fiber 的关闭 Effect。"""
+        retired = [item for item in self._idle if registration is None or item.registration is registration]
+        for item in retired:
+            self._idle.remove(item)
+        errors: list[BaseException] = []
+        for item in retired:
+            try:
+                await item.effect.aclose()
+            except BaseException as error:
+                errors.append(error)
+        if errors:
+            raise BaseExceptionGroup("model connection 清理失败", errors)
+
+    async def acquire(self, registration: _DriverRegistration, connection: StoredConnection,
+                      revision: int | None) -> _ConnectionHolder:
+        """先借出匹配的空闲连接，未命中时在 driver.open 之前登记关闭责任。"""
+        key = connection.connection_id
+        if revision is not None:
+            await self.advance(revision)
+            # 1. 同一 ID 的常驻槽包含借出和空闲两种状态，旧代未排空时只开短连接。
+            slots = self._slots.get(key, [])
+            if (revision != self.revision or any(
+                item.revision != revision or item.registration is not registration
+                or item.connection != connection for item in slots
+            )):
+                revision = None
+            else:
+                for item in reversed(self._idle):
+                    if item.connection.connection_id == key:
+                        self._idle.remove(item)
+                        return item
+                # 2. 第五条在借出时已确定为短连接，无论归还顺序都不会占用常驻槽。
+                if len(slots) >= 4:
+                    revision = None
+        holder = _ConnectionHolder(registration, connection, revision)
+
+        async def close() -> None:
+            if holder in self._idle:
+                self._idle.remove(holder)
+            if holder.driver is not None and holder.driver.close is not None:
+                await holder.driver.close()
+            if holder.revision is not None:
+                self._slots[key].remove(holder)
+                if not self._slots[key]:
+                    del self._slots[key]
+
+        holder.effect = await registration.context.effect(lambda: close, label=f"model-connection:{key}")
+        if revision is not None:
+            self._slots.setdefault(key, []).append(holder)
+        return holder
+
+    async def release(self, holder: _ConnectionHolder, reusable: bool) -> None:
+        """先移出超限的最早归还者，再等待关闭，避免异步清理期间被借出。"""
+        if (not reusable or holder.driver is None or holder.revision != self.revision
+                or self._registrations.get(holder.connection.driver_id) is not holder.registration
+                or holder.registration.context.fiber.state is not FiberState.ACTIVE):
+            await holder.effect.aclose()
+            return
+        self._idle.append(holder)
+        if len(self._idle) > 16:
+            await self._idle.pop(0).effect.aclose()
 
 
 class _DriverScope:
-    """Hold selected driver scopes and pre-registered connection Effects."""
+    """Hold driver owners until every borrowed connection is returned."""
 
     def __init__(
         self,
         selected: tuple[_SelectedDriver, ...],
+        pool: _DriverPool,
     ) -> None:
+        self._pool = pool
+        self.closed = False
         self.selected = {
             item.connection_id: item for item in selected
         }
-        self.opened: dict[str, DriverConnection] = {}
-        self._holders = {
-            connection_id: _ConnectionHolder()
-            for connection_id in self.selected
-        }
-        self._effects: list[Effect] = []
+        self._holders: dict[str, _ConnectionHolder] = {}
         self._runtime_scopes: list[AsyncContextManager[None]] = []
 
     async def enter(self) -> None:
@@ -792,13 +887,6 @@ class _DriverScope:
                 scope = context.runtime_scope()
                 await scope.__aenter__()
                 self._runtime_scopes.append(scope)
-            for connection_id, item in self.selected.items():
-                holder = self._holders[connection_id]
-                effect = await item.registration.context.effect(
-                    lambda holder=holder: lambda: _close_connection(holder),
-                    label=f"model-connection:{connection_id}",
-                )
-                self._effects.append(effect)
         except BaseException as error:
             try:
                 await self.close()
@@ -809,16 +897,17 @@ class _DriverScope:
                 ) from None
             raise
 
-    async def close(self) -> None:
-        """Close every registered connection and then release driver scopes."""
+    async def close(self, *, reusable: bool = False) -> None:
+        """Return connections before releasing their driver scopes."""
 
         errors: list[BaseException] = []
-        for effect in reversed(self._effects):
+        self.closed = True
+        for holder in reversed(self._holders.values()):
             try:
-                await effect.aclose()
+                await self._pool.release(holder, reusable)
             except BaseException as error:
                 errors.append(error)
-        self._effects.clear()
+        self._holders.clear()
         for scope in reversed(self._runtime_scopes):
             try:
                 await scope.__aexit__(None, None, None)
@@ -833,6 +922,8 @@ class _DriverScope:
 
     # 执行中途追加一个连接：同样先进入 owner 作用域并登记关闭 Effect，再允许打开。
     async def add(self, item: _SelectedDriver) -> None:
+        if self.closed:
+            raise RuntimeError("model execution 已结束")
         if item.connection_id in self.selected:
             return
         context = item.registration.context
@@ -840,19 +931,17 @@ class _DriverScope:
             scope = context.runtime_scope()
             await scope.__aenter__()
             self._runtime_scopes.append(scope)
-        holder = _ConnectionHolder()
-        effect = await context.effect(
-            lambda holder=holder: lambda: _close_connection(holder),
-            label=f"model-connection:{item.connection_id}",
-        )
-        self._effects.append(effect)
         self.selected[item.connection_id] = item
-        self._holders[item.connection_id] = holder
 
-    def holder(self, connection_id: str) -> _ConnectionHolder:
-        """Return the pre-registered holder for one selected connection."""
-
-        return self._holders[connection_id]
+    async def holder(self, connection: StoredConnection, revision: int | None) -> _ConnectionHolder:
+        if self.closed:
+            raise RuntimeError("model execution 已结束")
+        key = connection.connection_id
+        if key not in self._holders:
+            self._holders[key] = await self._pool.acquire(
+                self.selected[key].registration, connection, revision,
+            )
+        return self._holders[key]
 
 
 @asynccontextmanager
@@ -862,19 +951,21 @@ async def _driver_scope(
     *,
     selected: tuple[_SelectedDriver, ...] | None = None,
 ) -> AsyncGenerator[_DriverScope]:
-    """Protect selected driver owners and register their connection cleanup first."""
+    """Protect driver owners through checkout, use and cleanup."""
 
     fixed = (
         state._select_driver_records(connections)
         if selected is None
         else selected
     )
-    scope = _DriverScope(fixed)
+    scope = _DriverScope(fixed, state.pool)
     await scope.enter()
+    reusable = False
     try:
         yield scope
+        reusable = True
     finally:
-        await scope.close()
+        await scope.close(reusable=reusable)
 
 
 class _Execution:
@@ -1086,6 +1177,8 @@ class ModelsState:
         self.context = context
         self.capability_catalog = capability_catalog
         self._registrations: dict[str, _DriverRegistration] = {}
+        self.pool = _DriverPool(self._registrations)
+        self._pool_effect: Effect | None = None
         self.drivers = _DriversView(self)
         self.chat_models = _ChatModelsView(self)
         self.embeddings = _EmbeddingsView(self)
@@ -1108,6 +1201,9 @@ class ModelsState:
             raise RuntimeError("model driver 与 MODEL_DRIVERS 不属于同一个 Root")
         if not definition.driver_id.strip() or not definition.contract_version.strip():
             raise ValueError("model driver identity 不能为空")
+
+        if self._pool_effect is None:
+            self._pool_effect = await self.context.effect(lambda: self.pool.drain, label="model-connections")
 
         def setup():
             if definition.driver_id in self._registrations:
@@ -1185,6 +1281,10 @@ class ModelsState:
                 except asyncio.CancelledError:
                     pass
         failures: list[BaseException] = []
+        try:
+            await self.pool.drain(record)
+        except BaseException as error:
+            failures.append(error)
         for attempt_id, attempt in attempts:
             async with attempt.lock:
                 if self._auth_attempts.get(attempt_id) is not attempt:
@@ -1203,7 +1303,7 @@ class ModelsState:
                     continue
                 self._auth_attempts.pop(attempt_id, None)
         if failures:
-            raise BaseExceptionGroup("model auth attempt 清理失败", failures)
+            raise BaseExceptionGroup("model driver 清理失败", failures)
 
     # 全部连接的驱动图标只读一次目录；逐连接读取在几十个连接时会把聊天模型列表拖到数百毫秒。
     async def connection_icons(self) -> dict[str, str | None]:
@@ -1581,7 +1681,7 @@ class ModelsState:
         if model is None or model.kind != 'chat' or not model.enabled:
             raise ModelUnavailableError(f"聊天模型不可用: {model_id}").exception()
         connection = snapshot.connections[model.connection_id]
-        definition, driver = await self._open_driver(connection, opened)
+        definition, driver = await self._open_driver(connection, opened, revision=snapshot.revision)
         capability_digest = _capability_digest(model)
         descriptor = BoundModelDescriptor(
             binding_id=_binding_id(
@@ -1614,6 +1714,7 @@ class ModelsState:
             descriptor,
             driver.bind_chat(descriptor, model.driver_config),
             self.store,
+            scope=opened,
             root_instance=self._root_instance,
             max_attempts=max_attempts,
             generation_timeout=_generation_timeout(connection.driver_config),
@@ -1633,7 +1734,7 @@ class ModelsState:
         if dimensions is None or dimensions <= 0:
             raise ModelUnavailableError(f"embedding 模型缺少 dimensions: {model_id}").exception()
         connection = snapshot.connections[model.connection_id]
-        definition, driver = await self._open_driver(connection, opened)
+        definition, driver = await self._open_driver(connection, opened, revision=snapshot.revision)
         descriptor = _embedding_descriptor(
             plugin_snapshot_id,
             snapshot,
@@ -1644,6 +1745,7 @@ class ModelsState:
         return _BoundEmbedding(
             descriptor,
             driver.bind_embedding(descriptor, model.driver_config),
+            scope=opened,
         )
 
     async def _open_driver(
@@ -1652,6 +1754,7 @@ class ModelsState:
         scope: _DriverScope,
         *,
         credential: Any | None = None,
+        revision: int | None = None,
     ) -> tuple[ModelDriverDefinition, DriverConnection]:
         if not connection.enabled:
             raise ModelUnavailableError(f"模型连接已禁用: {connection.connection_id}").exception()
@@ -1661,9 +1764,9 @@ class ModelsState:
         if selected.registration.definition.driver_id != connection.driver_id:
             raise DriverUnavailableError(f"model driver 不可用: {connection.driver_id}").exception()
         definition = selected.registration.definition
-        driver = scope.opened.get(connection.connection_id)
-        if driver is None:
-            driver = await definition.open(
+        holder = await scope.holder(connection, revision)
+        if holder.driver is None:
+            holder.driver = await definition.open(
                 _driver_connection_descriptor(connection),
                 credential
                 if credential is not None
@@ -1671,16 +1774,16 @@ class ModelsState:
                     connection.connection_id, connection.auth_identity
                 ),
             )
-            scope.holder(connection.connection_id).driver = driver
-            scope.opened[connection.connection_id] = driver
-        return definition, driver
+        return definition, holder.driver
 
     async def apply_change(self, command: ModelChange) -> SettingsReceipt:
         """Validate driver I/O under Models ownership before one store CAS."""
 
         async with self.context.runtime_scope():
             self._check_snapshot_service(MODEL_SETTINGS, self.settings)
-            return await self._apply_change(command)
+            receipt = await self._apply_change(command)
+            await self.pool.advance(receipt.revision)
+            return receipt
 
     async def discover_models(
         self,

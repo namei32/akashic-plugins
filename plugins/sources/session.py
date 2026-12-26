@@ -82,6 +82,8 @@ def _read_state(messages: Sequence[Message] | MessageReader, source: str) -> _Re
         if latest is None:
             return state
         state.latest_input = latest
+        if latest == state.head:
+            return state
         boundary = messages.latest_finished_output_seq(source, after_seq=latest, through_seq=state.head)
         state.boundary = -1 if boundary is None else boundary
         def consume(rows):
@@ -187,11 +189,14 @@ class SourceSession:
     async def accept(self, message_id: str, body: Input, *, when_idle: bool = False) -> Message:
         """先持久接纳，再使旧回复失效；ACK 不等待回复或旧工具排空。"""
         async def admit(slot: TaskSlot) -> Message:
-            existing = await self._reader.read_async(lambda reader: reader.get(message_id) is not None)
+            # 只有可能拒绝新输入时才需提前区分重放。writer 始终核对原正文与身份。
+            gate = self._restart_gate
+            check_replay = when_idle or (gate is not None and not gate.accepting)
+            existing = check_replay and await self._reader.read_async(lambda reader: reader.get(message_id) is not None)
             if not existing and when_idle and slot.current is not None and slot.current.active:
                 raise SourceBusy("目标会话正在回复")
-            if not existing and self._restart_gate is not None:
-                self._restart_gate.check_open()
+            if not existing and gate is not None:
+                gate.check_open()
             return await self._inputs.append_async(
                 message_id, body,
                 on_commit=lambda message, created: self._committed(slot, message, created, True),
@@ -468,6 +473,13 @@ class SourceSession:
         async def admit(slot: TaskSlot) -> Task | None:
             while True:
                 residual = slot.current
+                if residual is None:
+                    # 热更新时旧账本可能仍在服务。只有末行已确认为 Input 才能直接接纳。
+                    probe = getattr(self._reader, "try_input_head", None)
+                    if probe is not None:
+                        head = probe(self._source)
+                        if head is not None:
+                            break
                 hint = None if residual is None else residual.boundary_hint
                 state, committed = await self._reader.read_async(lambda reader: (
                     _read_state(reader, self._source), _read_boundary(reader, self._source, hint),
@@ -480,6 +492,7 @@ class SourceSession:
                     residual.supersede()
                 if not state.pending:
                     return None
+                head = state.head
                 break
 
             if self._restart_gate is not None and not self._restart_gate.accepting:
@@ -520,7 +533,7 @@ class SourceSession:
                     permit.release()
                 raise
             # 记录接纳时的来源边界；只有本任务之后的持久终态才允许 lane 让位。
-            task.boundary_hint = state.head
+            task.boundary_hint = head
             if permit is not None:
                 task.on_done(permit.release)
             return task

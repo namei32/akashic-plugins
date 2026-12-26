@@ -2,16 +2,19 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import os
 import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 from urllib.parse import unquote, urlparse
 
+from .codex_settings import codex_settings
 from .protocol import clean_terminal_title
+from .claude_meta import CLAUDE_PERMISSIONS, claude_record, claude_settings, read_claude_meta
 
 _SESSION_ID_RE = re.compile(r"^[0-9a-fA-F-]{6,80}$")
 _CODEX_ROLLOUT_ID_RE = re.compile(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?=\.jsonl$)")
@@ -279,22 +282,7 @@ _PERMISSION_ALIASES: dict[str, dict[str, str]] = {
         "always-proceed": "bypass",
         "dangerously-skip-permissions": "bypass",
     },
-    "claude": {
-        "ask": "default",
-        "default": "default",
-        "accept_edits": "accept_edits",
-        "accept-edits": "accept_edits",
-        "acceptedits": "accept_edits",
-        "plan": "plan",
-        "auto": "auto",
-        "dontask": "dont_ask",
-        "dont_ask": "dont_ask",
-        "dont-ask": "dont_ask",
-        "bypass": "bypass",
-        "bypasspermissions": "bypass",
-        "bypass_permissions": "bypass",
-        "dangerously-skip-permissions": "bypass",
-    },
+    "claude": CLAUDE_PERMISSIONS,
     "opencode": {
         "ask": "default",
         "default": "default",
@@ -432,6 +420,7 @@ def build_launch_args(
     effort: str = "",
     permission: str = "",
     *,
+    speed: str = "",
     mcp_script_path: str = "",
 ) -> list[str]:
     """按 Harness 原生 CLI 语义构造透传在 `herdr agent start ... --` 之后的参数。"""
@@ -444,12 +433,16 @@ def build_launch_args(
     if k == "codex":
         if m:
             args.extend(["-m", m])
-        if eff in {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}:
+        if eff in {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"}:
             args.extend(["-c", f'model_reasoning_effort="{eff}"'])
+        if speed in ("default", "fast", "ultrafast"):
+            args.extend(["-c", f'service_tier="{speed}"'])
         if mcp_script_path.strip():
+            # Codex 默认会过滤 stdio 子进程环境，桥接端需要真实窗格才能把 Design 发回原会话。
             args.extend([
                 "-c", 'mcp_servers.akashic.command="python3"',
                 "-c", f"mcp_servers.akashic.args=[{json.dumps(mcp_script_path.strip())}]",
+                "-c", 'mcp_servers.akashic.env_vars=["HERDR_PANE_ID","HC_TERMINAL_ID","AKASHIC_HERDR_PANE_ID"]',
             ])
         if perm == "bypass":
             args.append("--dangerously-bypass-approvals-and-sandbox")
@@ -464,7 +457,7 @@ def build_launch_args(
     elif k == "agy":
         if m:
             args.extend(["--model", m])
-        if eff in {"none", "low", "medium", "high", "xhigh", "max"}:
+        if eff in {"low", "medium", "high", "xhigh", "max"}:
             args.extend(["--effort", eff])
         if perm == "bypass":
             args.append("--dangerously-skip-permissions")
@@ -522,9 +515,14 @@ def _agy_app_roots() -> list[Path]:
 _AGY_ISO_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(.*)$")
 
 
-def _pane_id_matches_env(want_pane: str, env_raw: bytes) -> bool:
+def _pane_id_matches_env(want_pane: str, env_raw: bytes, herdr_session: str = "") -> bool:
     """精确匹配 HERDR_PANE_ID 或 HC_TERMINAL_ID（兼容 Herdr.app 的 hc:<id> 命名，对齐 Alma pJr）。"""
-    for item in env_raw.split(b"\x00"):
+    entries = env_raw.split(b"\x00")
+    if herdr_session and not want_pane.startswith("hc:"):
+        session = next((v[14:] for v in entries if v.startswith(b"HERDR_SESSION=")), b"default")
+        if session != herdr_session.encode():
+            return False
+    for item in entries:
         if item.startswith(b"HERDR_PANE_ID="):
             if item[14:].decode("utf-8", errors="ignore").strip() == want_pane:
                 return True
@@ -535,7 +533,7 @@ def _pane_id_matches_env(want_pane: str, env_raw: bytes) -> bool:
     return False
 
 
-def _scan_proc_for_pane(agent: str, pane_id: str, _cwd: str = "") -> tuple[str | None, bool]:
+def _scan_proc_for_pane(agent: str, pane_id: str, herdr_session: str = "") -> tuple[str | None, bool]:
     """扫描 /proc 精确匹配属于该 pane 的活进程及其打开的会话文件（对齐 Alma fJt，不做 cwd 串台回退）。
 
     返回 `(matched_value, pane_seen)`：
@@ -566,7 +564,7 @@ def _scan_proc_for_pane(agent: str, pane_id: str, _cwd: str = "") -> tuple[str |
             env_raw = (pdir / "environ").read_bytes()
         except OSError:
             continue
-        if not _pane_id_matches_env(want_pane, env_raw):
+        if not _pane_id_matches_env(want_pane, env_raw, herdr_session):
             continue
         pane_seen = True
         fd_dir = pdir / "fd"
@@ -822,11 +820,12 @@ def locate_local_transcript(
     pane_id: str = "",
     terminal_title: str = "",
     *,
+    herdr_session: str = "",
     since_ms: float = 0.0,
     excluded_ids: set[str] | frozenset[str] | None = None,
     has_cwd_rival: bool = False,
 ) -> Path | None:
-    """将 pane.agent_session 映射到本机落盘 Transcript 文件，缺失时按终端标题、/proc 与时间窗回退发现（对齐 Alma jGe/zP）。"""
+    """将 pane.agent_session 映射到本机落盘 Transcript 文件，缺失时依次检查进程、终端标题和时间窗。"""
     if kind == "path" and value:
         p = Path(value).expanduser()
         return p if p.is_file() else None
@@ -835,9 +834,12 @@ def locate_local_transcript(
     if a == "agy":
         conv_id = value.strip().lower() if value and _SESSION_ID_RE.match(value) else ""
         if not conv_id:
-            proc_hit, _pane_seen = _scan_proc_for_pane("agy", pane_id)
+            proc_hit, pane_seen = _scan_proc_for_pane("agy", pane_id, herdr_session)
             if proc_hit and _SESSION_ID_RE.match(proc_hit):
                 conv_id = proc_hit.lower()
+            elif pane_seen:
+                # 活进程已就位但尚未打开 presence/<uuid>.lock，等待其落盘而非回退到历史会话。
+                return None
         if not conv_id and cwd and not has_cwd_rival:
             conv_id = _locate_agy_by_summaries_db(cwd, since_ms=since_ms, excluded_ids=excluded_ids) or ""
         if not conv_id:
@@ -849,60 +851,22 @@ def locate_local_transcript(
         return None
     if a == "codex":
         if not value or not _SESSION_ID_RE.match(value):
-            excl = {str(x).lower() for x in (excluded_ids or ()) if x}
+            # 不同终端可以有完全相同的首条提示。打开的 rollout 比标题更可靠。
+            proc_hit, pane_seen = _scan_proc_for_pane("codex", pane_id, herdr_session)
+            if proc_hit and Path(proc_hit).is_file():
+                return Path(proc_hit)
+            if pane_seen and has_cwd_rival:
+                return None  # 新进程尚未写入，标题可能仍属于同目录的另一个会话。
             cleaned_tt = clean_terminal_title(terminal_title)
             if cleaned_tt:
                 id_by_name, _ = _codex_session_index()
                 matched_id = id_by_name.get(cleaned_tt.lower())
-                if matched_id and matched_id.lower() not in excl:
+                if matched_id and matched_id not in (excluded_ids or ()):
                     hit = locate_local_transcript("codex", "id", matched_id, cwd)
                     if hit:
                         return hit
-                # 兜底查 state_*.sqlite（与远端桥一致，并优先匹配 cwd）
-                codex_home = Path(os.environ.get("CODEX_HOME") or home / ".codex")
-                resolved_cwd = ""
-                if cwd:
-                    try:
-                        resolved_cwd = str(Path(cwd).expanduser().resolve())
-                    except OSError:
-                        resolved_cwd = ""
-                try:
-                    dbs = sorted(codex_home.glob("state_*.sqlite"), key=lambda p: p.stat().st_mtime, reverse=True)
-                except OSError:
-                    dbs = []
-                for dbp in dbs:
-                    con: sqlite3.Connection | None = None
-                    try:
-                        con = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True, timeout=1.0)
-                        rows = con.execute(
-                            "SELECT id, rollout_path, cwd FROM threads WHERE lower(name) = ? ORDER BY updated_at DESC LIMIT 8",
-                            (cleaned_tt.lower(),),
-                        ).fetchall()
-                    except (sqlite3.Error, OSError):
-                        continue
-                    finally:
-                        if con is not None:
-                            con.close()
-                    fallback_hit: Path | None = None
-                    for tid, rpath, rcwd in rows:
-                        if not isinstance(tid, str) or tid.lower() in excl:
-                            continue
-                        cand = Path(rpath) if isinstance(rpath, str) and rpath and Path(rpath).is_file() else locate_local_transcript("codex", "id", tid, cwd)
-                        if not cand:
-                            continue
-                        if resolved_cwd and isinstance(rcwd, str) and rcwd:
-                            try:
-                                if str(Path(rcwd).expanduser().resolve()) == resolved_cwd:
-                                    return cand
-                            except OSError:
-                                pass
-                        if fallback_hit is None:
-                            fallback_hit = cand
-                    if fallback_hit:
-                        return fallback_hit
-            proc_hit, _pane_seen = _scan_proc_for_pane("codex", pane_id)
-            if proc_hit and Path(proc_hit).is_file():
-                return Path(proc_hit)
+            if pane_seen:
+                return None
             if has_cwd_rival:
                 return None
             return _locate_codex_by_cwd(cwd, since_ms=since_ms, excluded_ids=excluded_ids)
@@ -922,29 +886,10 @@ def locate_local_transcript(
                     if mtime > best_mtime:
                         best, best_mtime = p, mtime
         return best
+    if not value or not _SESSION_ID_RE.match(value):
+        return None
     if a == "claude":
         proj_root = Path(os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude") / "projects"
-        if not value or not _SESSION_ID_RE.match(value):
-            if not cwd or has_cwd_rival or since_ms <= 0.0:
-                return None
-            slug = re.sub(r"[^A-Za-z0-9]", "-", cwd)
-            proj_dir = proj_root / slug
-            if not proj_dir.is_dir():
-                return None
-            excl = {str(x).lower() for x in (excluded_ids or ()) if x}
-            cutoff_s = (since_ms - 5000.0) / 1000.0
-            best_p: Path | None = None
-            best_mt = -1.0
-            for cand in proj_dir.glob("*.jsonl"):
-                if cand.stem.lower() in excl or not _SESSION_ID_RE.match(cand.stem):
-                    continue
-                try:
-                    mt = cand.stat().st_mtime
-                except OSError:
-                    continue
-                if mt >= cutoff_s and mt > best_mt:
-                    best_p, best_mt = cand, mt
-            return best_p
         if cwd:
             slug = re.sub(r"[^A-Za-z0-9]", "-", cwd)
             cand = proj_root / slug / f"{value}.jsonl"
@@ -1170,6 +1115,8 @@ def _extract_codex_js_calls(code: str) -> tuple[list[tuple[str, dict[str, Any]]]
             args: dict[str, Any] = {"command": cmd}
             if parsed.get("workdir"):
                 args["workdir"] = str(parsed["workdir"])
+            if parsed.get("sandbox_permissions") == "require_escalated":
+                args["sandbox_permissions"] = "require_escalated"
             if parsed.get("justification"):
                 args["justification"] = str(parsed["justification"])
             calls.append(("Bash", args))
@@ -1245,7 +1192,7 @@ def _parse_codex_cell_output(out: Any) -> tuple[list[dict[str, Any]], str, bool]
         if clean.startswith("["):
             try:
                 arr = json.loads(clean)
-                if isinstance(arr, list) and len(arr) == 2 and isinstance(arr[1], dict):
+                if isinstance(arr, list) and len(arr) == 2 and type(arr[0]) is int and isinstance(arr[1], dict):
                     parsed_entries.append(arr[1])
                     continue
                 if isinstance(arr, list) and all(isinstance(x, dict) for x in arr):
@@ -1288,6 +1235,70 @@ def _normalize_codex_call(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]
     return _humanize_mcp_tool_name(raw_name), args
 
 
+def _codex_command_completed(
+    event: dict[str, Any], pending: dict[str, dict[str, Any]], fallback_id: str, ts: Any,
+) -> dict[str, Any]:
+    """命令可能在 JS 返回、甚至本轮中断后才结束，优先认进程，再认命令和工作目录。"""
+    command = _strip_shell_wrapper(event.get("command") or "").strip()
+    cwd = str(event.get("cwd") or "")
+    if cwd.startswith("file://"):
+        cwd = unquote(urlparse(cwd).path)
+    process = str(event.get("process_id") or "")
+    key = str(event.get("id") or fallback_id)
+    row = pending.get("__execution__:" + key)
+
+    # 1. 同文并行命令的进程号不同。多次等待同一个命令也只更新一张卡片。
+    if row is None:
+        fallback = None
+        for candidate in pending.values():
+            tool = candidate.get("tool")
+            if not tool or tool["name"] != "Bash" or tool.get("execution_id"):
+                continue
+            if process and tool.get("process_id"):
+                if process == tool["process_id"]:
+                    row = candidate
+                    break
+                continue
+            if tool["done"]:
+                continue
+            args = tool["input"]
+            asked = str(args.get("command") or "").strip()
+            directory = str(args.get("workdir") or "")
+            # JS 中的变量名和相对路径不是已解析的 cwd，只有两个绝对路径才能排除匹配。
+            if asked == clip_text(command, 4000) and (not cwd or not directory.startswith("/") or directory == cwd):
+                fallback = fallback or candidate
+        row = row or fallback
+
+    # 2. 尾页可能从命令的结束事件开始，也可能根本没有可静态提取的 JS 命令。
+    if row is None:
+        row = {"id": key, "kind": "tool", "time": ts, "tool": {"id": key, "name": "Bash", "input": {}}}
+    pending["__execution__:" + key] = row
+    tool = row["tool"]
+    if command:
+        tool["input"]["command"] = clip_text(command, 4000)
+    if cwd:
+        tool["input"]["workdir"] = cwd
+    tool["summary"] = summarize_tool("Bash", tool["input"])
+    exit_code = event.get("exit_code")
+    status = event.get("status")
+    failed = status in ("failed", "declined", "cancelled") or (type(exit_code) is int and exit_code != 0)
+    result = _ANSI_RE.sub("", str(event.get("aggregated_output") or "")).strip()
+    if not result and failed:
+        result = "命令未获批准" if status == "declined" else f"命令失败（{exit_code if exit_code is not None else status}）"
+    tool.update(result=clip_text(result, 6000) or None, done=True, is_error=failed, execution_id=key)
+    if type(exit_code) is int:
+        tool["exit_code"] = exit_code
+    return row
+
+
+def _running_cell(output: Any) -> str:
+    if isinstance(output, list) and output and isinstance(output[0], dict):
+        output = output[0].get("text")
+    if isinstance(output, str) and (match := re.match(r"^Script running with cell ID (\S+)", output)):
+        return match[1]
+    return ""
+
+
 def parse_codex_chunk(
     raw: bytes,
     pending_tools: dict[str, dict[str, Any]],
@@ -1312,11 +1323,15 @@ def parse_codex_chunk(
             obj = json.loads(line.decode("utf-8", errors="replace"))
         except json.JSONDecodeError:
             continue
-        rec_type = obj.get("type")
-        payload = obj.get("payload")
-        if not isinstance(payload, dict):
+        if not isinstance(obj, dict):
             continue
-        ts = obj.get("timestamp")
+        record: dict[str, Any] = obj
+        rec_type = record.get("type")
+        data = record.get("payload")
+        if not isinstance(data, dict):
+            continue
+        payload: dict[str, Any] = data
+        ts = record.get("timestamp")
         item_id = str(payload.get("id") or _hash_id("codex", line))
 
         if rec_type == "session_meta":
@@ -1330,12 +1345,7 @@ def parse_codex_chunk(
 
         if rec_type == "turn_context":
             if settings is not None:
-                if payload.get("model"):
-                    settings["model"] = str(payload["model"])
-                if payload.get("effort"):
-                    settings["effort"] = str(payload["effort"])
-                if payload.get("cwd"):
-                    settings["cwd"] = str(payload["cwd"])
+                settings.update(codex_settings(payload))
             continue
 
         if rec_type == "compacted":
@@ -1347,34 +1357,16 @@ def parse_codex_chunk(
             if ev_type == "turn_aborted":
                 items.append({"id": item_id, "kind": "notice", "time": ts, "text": "本轮已中断"})
             elif ev_type == "thread_settings_applied" and settings is not None:
-                if payload.get("model"):
-                    settings["model"] = str(payload["model"])
-                if payload.get("effort") or payload.get("reasoning_effort"):
-                    settings["effort"] = str(payload.get("effort") or payload.get("reasoning_effort"))
+                settings.update(codex_settings(payload))
             elif ev_type == "item_completed":
                 ev_item = payload.get("item")
                 if isinstance(ev_item, dict) and ev_item.get("type") == "CommandExecution":
-                    cmd_str = _strip_shell_wrapper(ev_item.get("command") or "")
-                    agg = _ANSI_RE.sub("", str(ev_item.get("aggregated_output") or "")).strip()
-                    ec = ev_item.get("exit_code")
-                    st = str(ev_item.get("status") or "")
-                    failed = st in {"failed", "declined"} or (isinstance(ec, int) and ec != 0)
-                    # Match pending Bash sub-call by command text first.
-                    matched: dict[str, Any] | None = None
-                    for cand in pending_tools.values():
-                        t = cand.get("tool")
-                        if not isinstance(t, dict) or t.get("name") != "Bash" or t.get("done"):
-                            continue
-                        if str((t.get("input") or {}).get("command") or "").strip() == cmd_str.strip():
-                            matched = cand
-                            break
-                    if matched:
-                        matched["tool"]["result"] = clip_text(agg, 6000) if agg else None
-                        matched["tool"]["is_error"] = failed
-                        matched["tool"]["done"] = True
-                        if matched["id"] not in emitted:
-                            emitted.add(matched["id"])
-                            items.append(matched)
+                    completed = _codex_command_completed(ev_item, pending_tools, item_id, ts)
+                    if completed["id"] not in emitted:
+                        emitted.add(completed["id"])
+                        items.append(completed)
+                    if ev_item.get("status") == "declined":
+                        items.append({"id": item_id + ":declined", "kind": "notice", "time": ts, "text": "命令未获批准"})
             continue
 
         if rec_type != "response_item":
@@ -1385,19 +1377,18 @@ def parse_codex_chunk(
             if role not in {"user", "assistant"}:
                 continue
             raw_parts = payload.get("content")
-            if isinstance(raw_parts, str):
-                parts: list[Any] = [{"type": "text", "text": raw_parts}]
-            else:
-                parts = raw_parts if isinstance(raw_parts, list) else []
+            parts: list[Any] = raw_parts if isinstance(raw_parts, list) else []
             texts = [
                 str(p.get("text") or "")
                 for p in parts
-                if isinstance(p, dict) and p.get("type") in {"input_text", "output_text", "text"}
+                if isinstance(p, dict) and p.get("type") in {"input_text", "output_text"}
             ]
             body = "\n".join(texts).strip()
             if role == "user":
                 stripped = body.lstrip()
-                if any(stripped.startswith(pref) for pref in _CODEX_SYS_PREFIXES):
+                if stripped.startswith(_CODEX_SYS_PREFIXES) or (
+                    stripped.startswith("Host notice:") and ">>> RETAINED USER INSTRUCTIONS START" in stripped
+                ):
                     continue
                 images = _merge_attached_images(
                     body,
@@ -1426,6 +1417,10 @@ def parse_codex_chunk(
             call_id = str(payload.get("call_id") or item_id)
             raw_name = str(payload.get("name") or "")
             if ptype == "function_call" and raw_name == "wait":
+                _, args = _normalize_codex_call(payload)
+                waiting = pending_tools.pop(f"__running__:{args.get('cell_id')}", None)
+                if waiting:
+                    pending_tools[f"__wait__:{call_id}"] = waiting
                 continue
             if ptype == "custom_tool_call" and raw_name == "exec":
                 code_str = str(payload.get("input") or "")
@@ -1451,6 +1446,12 @@ def parse_codex_chunk(
                         }
                         if sname == "apply_patch" and isinstance(sargs.get("patch"), str):
                             tool_item["tool"]["diff"] = _patch_to_unified_diff(sargs["patch"])
+                        if sargs.get("sandbox_permissions") == "require_escalated":
+                            why = sargs.get("justification") or tool_item["tool"]["summary"] or ""
+                            items.append({
+                                "id": sub_item_id + ":ask", "kind": "notice", "time": ts,
+                                "text": clip_text(f"请求额外权限 {why}".strip(), 500),
+                            })
                         pending_tools[sub_id] = tool_item
                         sub_ids.append(sub_id)
                         emitted.add(sub_item_id)
@@ -1478,6 +1479,13 @@ def parse_codex_chunk(
         elif ptype in {"function_call_output", "custom_tool_call_output"}:
             call_id = str(payload.get("call_id") or "")
             out = payload.get("output")
+            waited = pending_tools.pop(f"__wait__:{call_id}", None)
+            if waited:
+                call_id = waited["call_id"]
+            running = _running_cell(out)
+            if running:
+                pending_tools[f"__running__:{running}"] = {"call_id": call_id}
+                continue
             cell_ref = pending_tools.get(f"__cell__:{call_id}")
             if cell_ref and isinstance(cell_ref.get("sub_ids"), list):
                 entries, plain, script_failed = _parse_codex_cell_output(out)
@@ -1487,11 +1495,25 @@ def parse_codex_chunk(
                     if not sub_item or not isinstance(sub_item.get("tool"), dict):
                         continue
                     tool_obj = sub_item["tool"]
+                    if tool_obj.get("execution_id"):
+                        continue  # CommandExecution 已给出退出码，不能被 JS 摘要覆盖。
                     if idx < len(entries):
                         ent = entries[idx]
                         out_txt = _ANSI_RE.sub("", str(ent.get("output") or ent.get("error") or "")).strip()
                         ec = ent.get("exit_code")
-                        failed = script_failed or bool(ent.get("error")) or (isinstance(ec, int) and ec != 0)
+                        if type(ec) is int:
+                            tool_obj["exit_code"] = ec
+                        if (
+                            tool_obj["name"] == "Bash" and ent.get("session_id") is not None
+                            and ec is None and not (script_failed or payload.get("is_error") or ent.get("error"))
+                        ):
+                            tool_obj["process_id"] = str(ent["session_id"])
+                            tool_obj.update(done=False, result=clip_text(out_txt, 6000) or None)
+                            if sub_item["id"] not in emitted:
+                                emitted.add(sub_item["id"])
+                                items.append(sub_item)
+                            continue
+                        failed = script_failed or bool(payload.get("is_error")) or bool(ent.get("error")) or (isinstance(ec, int) and ec != 0)
                         if tool_obj.get("name") == "apply_patch" and not out_txt and not failed:
                             # Show clean unified diff as result for apply_patch!
                             diff_txt = tool_obj.get("diff") or ""
@@ -1502,6 +1524,11 @@ def parse_codex_chunk(
                             tool_obj["result"] = None
                         tool_obj["is_error"] = failed
                     elif not tool_obj.get("done"):
+                        if (
+                            tool_obj.get("name") == "Bash" and not script_failed and not payload.get("is_error")
+                            and (not plain or waited)
+                        ):
+                            continue
                         if tool_obj.get("name") == "apply_patch" and not script_failed:
                             diff_txt = tool_obj.get("diff") or ""
                             tool_obj["result"] = clip_text(diff_txt, 6000) if diff_txt else "已应用修改"
@@ -1518,11 +1545,24 @@ def parse_codex_chunk(
             if not found_codex_tool or not isinstance(found_codex_tool.get("tool"), dict):
                 continue
             tool_item = found_codex_tool
+            if tool_item["tool"].get("execution_id"):
+                continue
             entries, plain, script_failed = _parse_codex_cell_output(out)
             if entries:
                 ent = entries[0]
                 text = _ANSI_RE.sub("", str(ent.get("output") or ent.get("error") or "")).strip()
                 ec = ent.get("exit_code")
+                if type(ec) is int:
+                    tool_item["tool"]["exit_code"] = ec
+                if (
+                    tool_item["tool"]["name"] == "Bash" and ent.get("session_id") is not None
+                    and ec is None and not (script_failed or payload.get("is_error") or ent.get("error"))
+                ):
+                    tool_item["tool"].update(done=False, result=clip_text(text, 6000) or None, process_id=str(ent["session_id"]))
+                    if tool_item["id"] not in emitted:
+                        emitted.add(tool_item["id"])
+                        items.append(tool_item)
+                    continue
                 failed = script_failed or bool(payload.get("is_error")) or bool(ent.get("error")) or (isinstance(ec, int) and ec != 0)
             else:
                 text = plain
@@ -1614,27 +1654,137 @@ def _extract_agy_user_text(raw_content: str, settings: dict[str, Any] | None = N
     return _AGY_META_STRIP_RE.sub("", raw_content).strip()
 
 
-def _load_agy_full_map(transcript_path: Path | None) -> dict[int, dict[str, Any]]:
-    if not transcript_path:
-        return {}
+_AGY_CUT = re.compile(r"<truncated [0-9]+ bytes>")
+
+
+def _agy_strings(record: dict[str, Any]) -> dict[str, str]:
+    """仅比较 Agy 会裁短的正文字段和工具参数。"""
+    fields = {k: v for k in ("content", "thinking", "error") if isinstance(v := record.get(k), str) and v}
+    raw_calls = record.get("tool_calls")
+    calls: list[Any] = raw_calls if isinstance(raw_calls, list) else []
+    for idx, entry in enumerate(calls):
+        if not isinstance(entry, dict):
+            continue
+        call: dict[str, Any] = entry
+        if isinstance(call.get("args"), dict):
+            args: dict[str, Any] = call["args"]
+            for k, v in args.items():
+                if isinstance(v, str) and v:
+                    fields[f"{idx}/{call.get('name')}/{k}"] = v
+    return fields
+
+
+def _agy_truncated(record: dict[str, Any]) -> bool:
+    return bool(record.get("truncated_fields")) or any(_AGY_CUT.search(v) for v in _agy_strings(record).values())
+
+
+def _agy_record(line: bytes) -> dict[str, Any] | None:
+    try:
+        value = json.loads(line.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(value, dict):
+        return None
+    record: dict[str, Any] = value
+    return record if type(record.get("step_index")) is int else None
+
+
+def agy_truncated_steps(raw: bytes) -> list[int]:
+    """本地和 SSH 只读取本次增量中可能被截断的步骤。"""
+    steps: set[int] = set()
+    for line in raw.splitlines():
+        if b'"truncated_fields"' not in line and b'truncated ' not in line:
+            continue
+        record = _agy_record(line)
+        if record and _agy_truncated(record):
+            steps.add(record["step_index"])
+    return sorted(steps)
+
+
+def _agy_full_matches(compact: dict[str, Any], full: dict[str, Any]) -> bool:
+    """回退会复用步骤号，仅在时间与可见片段相符时使用完整副本。"""
+    if full.get("step_index") != compact["step_index"] or full.get("type") != compact.get("type"):
+        return False
+    if full.get("status") and compact.get("status") and full["status"] != compact["status"]:
+        return False
+    created, other = compact.get("created_at"), full.get("created_at")
+    if created and other and created != other:
+        # 同一时间可以分别以秒和毫秒写入。拒绝明显来自别轮的副本。
+        a, b = _parse_agy_iso_ms(created), _parse_agy_iso_ms(other)
+        if not a or not b or abs(a - b) >= 1000:
+            return False
+    whole = _agy_strings(full)
+    matched = False
+    for key, part in _agy_strings(compact).items():
+        text = whole.get(key, "")
+        pieces = _AGY_CUT.split(part, maxsplit=1)
+        prefix = pieces[0].rstrip("\r\n\ufffd")
+        suffix = pieces[1].lstrip("\r\n\ufffd") if len(pieces) > 1 else ""
+        if not text.startswith(prefix) or not text.endswith(suffix):
+            return False
+        matched |= bool(prefix or suffix)
+    return matched or bool(created and created == other)
+
+
+def load_agy_full_map(transcript_path: Path, steps: set[int]) -> dict[int, dict[str, Any]]:
+    """逐行扫描所需的完整步骤；一条坏记录不影响其后的有效行。"""
     full_file = transcript_path.with_name("transcript_full.jsonl")
-    if not full_file.is_file():
-        return {}
     by_step: dict[int, dict[str, Any]] = {}
     try:
-        raw_lines = full_file.read_bytes().splitlines()
-    except OSError:
+        with full_file.open("rb") as stream:
+            for line in stream:
+                if not line.endswith(b"\n"):
+                    break
+                head = re.match(rb'^\s*\{\s*"step_index"\s*:\s*(\d+)\b', line)
+                if head and int(head[1]) not in steps:
+                    continue
+                record = _agy_record(line)
+                if record and record["step_index"] in steps:
+                    by_step[record["step_index"]] = record
+    except FileNotFoundError:
         return {}
-    for line in raw_lines:
-        if not line.strip():
-            continue
-        try:
-            obj = json.loads(line.decode("utf-8", errors="replace"))
-        except json.JSONDecodeError:
-            continue
-        if isinstance(obj, dict) and isinstance(obj.get("step_index"), int):
-            by_step[obj["step_index"]] = obj
     return by_step
+
+
+def _apply_agy_result(item: dict[str, Any], rec: dict[str, Any]) -> None:
+    """工具进度与最终结果更新同一行，并保留失败原因。"""
+    tool = item["tool"]
+    status = rec.get("status")
+    pieces = [str(rec.get("content") or "").strip(), str(rec.get("error") or "").strip()]
+    cleaned = _AGY_TS_HEADER_RE.sub("", _ANSI_RE.sub("", "\n".join(dict.fromkeys(filter(None, pieces))))).strip()
+    failed = status in ("ERROR", "FAILED", "CANCELLED", "CANCELED") or bool(rec.get("error"))
+    tool.update(done=status != "RUNNING", is_error=failed, result=clip_text(cleaned, 6000) or None)
+    if tool["done"] and not failed and cleaned:
+        _attach_visual_design_markers(tool, cleaned)
+
+
+def _agy_late_updates(
+    waiting: dict[int, dict[str, Any]],
+    pending: dict[str, dict[str, Any]],
+    full_map: dict[int, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """原始步骤晚到时仅更新已有项；不重复消费工具队列或恢复过期模型。"""
+    updates: dict[str, dict[str, Any]] = {}
+    for step, entry in list(waiting.items()):
+        full = full_map.get(step)
+        if not full or not _agy_full_matches(entry["compact"], full):
+            continue
+        del waiting[step]
+        if full.get("type") in _AGY_RESULT_RECORD_TYPES:
+            previous = pending.get(entry.get("tool_id", ""))
+            if previous:
+                _apply_agy_result(previous, full)
+                updates[previous["id"]] = previous
+            continue
+        # 只投影该步骤。工具的返回值可能已经落到原卡片。
+        for row in parse_agy_chunk(json.dumps(full).encode(), {}):
+            previous = pending.get(row["id"])
+            if row["kind"] == "tool" and previous:
+                for key in ("name", "input", "summary"):
+                    previous["tool"][key] = row["tool"][key]
+                row = previous
+            updates[row["id"]] = row
+    return list(updates.values())
 
 
 def parse_agy_chunk(
@@ -1652,42 +1802,52 @@ def parse_agy_chunk(
     emitted: set[str] = set()
     last_step_holder = pending_tools.setdefault("__agy_last_step__", {"step": -1})
 
-    records: list[dict[str, Any]] = []
-    for line in raw.splitlines():
-        if not line.strip():
-            continue
-        try:
-            rec = json.loads(line.decode("utf-8", errors="replace"))
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(rec, dict) or not isinstance(rec.get("step_index"), int):
-            continue
-        records.append(rec)
+    records = [record for line in raw.splitlines() if (record := _agy_record(line))]
 
-    # Keep the latest occurrence of each step_index without dropping higher-step replies on async out-of-order updates.
-    seen_steps: set[int] = set()
+    # Drop superseded steps on rewind (keep latest occurrence of any rewound step_index).
     kept: list[dict[str, Any]] = []
+    min_step: int | None = None
     for rec in reversed(records):
         st = int(rec["step_index"])
-        if st in seen_steps:
+        if min_step is not None and st >= min_step:
             continue
-        seen_steps.add(st)
+        min_step = st
         kept.append(rec)
     kept.reverse()
 
-    for rec in kept:
-        if rec.get("truncated_fields"):
-            if full_map is None:
-                full_map = _load_agy_full_map(transcript_path)
-            rec = full_map.get(rec["step_index"], rec)
+    # 1. 回退可能发生在两批增量之间，旧步骤不再接收迟到的回执。
+    waiting: dict[int, dict[str, Any]] = last_step_holder.setdefault("waiting", {})
+    if kept and kept[0]["step_index"] <= last_step_holder["step"]:
+        last_step_holder["rewound"] = True
+        waiting.clear()
+        fifo.clear()
 
+    # 2. 先修正上一批的显示，再处理新步骤，保持同一工具的队列位置。
+    truncated = {int(r["step_index"]) for r in kept if _agy_truncated(r)}
+    if (truncated or waiting) and full_map is None and transcript_path:
+        full_map = load_agy_full_map(transcript_path, truncated | set(waiting))
+    if waiting and full_map:
+        items.extend(_agy_late_updates(waiting, pending_tools, full_map))
+        emitted.update(i["id"] for i in items)
+
+    for rec in kept:
         step = int(rec["step_index"])
+        if step in truncated:
+            full = (full_map or {}).get(step)
+            if full and _agy_full_matches(rec, full):
+                rec = full
+            else:
+                # 仅缓存最近的紧凑记录；更早的记录由历史翻页重新读取。
+                waiting[step] = {"compact": rec}
+                if len(waiting) > 16:
+                    del waiting[next(iter(waiting))]
         last_step_holder["step"] = step
         mid = f"agy:{step}"
         ts = rec.get("created_at")
         rtype = str(rec.get("type") or "")
 
         if rtype == "USER_INPUT":
+            fifo.clear()
             raw_content = str(rec.get("content") or "")
             text = _extract_agy_user_text(raw_content, settings)
             images = _merge_attached_images(
@@ -1738,18 +1898,19 @@ def parse_agy_chunk(
                 continue
             is_running_step = rec.get("status") == "RUNNING"
             tool_item = fifo[0] if is_running_step else fifo.pop(0)
-            raw_res = str(rec.get("content") or rec.get("error") or "")
-            cleaned = _AGY_TS_HEADER_RE.sub("", _ANSI_RE.sub("", raw_res)).strip()
-            tool_item["tool"]["is_error"] = rec.get("status") == "ERROR"
-            tool_item["tool"]["done"] = not is_running_step
-            if not is_running_step and not tool_item["tool"]["is_error"] and cleaned:
-                _attach_visual_design_markers(tool_item["tool"], cleaned)
-            tool_item["tool"]["result"] = clip_text(cleaned, 6000) if cleaned else None
+            # 后续进度取代之前的进度，迟到的完整 RUNNING 不可覆盖 DONE。
+            for old_step, entry in list(waiting.items()):
+                if entry.get("tool_id") == tool_item["id"]:
+                    del waiting[old_step]
+            if step in waiting:
+                waiting[step]["tool_id"] = tool_item["id"]
+            _apply_agy_result(tool_item, rec)
             if tool_item["id"] not in emitted:
                 emitted.add(tool_item["id"])
                 items.append(tool_item)
         elif rtype == "ERROR_MESSAGE":
-            err = str(rec.get("error") or "").strip()
+            fifo.clear()
+            err = str(rec.get("error") or rec.get("content") or "").strip()
             if err:
                 items.append({"id": mid, "kind": "notice", "time": ts, "text": clip_text(err, 2000)})
         elif rtype == "CHECKPOINT":
@@ -1757,41 +1918,175 @@ def parse_agy_chunk(
     return items
 
 
+_CLAUDE_TEAM = re.compile(r'<teammate-message\b([^>]*)>(.*?)</teammate-message>', re.DOTALL)
+_CLAUDE_REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
+
+
+def _is_json_object(value: object) -> TypeGuard[dict[str, Any]]:
+    return isinstance(value, dict)
+
+
+def _claude_tag(text: str, tag: str) -> str:
+    match = re.search(rf"<{tag}>(.*?)</{tag}>", text, re.DOTALL)
+    return html.unescape(match[1]).strip() if match else ""
+
+
+def _claude_team_report(attrs: str, body: str) -> str:
+    """队友的正文可能是纯文本，也可能是 Claude 的结构化通知。"""
+    sender = re.search(r'\bteammate_id="([^"]*)"', attrs)
+    name = html.unescape(sender[1]) if sender else ""
+    if body.startswith("{"):
+        try:
+            data = json.loads(body)
+        except json.JSONDecodeError:
+            data = None
+        if _is_json_object(data):
+            if not name and isinstance(data.get("from"), str):
+                name = data["from"]
+            for key in ("result", "message", "content", "text", "summary", "reason", "subject", "type"):
+                value = data.get(key)
+                if isinstance(value, str) and value.strip():
+                    body = value.strip()
+                    break
+    return f"[队友 {name}] {body}" if name else f"[队友] {body}"
+
+
+def _claude_input(text: str, uid: str, ts: Any, *, queued: bool = False) -> list[dict[str, Any]]:
+    """Claude 把后台回执、跨会话消息和本地命令都写在 user 行，只有人的输入算作指令。"""
+    text = _CLAUDE_REMINDER.sub("", text).strip()
+    row: dict[str, Any] = {"id": uid, "kind": "notice", "time": ts}
+
+    # 1. 只识别行首的协议封装，保留用户引用标签的普通句子。
+    if text.startswith("<task-notification>"):
+        if queued:
+            return []
+        summary = _claude_tag(text, "summary") or _claude_tag(text, "status")
+        result = _claude_tag(text, "result")
+        task = _claude_tag(text, "task-id")
+        label = f"[后台任务 {task}]" if task else "[后台任务]"
+        body = "\n".join(part for part in (summary, result) if part)
+        return [{**row, "text": clip_text(f"{label} {body}".strip(), 8000)}]
+    team = text.removeprefix("Another Claude session sent a message:").lstrip()
+    if team.startswith("<teammate-message"):
+        if queued:
+            return []
+        return [
+            {**row, "id": f"{uid}:team:{i}", "text": clip_text(_claude_team_report(m[1], m[2].strip()), 8000)}
+            for i, m in enumerate(_CLAUDE_TEAM.finditer(team))
+        ]
+    if text.startswith(("<command-name>", "<command-message>", "<local-command-")):
+        command = _claude_tag(text, "command-name")
+        args = _claude_tag(text, "command-args")
+        output = _claude_tag(text, "local-command-stdout") or _claude_tag(text, "local-command-stderr")
+        records: list[dict[str, Any]] = []
+        if command:
+            records.append({**row, "text": f"/{command.lstrip('/')} {args}".rstrip()})
+        if output:
+            records.append({**row, "id": uid + ":out", "text": clip_text(_ANSI_RE.sub("", output), 8000)})
+        return records
+    if text.startswith("[Request interrupted"):
+        return [{**row, "text": "用户中断了请求"}]
+    if text.startswith(("<bash-input>", "<bash-stdout>", "<bash-stderr>", "<user-prompt-submit-hook>")):
+        return [{**row, "text": clip_text(_ANSI_RE.sub("", text), 8000)}]
+
+    # 2. 普通输入与排队后已被吸收的补充要求共用原有消息表示。
+    images = _merge_attached_images(text, [])
+    if not text and not images:
+        return []
+    row.update(kind="user", text=text)
+    if images:
+        row["images"] = images
+    if queued:
+        row["queued"] = True
+    return [row]
+
+
+def _claude_system(rec: dict[str, Any], uid: str, ts: Any) -> list[dict[str, Any]]:
+    """仅保留人能看到的本地命令、警告和离开期间的摘要。"""
+    raw = rec.get("content")
+    if not isinstance(raw, str):
+        return []
+    subtype = rec.get("subtype")
+    if subtype == "local_command":
+        return [row for row in _claude_input(raw, uid, ts) if row["kind"] == "notice"]
+    if subtype == "away_summary":
+        raw = raw.strip().removesuffix("(disable recaps in /config)")
+    elif subtype != "informational" or rec.get("level") not in ("warning", "error"):
+        return []
+    text = _ANSI_RE.sub("", raw).strip()
+    return [{"id": uid, "kind": "notice", "time": ts, "text": clip_text(text, 8000)}] if text else []
+
+
+def _finish_claude_task(text: str, pending: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+    """只使用匹配调用的内联结果，不打开事件中的 output-file 路径。"""
+    source = pending.get(_claude_tag(text, "tool-use-id"))
+    if not source or not source["tool"].get("background"):
+        return None
+    status = _claude_tag(text, "status")
+    if status not in ("completed", "failed", "killed", "cancelled", "stopped"):
+        return None
+    result = _claude_tag(text, "result") or _claude_tag(text, "summary")
+    source["tool"].update(done=True, is_error=status != "completed", result=clip_text(result, 6000))
+    source["tool"].pop("task_summary", None)
+    return source
+
+
 def parse_claude_chunk(
     raw: bytes,
     pending_tools: dict[str, dict[str, Any]],
     settings: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
+    """解析 Claude 主会话，异步委托由后续同一 tool-use-id 的回执结算。"""
     items: list[dict[str, Any]] = []
     emitted: set[str] = set()
     for line in raw.splitlines():
-        if not line.strip() or b'"message"' not in line:
+        if not any(key in line for key in (
+            b'"message"', b'"permissionMode"', b'"queued_command"', b'"local_command"', b'"informational"', b'"away_summary"',
+        )):
             continue
-        try:
-            rec = json.loads(line.decode("utf-8", errors="replace"))
-        except json.JSONDecodeError:
+        rec = claude_record(line)
+        if not rec:
             continue
-        if rec.get("isMeta") or rec.get("isSidechain"):
-            continue
+        if settings is not None:
+            settings.update(claude_settings(rec))
         rtype = rec.get("type")
-        if rec.get("isCompactSummary"):
-            items.append({"id": str(rec.get("uuid") or _hash_id("cl", line)), "kind": "notice", "time": rec.get("timestamp"), "text": "上下文已压缩"})
-            continue
-        if rtype not in {"user", "assistant"}:
-            continue
-        msg = rec.get("message") or {}
-        if settings is not None and rtype == "assistant" and isinstance(msg.get("model"), str) and msg["model"].strip():
-            settings["model"] = msg["model"].strip()
-        content = msg.get("content")
-        parts = [{"type": "text", "text": content}] if isinstance(content, str) else (content if isinstance(content, list) else [])
         uid = str(rec.get("uuid") or _hash_id("cl", line))
         ts = rec.get("timestamp")
+        if rec.get("isCompactSummary"):
+            items.append({"id": uid, "kind": "notice", "time": ts, "text": "上下文已压缩"})
+            continue
+        if rec.get("isVisibleInTranscriptOnly"):
+            continue
+        if rtype == "system":
+            items.extend(_claude_system(rec, uid, ts))
+            continue
+        if rtype == "attachment":
+            attachment = rec.get("attachment")
+            if not _is_json_object(attachment) or attachment.get("type") != "queued_command":
+                continue
+            origin = attachment.get("origin")
+            if origin and (not _is_json_object(origin) or origin.get("kind") != "human"):
+                continue
+            if attachment.get("commandMode") not in (None, "", "prompt"):
+                continue
+            content = attachment.get("prompt")
+        elif rtype in ("user", "assistant") and _is_json_object(msg := rec.get("message")):
+            content = msg.get("content")
+        else:
+            continue
+        parts: list[Any] = [{"type": "text", "text": content}] if isinstance(content, str) else (content if isinstance(content, list) else [])
+        user_text: list[str] = []
+        has_image = False
         for idx, p in enumerate(parts):
-            if not isinstance(p, dict):
+            if not _is_json_object(p):
                 continue
             pid = f"{uid}:{idx}" if idx else uid
             ptype = p.get("type")
-            if rtype == "assistant" and ptype == "text":
+            if rtype in ("user", "attachment") and ptype == "text":
+                user_text.append(str(p.get("text") or ""))
+            elif rtype in ("user", "attachment") and ptype == "image":
+                has_image = True
+            elif rtype == "assistant" and ptype == "text":
                 text = str(p.get("text") or "").strip()
                 if text:
                     items.append({"id": pid, "kind": "assistant", "time": ts, "text": text})
@@ -1804,7 +2099,7 @@ def parse_claude_chunk(
                 tname = str(p.get("name") or "tool")
                 raw_targs = p.get("input")
                 targs: dict[str, Any] = raw_targs if isinstance(raw_targs, dict) else {}
-                tool_item = {
+                tool_item: dict[str, Any] = {
                     "id": pid,
                     "kind": "tool",
                     "time": ts,
@@ -1813,33 +2108,41 @@ def parse_claude_chunk(
                 pending_tools[tid] = tool_item
                 emitted.add(pid)
                 items.append(tool_item)
-            elif ptype == "tool_result":
+            elif rtype == "user" and ptype == "tool_result":
                 tid = str(p.get("tool_use_id") or "")
                 found_tool = pending_tools.get(tid)
                 if not found_tool:
                     continue
                 tool_item = found_tool
+                meta = rec.get("toolUseResult")
+                if (
+                    tool_item["tool"]["name"] in ("Agent", "Task") and _is_json_object(meta)
+                    and (meta.get("isAsync") is True or meta.get("status") == "async_launched")
+                ):
+                    tool_item["tool"]["background"] = True
+                    continue
                 rc: Any = p.get("content")
                 if isinstance(rc, str):
                     text = rc
                 elif isinstance(rc, list):
-                    text = "\n".join(str(x.get("text") or "") for x in rc if isinstance(x, dict))
+                    text = "\n".join(str(x.get("text") or "") for x in rc if _is_json_object(x))
                 else:
                     text = ""
                 tool_item["tool"]["result"] = clip_text(_ANSI_RE.sub("", text).strip(), 6000) or None
                 tool_item["tool"]["is_error"] = bool(p.get("is_error"))
                 tool_item["tool"]["done"] = True
+                tool_item["tool"].pop("task_summary", None)
                 if tool_item["id"] not in emitted:
                     emitted.add(tool_item["id"])
                     items.append(tool_item)
-            elif rtype == "user" and ptype == "text":
-                text = str(p.get("text") or "").strip()
-                images = _merge_attached_images(text, [])
-                if text or images:
-                    row: dict[str, Any] = {"id": pid, "kind": "user", "time": ts, "text": text}
-                    if images:
-                        row["images"] = images
-                    items.append(row)
+        if user_text or has_image:
+            text = "\n".join(user_text).strip() or ("[图片]" if has_image else "")
+            if rtype == "user" and text.startswith("<task-notification>"):
+                finished = _finish_claude_task(text, pending_tools)
+                if finished and finished["id"] not in emitted:
+                    items.append(finished)
+                    emitted.add(finished["id"])
+            items.extend(_claude_input(text, uid, ts, queued=rtype == "attachment"))
     return items
 
 
@@ -2012,80 +2315,15 @@ def extract_session_meta(agent: str, path: Path) -> dict[str, str]:
     title = ""
     model = ""
     effort = ""
+    speed = ""
     permission = ""
 
     if a == "claude":
-        custom = ""
-        summary = ""
-        first_user = ""
         try:
-            with path.open("rb") as f:
-                scanned = 0
-                max_scan = 8 * 1024 * 1024
-                for raw_line in f:
-                    scanned += len(raw_line)
-                    if scanned > max_scan and first_user:
-                        break
-                    if (
-                        b'"type":"user"' not in raw_line
-                        and b'"type": "user"' not in raw_line
-                        and b'"custom-title"' not in raw_line
-                        and b'"summary"' not in raw_line
-                        and b'"permissionMode"' not in raw_line
-                        and b'"type":"assistant"' not in raw_line
-                        and b'"type": "assistant"' not in raw_line
-                    ):
-                        continue
-                    try:
-                        rec = json.loads(raw_line.decode("utf-8", errors="replace"))
-                    except json.JSONDecodeError:
-                        continue
-                    rtype = rec.get("type")
-                    if isinstance(rec.get("permissionMode"), str) and rec["permissionMode"].strip():
-                        permission = normalize_permission_mode("claude", rec["permissionMode"], strict=False)
-                    if rtype == "custom-title" and isinstance(rec.get("customTitle"), str):
-                        custom = rec["customTitle"].strip()
-                    elif rtype == "summary" and isinstance(rec.get("summary"), str) and not summary:
-                        summary = rec["summary"].strip()
-                    elif rtype == "assistant" and not model:
-                        msg = rec.get("message")
-                        if isinstance(msg, dict) and isinstance(msg.get("model"), str) and msg["model"].strip():
-                            model = msg["model"].strip()
-                    elif rtype == "user" and not rec.get("isMeta") and not rec.get("isSidechain") and not first_user:
-                        msg = rec.get("message")
-                        content = msg.get("content") if isinstance(msg, dict) else None
-                        text = ""
-                        if isinstance(content, str):
-                            text = content
-                        elif isinstance(content, list):
-                            if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
-                                continue
-                            text = " ".join(str(b.get("text") or "") for b in content if isinstance(b, dict) and b.get("type") == "text")
-                        cleaned = _clean_derived_title(text)
-                        if cleaned:
-                            first_user = cleaned
-                    if first_user and model and scanned > 128 * 1024:
-                        break
-                # 读尾段 32KB 捕获最新 custom-title、权限模式或模型切换
-                if st.st_size > scanned:
-                    f.seek(max(0, st.st_size - 32 * 1024))
-                    for raw_line in f.read(32 * 1024).splitlines()[1:]:
-                        if b'"custom-title"' not in raw_line and b'"model"' not in raw_line and b'"permissionMode"' not in raw_line:
-                            continue
-                        try:
-                            rec = json.loads(raw_line.decode("utf-8", errors="replace"))
-                        except json.JSONDecodeError:
-                            continue
-                        if isinstance(rec.get("permissionMode"), str) and rec["permissionMode"].strip():
-                            permission = normalize_permission_mode("claude", rec["permissionMode"], strict=False)
-                        if rec.get("type") == "custom-title" and isinstance(rec.get("customTitle"), str):
-                            custom = rec["customTitle"].strip()
-                        elif rec.get("type") == "assistant":
-                            msg = rec.get("message")
-                            if isinstance(msg, dict) and isinstance(msg.get("model"), str) and msg["model"].strip():
-                                model = msg["model"].strip()
+            custom, summary, first_user, meta = read_claude_meta(path, _clean_derived_title)
         except OSError:
             return {}
+        model, permission = meta.get("model", ""), meta.get("permission", "")
         title = _clean_derived_title(custom) or _clean_derived_title(summary) or first_user
     else:
         try:
@@ -2127,31 +2365,10 @@ def extract_session_meta(agent: str, path: Path) -> dict[str, str]:
                 payload = rec.get("payload")
                 if not isinstance(payload, dict):
                     continue
-                if rtype == "turn_context":
-                    if isinstance(payload.get("model"), str) and payload["model"].strip():
-                        model = payload["model"].strip()
-                    if isinstance(payload.get("effort"), str) and payload["effort"].strip():
-                        effort = payload["effort"].strip()
-                    ap = payload.get("approval_policy")
-                    sp = payload.get("sandbox_policy")
-                    reviewer = payload.get("approval_reviewer")
-                    # Codex 新版落盘把沙箱类型写在 sandbox_policy.type（旧版为 mode）；必须优先读取 type 避免把 danger-full-access 误判为沙箱内
-                    sp_val = (sp.get("type") or sp.get("mode")) if isinstance(sp, dict) else (sp if isinstance(sp, str) else "")
-                    sp_low = str(sp_val or "").strip().lower()
-                    ap_low = ap.strip().lower() if isinstance(ap, str) and ap.strip() else ""
-                    if sp_low in {"read-only", "read_only"}:
-                        permission = "plan"
-                    elif ap_low == "never" and sp_low in {"danger-full-access", "danger_full_access"}:
-                        permission = "bypass"
-                    elif ap_low == "never" and sp_low in {"workspace-write", "workspace_write"}:
-                        permission = "never"
-                    elif ap_low == "never":
-                        # 沙箱类型未知或缺失时保守按按需审批处理，绝不推断为 bypass 避免重启时关闭沙箱
-                        permission = "on_request"
-                    elif reviewer or ap_low in {"auto-review", "auto_review", "approve-for-me"}:
-                        permission = "auto_review"
-                    elif ap_low:
-                        permission = normalize_permission_mode("codex", ap_low, strict=False)
+                if rtype == "turn_context" or (rtype == "event_msg" and payload.get("type") == "thread_settings_applied"):
+                    cfg = codex_settings(payload)
+                    model, effort, speed = cfg.get("model", model), cfg.get("effort", effort), cfg.get("speed", speed)
+                    permission = cfg.get("permission", permission)
                 elif rtype == "event_msg" and payload.get("type") == "user_message" and not first_user:
                     msg = payload.get("message")
                     if isinstance(msg, str):
@@ -2193,7 +2410,7 @@ def extract_session_meta(agent: str, path: Path) -> dict[str, str]:
                         model = lbl.strip()
             title = agy_native_title or first_user
 
-    result = {k: v for k, v in (("title", title), ("model", model), ("effort", effort), ("permission", permission)) if v}
+    result = {k: v for k, v in (("title", title), ("model", model), ("effort", effort), ("speed", speed), ("permission", permission)) if v}
     if len(_SESSION_META_CACHE) > 2048:
         _SESSION_META_CACHE.clear()
     _SESSION_META_CACHE[key] = result

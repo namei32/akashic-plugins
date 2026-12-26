@@ -184,17 +184,9 @@ export function GitTabPanel({
 
   useEffect(() => {
     if (!active) return;
-    const pollIfVisible = () => {
-      if (document.visibilityState === "hidden") return;
-      void loadStatus(true);
-    };
     void loadStatus(false);
-    const id = window.setInterval(pollIfVisible, 4500);
-    document.addEventListener("visibilitychange", pollIfVisible);
-    return () => {
-      window.clearInterval(id);
-      document.removeEventListener("visibilitychange", pollIfVisible);
-    };
+    const id = window.setInterval(() => void loadStatus(true), 4500);
+    return () => window.clearInterval(id);
   }, [active, loadStatus, refreshTick]);
 
   useEffect(() => {

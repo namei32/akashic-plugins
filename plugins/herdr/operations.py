@@ -114,6 +114,7 @@ async def register_operations(ctx: Context, service: HerdrService) -> None:
                 m_opt, OptionSpec("workspace_id", "所属 workspace ID", default=""), OptionSpec("cwd", "目录路径", default=""),
                 OptionSpec("worktree_branch", "新建 worktree 分支名", default=""), OptionSpec("agent_kind", "Harness（codex/agy/claude/opencode）", default="codex"),
                 OptionSpec("model", "模型标识", default=""), OptionSpec("effort", "推理强度", default=""),
+                OptionSpec("speed", "Codex 速度，留空继承配置，或选 default / fast / ultrafast", default=""),
                 OptionSpec("permission", "运行器原生权限模式（如 agy: default/accept_edits/plan/auto/bypass；codex: on_request/plan/auto_review/never/bypass）", default=""), OptionSpec("title", "标签标题", default=""),
                 OptionSpec("prompt", "首条指令", default=""),
             ),
@@ -124,7 +125,7 @@ async def register_operations(ctx: Context, service: HerdrService) -> None:
                     machine_id=_opt_str(r, "machine_id", "local"), workspace_id=_opt_str(r, "workspace_id"),
                     cwd=_opt_str(r, "cwd"), worktree_branch=_opt_str(r, "worktree_branch"),
                     agent_kind=_opt_str(r, "agent_kind", "codex"), model=_opt_str(r, "model"),
-                    effort=_opt_str(r, "effort"), permission=_opt_str(r, "permission"),
+                    effort=_opt_str(r, "effort"), speed=_opt_str(r, "speed"), permission=_opt_str(r, "permission"),
                     title=_opt_str(r, "title"), prompt=_opt_str(r, "prompt"),
                 ),
             ),
@@ -161,58 +162,12 @@ async def register_operations(ctx: Context, service: HerdrService) -> None:
             ),
         ),
         OperationSpec(
-            operation_id="herdr.session.model", path=("herdr", "session", "model"), summary="切换当前会话使用的模型或推理强度（不修改全局默认）",
-            options=(m_opt, p_opt, OptionSpec("model", "模型 ID（留空仅切强度）", default=""), OptionSpec("effort", "推理强度", default="")),
+            operation_id="herdr.session.model", path=("herdr", "session", "model"), summary="选择空闲 Codex 会话接下来使用的模型（不修改默认设置）",
+            options=(m_opt, p_opt, OptionSpec("model", "模型 ID", required=True), OptionSpec("effort", "推理强度", default="")),
             mirrors=("http:herdr:POST /api/dashboard/herdr/session-model",),
-            handler=_wrap(lambda d: f"当前会话已切换到 {d.get('model') or '默认模型'} ({d.get('effort') or '默认'})", lambda r: service.set_session_model(
+            handler=_wrap(lambda d: f"当前会话已切换到 {d['model']} ({d['effort']})", lambda r: service.set_session_model(
                 _opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"), _opt_str(r, "model"), _opt_str(r, "effort"),
             )),
-        ),
-        OperationSpec(
-            operation_id="herdr.session.fork", path=("herdr", "session", "fork"), summary="从现有会话分叉出独立对话分支（可选同时新建 Git Worktree）",
-            options=(
-                m_opt, p_opt,
-                OptionSpec("worktree_branch", "新 Worktree 分支名（可选）", default=""),
-                OptionSpec("create_worktree", "是否同时创建新 Worktree（留空分支名自动命名）", "bool", default=False),
-                OptionSpec("model", "覆盖模型 ID", default=""),
-                OptionSpec("effort", "覆盖推理强度", default=""),
-                OptionSpec("permission", "覆盖权限模式", default=""),
-                OptionSpec("title", "新标签页标题", default=""),
-                OptionSpec("prompt", "可选首条指令", default=""),
-            ),
-            mirrors=("http:herdr:POST /api/dashboard/herdr/sessions/fork",),
-            handler=_wrap(
-                lambda d: f"已分叉会话 {d.get('pane_id', '')}（{d.get('fork_mode', '')}）",
-                lambda r: service.fork_session(
-                    machine_id=_opt_str(r, "machine_id", "local"),
-                    pane_id=_opt_str(r, "pane_id"),
-                    worktree_branch=_opt_str(r, "worktree_branch"),
-                    create_worktree=_opt_bool(r, "create_worktree", False),
-                    model=_opt_str(r, "model"),
-                    effort=_opt_str(r, "effort"),
-                    permission=_opt_str(r, "permission"),
-                    title=_opt_str(r, "title"),
-                    prompt=_opt_str(r, "prompt"),
-                ),
-            ),
-        ),
-        OperationSpec(
-            operation_id="herdr.worktree.create", path=("herdr", "worktree", "create"), summary="在指定项目 workspace 上独立创建 Git Worktree",
-            options=(m_opt, OptionSpec("workspace_id", "项目 workspace ID", required=True), OptionSpec("branch", "分支名（留空自动生成）", default="")),
-            mirrors=("http:herdr:POST /api/dashboard/herdr/worktrees",),
-            handler=_wrap(
-                lambda d: f"已创建 Worktree {d.get('branch', '')}",
-                lambda r: service.create_worktree(_opt_str(r, "machine_id", "local"), _opt_str(r, "workspace_id"), _opt_str(r, "branch")),
-            ),
-        ),
-        OperationSpec(
-            operation_id="herdr.worktree.remove", path=("herdr", "worktree", "remove"), summary="移除已创建的 Git Worktree",
-            options=(m_opt, OptionSpec("workspace_id", "Worktree workspace ID", default=""), OptionSpec("path", "Worktree 路径", default=""), OptionSpec("force", "强制移除", "bool", default=False)),
-            mirrors=("http:herdr:DELETE /api/dashboard/herdr/worktrees",),
-            handler=_wrap(
-                lambda _: "已移除 Worktree",
-                lambda r: service.remove_worktree(_opt_str(r, "machine_id", "local"), _opt_str(r, "workspace_id"), _opt_str(r, "path"), force=_opt_bool(r, "force", False)),
-            ),
         ),
         OperationSpec(
             operation_id="herdr.prompt", path=("herdr", "prompt"), summary="向正在运行的 Agent 会话发送新消息",
@@ -224,6 +179,7 @@ async def register_operations(ctx: Context, service: HerdrService) -> None:
             operation_id="herdr.answer", path=("herdr", "answer"), summary="响应 blocked 状态的交互审批卡片",
             options=(
                 m_opt, p_opt, OptionSpec("option", "选项编号（1-based）", "int"),
+                OptionSpec("options", "多选题最终勾选的编号，以逗号分隔，需附题目指纹"),
                 OptionSpec("text", "补充文本", default=""), OptionSpec("cancel", "是否取消", "bool", default=False),
                 OptionSpec("expected_fingerprint", "审批问题指纹（防止过期误确认）", default=""),
             ),
@@ -233,6 +189,7 @@ async def register_operations(ctx: Context, service: HerdrService) -> None:
                 lambda r: service.answer_blocked(
                     _opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"),
                     option=_opt_maybe_int(r, "option"),
+                    options=[int(n) for n in _opt_str(r, "options").split(",")] if _opt_str(r, "options") else None,
                     text=_opt_str(r, "text") or None, cancel=_opt_bool(r, "cancel"),
                     expected_fingerprint=_opt_str(r, "expected_fingerprint"),
                 ),
@@ -312,15 +269,6 @@ async def register_operations(ctx: Context, service: HerdrService) -> None:
             ),
         ),
         OperationSpec(
-            operation_id="herdr.session.ack", path=("herdr", "session", "ack"), summary="将已完成未读的 Herdr 会话标记为已读",
-            options=(m_opt, p_opt),
-            mirrors=("http:herdr:POST /api/dashboard/herdr/ack",),
-            handler=_wrap(
-                lambda _: "已标记为已读",
-                lambda r: _sync_call(lambda: service.ack_session(_opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"))),
-            ),
-        ),
-        OperationSpec(
             operation_id="herdr.session.rename", path=("herdr", "session", "rename"), summary="重命名 Herdr 会话展示标题",
             options=(m_opt, p_opt, OptionSpec("title", "新标题（留空恢复默认）", default="")),
             mirrors=("http:herdr:POST /api/dashboard/herdr/rename",),
@@ -346,9 +294,14 @@ async def register_operations(ctx: Context, service: HerdrService) -> None:
         ),
         OperationSpec(
             operation_id="herdr.session.restart", path=("herdr", "session", "restart"), summary="在原窗格重启并续接 Agent 会话",
-            options=(m_opt, p_opt),
+            options=(m_opt, p_opt, OptionSpec("speed", "仅 Codex，重启本次会话选择 default、fast 或 ultrafast", default="")),
             mirrors=("http:herdr:POST /api/dashboard/herdr/restart",),
-            handler=_wrap(lambda _: "已重启会话", lambda r: service.restart_session(_opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"))),
+            handler=_wrap(
+                lambda d: "已重启会话" if d["resumed"] else "已是所选速度，未重启",
+                lambda r: service.restart_session(
+                    _opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"), speed=_opt_str(r, "speed"),
+                ),
+            ),
         ),
         OperationSpec(
             operation_id="herdr.session.compact", path=("herdr", "session", "compact"), summary="向空闲 Agent 会话发送上下文压缩指令（/compact）",
