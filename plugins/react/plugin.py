@@ -18,6 +18,7 @@ from agent.plugin_composition import Context, RuntimeScope
 from agent.plugin_composition.tasks import interrupt_requested
 from plugins.ledger.contract import LENGTH_CUT_NOTICE, has_partial_text, length_rejection_hint
 from plugins.ledger.contract import (
+    MESSAGE_CATALOG,
     HistoryWindow,
     MessageConflict,
     MessageReader,
@@ -619,6 +620,61 @@ class _StepAttempts:
         return True
 
 
+def _small_input(snapshot: Sequence[Message], materials: Materials) -> bool:
+    """首步只接受短文本及渠道身份。历史输出要查调用账，引用要读消息。"""
+    if len(snapshot) != 1 or len(materials) > 7:
+        return False
+    body = snapshot[0].body
+    if not isinstance(body, Input) or len(body.parts) > 4:
+        return False
+    prompt = materials.get("system_prompt", "")
+    if not isinstance(prompt, str) or any(value for key, value in materials.items() if key != "system_prompt"):
+        return False
+    chars = len(prompt)
+    for part in body.parts:
+        if part.kind == "text" and isinstance(part.value, str):
+            chars += len(part.value)
+        elif part.kind == "channel.origin" and isinstance(part.value, dict) and len(part.value) <= 3:
+            for key, value in part.value.items():
+                if not isinstance(value, str):
+                    return False
+                chars += len(key) + len(value)
+        else:
+            return False
+    return chars <= 4096
+
+
+def _small_schemas(schemas: tuple[Mapping[str, Any], ...]) -> bool:
+    """冻结菜单仍可能首次编码大参数树。按数量、节点和总字符限制探测成本。"""
+    if len(schemas) > 16:
+        return False
+    pending: list[object] = list(schemas)
+    chars = 4096
+    nodes = 512
+    while pending:
+        item = pending.pop()
+        nodes -= 1
+        if isinstance(item, str):
+            chars -= len(item)
+            if chars < 0:
+                return False
+        elif isinstance(item, dict):
+            if len(pending) + 2 * len(item) > nodes:
+                return False
+            pending.extend(item)
+            pending.extend(item.values())
+        elif isinstance(item, tuple):
+            if len(pending) + len(item) > nodes:
+                return False
+            pending.extend(item)
+        elif isinstance(item, int):
+            if item.bit_length() > 64:
+                return False
+        elif item is not None and not isinstance(item, float):
+            return False
+    return True
+
+
 @asynccontextmanager
 async def _complete(
     snapshot: Sequence[Message], prepared: Materials, *, source: str,
@@ -631,16 +687,19 @@ async def _complete(
     retry_wake: asyncio.Event | None = None,
     max_attempts: int | None = None,
     kept_text: bool = False,
+    preloaded: bool = False,
 ) -> AsyncGenerator[tuple[LLMResponse, Materials, str, ModelRequest]]:
     """缩减只更新已取得材料中的摘要；provider 容量拒绝最多重试一次。"""
     mark = partial(log_timing, session_id=snapshot[-1].session_id if snapshot else "",
                    source=source, operation_id=operation_id)
     # 1. 本地容量与软水位先交给同一摘要 owner，其他材料不重新获取。
     # 组装要折叠全史并核对调用账，冷读可达数秒，放进 worker 不占事件循环。
-    def build(mats: Materials) -> tuple[ModelRequest, str | None]:
+    def build(
+        mats: Materials, schemas: tuple[Mapping[str, Any], ...] | None = None,
+    ) -> tuple[ModelRequest, str | None]:
         mark("context.build.begin")
         result = context.build_attempt(snapshot, materials=mats, model=projection,
-                                     tools=tools.schemas, max_output_tokens=max_output_tokens,
+                                     tools=tools.schemas if schemas is None else schemas, max_output_tokens=max_output_tokens,
                                      current_reminder_input_id=reminder_input_id)
         mark("context.build.end")
         return result
@@ -671,7 +730,13 @@ async def _complete(
             mark("context.reduce.end")
         return ({**mats, "notices": tuple(notices)} if notices else mats), summary
 
-    request, rejection = await run_file_io(lambda: build(prepared))
+    # 只有已加载的首步能走短路。压缩重建、历史回放和大菜单仍在线程内执行。
+    probe = getattr(tools, "try_schemas", None) if preloaded and _small_input(snapshot, prepared) else None
+    schemas = None if probe is None else probe()
+    if schemas is not None and _small_schemas(schemas):
+        request, rejection = build(prepared, schemas)
+    else:
+        request, rejection = await run_file_io(lambda: build(prepared, schemas))
     if rejection is not None and reduce is None:
         raise ContextLengthError(rejection).exception()
     if reduce is not None:
@@ -826,9 +891,11 @@ async def react(
     retry_wake: asyncio.Event | None = None,
     aborted: Callable[[str], Awaitable[Message]] | None = None,
     window: HistoryWindow | None = None,
+    initial_snapshot: MessageSnapshot | None = None,
 ) -> Message:
     """先结算已提交调用，再读日志推理并逐条提交；没有 Turn、Attempt 或历史副本。
 
+    initial_snapshot 只能来自同一 reader 和 window 的已提交首步读面。
     给出 window 时只读摘要覆盖之后的窗口；窗口失效（前缀版本变化、迟到回执）时账本改给完整历史，
     组装按快照自身的起点理解。
     """
@@ -845,7 +912,19 @@ async def react(
         mark = partial(log_timing, session_id=reader.session_id, source=writer.source, operation_id=operation_id)
         mark("react.begin")
         # 1. 放弃与停止区保持串行结算；未闭段里连续的 parallel 调用才重叠。
-        initial = await reader.committed_window_async(window)
+        if (
+            initial_snapshot is not None
+            and initial_snapshot.session_id == reader.session_id
+            and initial_snapshot.prefix_revision is not None
+            and initial_snapshot.after_seq == (-1 if window is None else window.after_seq)
+            and (window is None or initial_snapshot.prefix_revision == window.revision)
+            and reader.head() == initial_snapshot.through_seq
+        ):
+            initial = initial_snapshot
+        else:
+            initial = await reader.committed_window_async(window)
+        preloaded = initial is initial_snapshot
+        initial_snapshot = None
         head_before = initial.through_seq
         history.update(initial)
         pending, abandoned = history.open_calls()
@@ -948,6 +1027,7 @@ async def react(
         # 退避被叫醒时跳过下面的提交，回到循环顶部写入插话再发新请求。
         async with attempts, _complete(
             snapshot, prepared, source=writer.source, context=context, model=model,
+            preloaded=preloaded and snapshot is initial,
             projection=projection, tools=tools, max_output_tokens=max_output_tokens, reduce=reduce, preview=preview,
             reminder_input_id=reminder_input_id,
             operation_id=operation_id, max_retry_wait=max_retry_wait,
@@ -1013,16 +1093,33 @@ async def react(
             if not parts:
                 raise EmptyResponseError("模型没有产生内容或工具调用；空响应不是 quiet").exception()
             reminder = context.reminder_content(prepared)
-            parts.append(projection.facts(
+            # 实时材料撤回后也不能复用曾接收它的 opaque 会话。保留原始续接事实供审计。
+            transformed = request.content_transformed or (
+                response.continuation is not None and any(
+                    item.get("replay") is False and item["text"].strip()
+                    for item in cast(Sequence[Mapping[str, Any]], prepared.get("reminders", ()))
+                )
+            )
+            facts = projection.facts(
                 response,
                 indices,
                 reminder=reminder,
                 reminder_input_id=reminder_input_id if reminder is not None else None,
                 actual_calls=actual_calls,
                 **({"content_refs": request.content_refs,
-                    "content_transformed": request.content_transformed}
-                   if request.content_refs or request.content_transformed else {}),
-            ))
+                    "content_transformed": transformed}
+                   if request.content_refs or transformed else {}),
+            )
+            # 只保留协议改写前的模型正文，拒绝提示和截断说明仍按现有历史回放。
+            if rejection is None and response.content and not (
+                len(decoded) == 1 and decoded[0].kind == "text" and decoded[0].value == response.content
+            ):
+                visible = "".join(cast(str, part.value) for part in decoded if part.kind == "text")
+                if visible != response.content:
+                    facts = ContentPart("model.facts", {
+                        **cast(Mapping[str, object], facts.value), "wire_content": response.content,
+                    })
+            parts.append(facts)
             summary = cast(Mapping[str, object] | None, prepared.get("summary"))
             if summary is not None:
                 parts.append(ContentPart("context.summary", {"reference": summary["reference"]}))
@@ -1052,12 +1149,18 @@ async def react(
 
 async def apply(ctx: Context) -> None:
     async def owned_react(
-        *args: Any, check_start: StartCheck, state: OwnerStore, **kwargs: Any,
+        *args: Any, check_start: StartCheck, state: OwnerStore,
+        initial_snapshot: MessageSnapshot | None = None, **kwargs: Any,
     ) -> Message:
         """在来源 scope 中运行；消息提交核对前提，模型请求使用新 key。"""
         async with ctx.runtime_scope():
+            # 菜单绑定期间旧消息可能被改写而 head 不变。只在入口短暂借用版本读取权。
+            if initial_snapshot is not None:
+                with ctx.borrow(MESSAGE_CATALOG) as catalog:
+                    if catalog is None or catalog.prefix_revision() != initial_snapshot.prefix_revision:
+                        initial_snapshot = None
             return await react(
-                *args, check_start=check_start, state=state,
+                *args, initial_snapshot=initial_snapshot, check_start=check_start, state=state,
                 capture_scope=ctx.capture_runtime_scope, **kwargs,
             )
 

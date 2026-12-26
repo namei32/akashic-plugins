@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import tempfile
@@ -10,7 +11,7 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 from uuid import uuid4
 
 from plugins.jobs.contract import JobNotices, JobOutcome, JobStatus, JobWatch
@@ -18,6 +19,16 @@ from plugins.jobs.contract import JobNotices, JobOutcome, JobStatus, JobWatch
 
 def now_ms() -> int:
     return time.time_ns() // 1_000_000
+
+
+def prompt_digest(text: str) -> str:
+    return hashlib.sha256(text.strip().encode()).hexdigest()
+
+
+class ChatCursor(NamedTuple):
+    source: str
+    offset: int
+    stamp: str
 
 
 @dataclass
@@ -48,9 +59,17 @@ class AgentWatch:
     state: Literal["watching", "settled", "delivered", "cancelled"] = "watching"
     outcome_status: JobStatus | None = None
     outcome_detail: str = ""
+    answered_question_id: str = ""
     answering: bool = False
+    following: bool = False
+    chat_source: str = ""
+    chat_end: int | None = None
+    chat_stamp: str = ""
+    first_prompt: str = ""
 
-    def observe(self, pane: dict[str, Any] | None, mtime: int | None, sampled_at: int) -> JobOutcome | None:
+    def observe(
+        self, pane: dict[str, Any] | None, mtime: int | None, sampled_at: int, *, blocker_question: str = ""
+    ) -> JobOutcome | None:
         ready = not self.done_file or (mtime is not None and mtime != self.done_file_mtime_ms)
         if not pane or pane.get("exited") or pane.get("agent_status") == "exited":
             reason = "pane exited" if pane else "pane disappeared"
@@ -69,6 +88,11 @@ class AgentWatch:
         status = pane.get("agent_status")
         self.seen_working |= status == "working"
         evidence = self.seen_working or self.seen_seq_advance or self.baseline_status in ("working", "blocked")
+        # 单次 done → idle 可能只是用户看过了旧回复。旁听者要等到下一轮工作或完整的两次状态切换。
+        if self.following and self.baseline_status in ("idle", "done"):
+            evidence = self.seen_working or (
+                type(seq) is int and self.baseline_seq is not None and seq >= self.baseline_seq + 2
+            )
         idle = status in ("idle", "done") and not pane.get("launch_pending")
         self.waiting_for_done_file = idle and not ready
         if idle and ready and (evidence or self.done_file):
@@ -80,10 +104,18 @@ class AgentWatch:
         else:
             self.pending_since_ms = self.pending_status = None
         if status == "blocked":
-            if not self.answering or self.seen_seq_advance:
-                return JobOutcome(
-                    "completed", "waiting_for_input: 用 herdr_read 查看当前问题和指纹，再用 herdr_answer 回答"
+            question_id = pane.get("question_id")
+            changed = self.answered_question_id and question_id and question_id != self.answered_question_id
+            # Agy 打开 Write-in 输入框也会推进序号。仍在原题时，不能把编辑过程当成下一道题。
+            if self.answering and self.agent == "agy" and question_id and question_id == self.answered_question_id:
+                return None
+            if not self.answering or self.seen_seq_advance or changed:
+                detail = (
+                    f"waiting_for_input: {blocker_question} — 用 herdr_read 查看当前问题和指纹，再用 herdr_answer 回答"
+                    if blocker_question
+                    else "waiting_for_input: 用 herdr_read 查看当前问题和指纹，再用 herdr_answer 回答"
                 )
+                return JobOutcome("completed", detail)
         else:
             self.answering = False
         return None
@@ -162,7 +194,9 @@ class WatchManager:
 
         target = f"machine_id={w.machine_id!r}, pane_id={w.pane_id!r}"
         hint = (
-            f"herdr_read({target}) · 等待输入时用 herdr_answer({target}, option=…, expected_fingerprint=…)。"
+            f"本次结果用 herdr_read({target}, watch_id={w.watch_id!r})。"
+            "同时等多人时只领取已通知的结果，其他成员会分别回调。"
+            f"等输入或无记录时用 herdr_read({target}) 看现场，再用 herdr_answer({target}, option=…, expected_fingerprint=…)。"
             '停止通知只取消监听。中断现场用 herdr_answer(keys=["ctrl+c"]) 并指定同一窗格。'
         )
         try:
@@ -205,12 +239,13 @@ class WatchManager:
         self._finish(w, "cancelled")
         return True
 
-    def active(self, machine: str, pane: str = "") -> AgentWatch | None:
+    def active(self, machine: str, pane: str = "", *, session_id: str | None = None) -> AgentWatch | None:
         return next(
             (
                 w
                 for w in self.records.values()
                 if w.state == "watching" and w.machine_id == machine and (not pane or w.pane_id == pane)
+                and (session_id is None or w.session_id == session_id)
             ),
             None,
         )
@@ -223,8 +258,10 @@ class WatchManager:
         done_file: str = "",
         mtime: int | None = None,
         settle_seconds: float = 3,
-        chat_offset: int | None = None,
+        cursor: ChatCursor | None = None,
+        prompt: str = "",
         answering: bool = False,
+        following: bool = False,
     ) -> AgentWatch | None:
         if self._jobs is None or not session_id:
             return None
@@ -245,14 +282,18 @@ class WatchManager:
             baseline_seq=pane.get("state_change_seq"),
             baseline_terminal_id=pane.get("terminal_id", ""),
             baseline_status=pane.get("agent_status", "unknown"),
-            chat_offset=chat_offset,
+            chat_offset=cursor.offset if cursor else (0 if prompt else None),
+            chat_source=cursor.source if cursor else "",
+            first_prompt=prompt_digest(prompt) if prompt and not cursor else "",
             done_file=done_file,
             done_file_existed=mtime is not None,
             done_file_mtime_ms=mtime,
             settle_seconds=max(0, min(60, settle_seconds)),
+            following=following,
+            answered_question_id=pane.get("question_id", "") if answering else "",
             answering=answering and pane.get("agent_status") == "blocked",
         )
-        previous = self.active(w.machine_id, w.pane_id)
+        previous = self.active(w.machine_id, w.pane_id, session_id=session_id)
         self.records[wid] = w
         try:
             self._register(w)
@@ -289,6 +330,8 @@ class WatchManager:
         mtimes: dict[str, int | None] | None = None,
         *,
         sampled_at: int | None = None,
+        blockers: dict[str, str] | None = None,
+        cursors: dict[str, ChatCursor | None] | None = None,
     ) -> None:
         if mtimes is None:
             mtimes = dict.fromkeys(self.targets(machine))
@@ -302,11 +345,18 @@ class WatchManager:
             if not w or w.machine_id != machine or w.state != "watching":
                 continue
             before = vars(w).copy()
-            outcome = w.observe(panes.get(w.pane_id), mtime, sampled_at)
+            blocker_q = (blockers or {}).get(w.pane_id, "")
+            outcome = w.observe(panes.get(w.pane_id), mtime, sampled_at, blocker_question=blocker_q)
             if outcome:
                 w.state = "settled"
                 w.outcome_status = outcome.status
                 w.outcome_detail = outcome.detail
+                end = (cursors or {}).get(w.pane_id)
+                if (
+                    outcome.status == "completed" and end and w.chat_offset is not None
+                    and end.offset >= w.chat_offset and (w.chat_source == end.source or (not w.chat_source and w.chat_offset == 0))
+                ):
+                    w.chat_source, w.chat_end, w.chat_stamp = end
             if before != vars(w):
                 try:
                     self._changed(w)

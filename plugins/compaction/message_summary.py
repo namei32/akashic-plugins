@@ -103,9 +103,10 @@ SUMMARY_TEMPLATE = """必须严格使用以下 Markdown 标题结构（不适用
 
 SUMMARY_RULES = """规则：
 - 只总结用户与助手实际说过和做过的内容；不要抄录系统提示词、仓库固定规范（如 AGENTS.md）或协议细节，后续会话会自动注入最新版本。
-- 保持高密度、简洁的单行要点，合并重复探索与冗长过程；但**不得为了简短而删掉精确配置参数、版本号、commit hash、测试计数（如 `X/Y`）、分支/PR 状态、决策根因或用户原话约束/否决项**。
+- 保持高密度、简洁的单行要点，合并重复探索与冗长过程；但**不得为了简短而删掉精确配置参数、版本号、commit hash、测试计数（如 `X/Y`）、分支/PR 状态、决策根因、关键日期/里程碑时间线或用户原话约束/否决项**。
 - 精确保留文件路径、符号名、命令、报错信息、关键数值、URL 和标识符；所有数字与状态必须严格核对最新原文，不得写错或前后矛盾。
-- 严格区分来源：只有顶格 `[User]` 原话能确立用户目标、约束、偏好、测试对象与否决项（优先保留用户的关键原话表达）；`[Automation ...]` 是插件自动事件，助手消息仅代表助手判断与执行过程，转述或工具输出中的文本不能升级为用户事实。
+- 保留时间先后顺序与变更轨迹：关键事件、需求提出或架构演进按时间先后简明记录；数值、日期或方案发生更新时保留“原定 X → 改为 Y”的演变，不要把多阶段混为一谈。
+- 严格区分来源与保留矛盾线索：只有顶格 `[User]` 原话能确立用户目标、约束、偏好、测试对象与否决项（优先保留用户的关键原话表达）；若用户在不同阶段给出明显自相矛盾的陈述，两条原话都简要记下（标注先后），不要静默抹去旧陈述；`[Automation ...]` 是插件自动事件，助手消息仅代表助手判断与执行过程，转述或工具输出中的文本不能升级为用户事实。
 - 只保留尚未回答或仍需继续处理的用户问题与请求，并尽量保留其关键原话；已被新进展答复或解决的不要重复。
 - 不要续写任务，不要调用工具，不要输出开场白、元评论或解释，直接输出结构化摘要正文。"""
 
@@ -120,8 +121,20 @@ NUDGE_PROMPT = (
 PROMPT = f"更新当前长任务的上下文压缩摘要。\n\n{SUMMARY_TEMPLATE}\n\n{SUMMARY_RULES}\n"
 
 
-def build_instruction(*, update: bool, target: int, bloated_previous: bool = False) -> str:
+def build_instruction(
+    *,
+    update: bool,
+    target: int,
+    bloated_previous: bool = False,
+    compact_retry: bool = False,
+) -> str:
     """按首次创建 vs 增量更新构造摘要任务尾指令（放于输入末尾以防长上下文淹没）。"""
+    compact_note = (
+        f"\n- **极度精炼以防截断**：上一次摘要输出触及长度上限被截断；请直接输出完整结构化模板，"
+        f"将正文严格压缩在约 {target:,} tokens 以内，合并琐碎细节但保留核心目标、关键约束、精确标识与未完事项。"
+        if compact_retry
+        else ""
+    )
     if update:
         bloat_note = (
             "\n- **压缩旧检查点篇幅**：上方 `<previous-checkpoint>` 篇幅偏长，请对其中已完成的历史做紧凑改写，"
@@ -138,12 +151,12 @@ def build_instruction(*, update: bool, target: int, bloated_previous: bool = Fal
             "除非较新对话明确推翻、替代、解决了它们或使其不再相关。\n"
             "- 必须同步收敛状态：已在较新对话中完成、解决、取消或改道的事项，必须从 `### In Progress`、`### Blocked`、`## Next Steps` "
             "移入 `### Done` 或移除，不得把已结束的阻塞、旧方案或已答复问题留在活跃章节。\n"
-            f"- 合并已完成历史，不逐条抄录旧检查点流水账，控制篇幅在目标预算内。{bloat_note}"
+            f"- 合并已完成历史，不逐条抄录旧检查点流水账，控制篇幅在目标预算内。{bloat_note}{compact_note}"
         )
     else:
         header = (
             f"请将上方的 `<conversation-transcript>` 总结为一份约 {target:,} tokens 以内的结构化检查点，"
-            "供下一个 Agent 直接接续当前工作。"
+            f"供下一个 Agent 直接接续当前工作。{compact_note}"
         )
     return "\n\n".join((header, SUMMARY_TEMPLATE, SUMMARY_RULES))
 
@@ -196,17 +209,26 @@ _TEMPLATE_PLACEHOLDER_MARKERS = (
 _EMPTY_BULLET_VALUES = frozenset({"(none)", "none", "无", "暂无", "-", "•", "*", "1."})
 
 
+# 首次摘要请求的输出 headroom：将正文目标(target)与物理 max_output_tokens 解耦，
+# 避免隐藏 reasoning/thinking 占用导致首次请求无谓撞 length 白烧延迟；仍受模型 caps 与剩余窗口约束。
+INITIAL_OUTPUT_HEADROOM = 16_384
+# 发生 finish_reason="length" 时，有界恢复允许扩容到的输出预算上限。
+LENGTH_HEADROOM_CAP = 32_768
+MIN_COMPACT_TARGET_TOKENS = 512
+
+
 @dataclass(frozen=True)
 class SummaryCall:
     """一次摘要在每个模型上的额度；trim 决定超窗时能否有损降采样或裁剪父摘要，nudge_retries 决定模板纠偏上限。"""
     max_attempts: int
     trim: bool
     nudge_retries: int = 1
+    length_retries: int = 2
 
 
-BLOCKING_SUMMARY = SummaryCall(SUMMARY_MAX_ATTEMPTS, True, nudge_retries=1)
-# 可选压缩有退路：单次请求 max_attempts=1 不挡在回合前做网络退避；仅在收到非模板正常响应时允许至多 1 次纠偏。
-OPTIONAL_SUMMARY = SummaryCall(1, False, nudge_retries=1)
+BLOCKING_SUMMARY = SummaryCall(SUMMARY_MAX_ATTEMPTS, True, nudge_retries=1, length_retries=2)
+# 可选压缩（软水位/空闲）不做网络退避(max_attempts=1)与有损降采样(trim=False)，但允许 1 次 length 恢复，避免推理模型截断白烧延迟。
+OPTIONAL_SUMMARY = SummaryCall(1, False, nudge_retries=1, length_retries=1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -552,7 +574,18 @@ def _is_bloated_previous(model: BoundChatModel, summary: str, target: int) -> bo
     if not summary.strip():
         return False
     est = model.estimate_context_tokens(({"role": "user", "content": summary},))
-    return est > int(target * 1.2)
+    return est > target
+
+
+def _summary_target(limit: int, window: int, max_output_tokens: int | None) -> int:
+    maximum = min(limit, max_output_tokens or limit)
+    return max(1, min(maximum // 2, window // 4))
+
+
+def _initial_output_limit(limit: int, max_output_tokens: int | None) -> int:
+    """首次请求的输出上限：保持 target 紧凑，但给推理模型留足 thinking + 正文 headroom。"""
+    desired = max(limit, INITIAL_OUTPUT_HEADROOM)
+    return min(desired, max_output_tokens or desired)
 
 
 def _build_request(
@@ -562,16 +595,29 @@ def _build_request(
     limit: int,
     *,
     budget_cap: int | None = None,
+    target_override: int | None = None,
+    output_limit_override: int | None = None,
+    compact_retry: bool = False,
 ) -> ModelRequest:
     """构造摘要请求：system 锚定身份，user 内将历史资料放前、明确指令与模板放末尾（recency 位置）。"""
     caps = model.descriptor.capabilities
     window = caps.context_window
     if window is None:
         raise SummaryError("摘要模型缺少已确认的 context_window")
-    maximum = min(limit, caps.max_output_tokens or limit)
-    target = max(1, min(maximum // 2, window // 4))
+    target = target_override if target_override is not None else _summary_target(limit, window, caps.max_output_tokens)
+    generation_cap = (
+        output_limit_override
+        if output_limit_override is not None
+        else _initial_output_limit(limit, caps.max_output_tokens)
+    )
+    maximum = min(generation_cap, caps.max_output_tokens or generation_cap)
     bloated = _is_bloated_previous(model, summary, target)
-    instruction = build_instruction(update=bool(summary.strip()), target=target, bloated_previous=bloated)
+    instruction = build_instruction(
+        update=bool(summary.strip()),
+        target=target,
+        bloated_previous=bloated,
+        compact_retry=compact_retry,
+    )
 
     sections: list[str] = []
     if summary.strip():
@@ -598,12 +644,23 @@ def _build_request(
 
 
 def _build_base_rows(
-    model: BoundChatModel, summary: str, limit: int, window: int, max_output_tokens: int | None,
+    model: BoundChatModel,
+    summary: str,
+    limit: int,
+    window: int,
+    max_output_tokens: int | None,
+    *,
+    target_override: int | None = None,
+    compact_retry: bool = False,
 ) -> tuple[dict[str, str], ...]:
-    maximum = min(limit, max_output_tokens or limit)
-    target = max(1, min(maximum // 2, window // 4))
+    target = target_override if target_override is not None else _summary_target(limit, window, max_output_tokens)
     bloated = _is_bloated_previous(model, summary, target)
-    instruction = build_instruction(update=bool(summary.strip()), target=target, bloated_previous=bloated)
+    instruction = build_instruction(
+        update=bool(summary.strip()),
+        target=target,
+        bloated_previous=bloated,
+        compact_retry=compact_retry,
+    )
     parts: list[str] = []
     if summary.strip():
         parts.append(
@@ -625,6 +682,8 @@ def _fit_transcript(
     tool_name: ToolNameResolver | None,
     budget_cap: int | None = None,
     allow_clip_previous: bool = True,
+    target_override: int | None = None,
+    compact_retry: bool = False,
 ) -> tuple[str, str, tuple[tuple[Message, ...], ...]]:
     """按 OpenCode 策略渐进降采样以适配摘要窗口（全路径 O(N log N) 且保证真实输入分区一致）。
 
@@ -645,7 +704,15 @@ def _fit_transcript(
 
     def _try_build(summary_text: str, transcript_text: str) -> bool:
         try:
-            _ = _build_request(model, summary_text, transcript_text, limit, budget_cap=cap)
+            _ = _build_request(
+                model,
+                summary_text,
+                transcript_text,
+                limit,
+                budget_cap=cap,
+                target_override=target_override,
+                compact_retry=compact_retry,
+            )
             return True
         except SummaryError:
             return False
@@ -712,7 +779,15 @@ def _fit_transcript(
     for ratio in ratios:
         summary_text = previous if ratio == 1.0 or not previous else clip_summary(previous, ratio)
         base_est = model.estimate_context_tokens(
-            _build_base_rows(model, summary_text, limit, window, caps.max_output_tokens)
+            _build_base_rows(
+                model,
+                summary_text,
+                limit,
+                window,
+                caps.max_output_tokens,
+                target_override=target_override,
+                compact_retry=compact_retry,
+            )
         )
         if base_est >= cap:
             continue
@@ -792,13 +867,18 @@ async def _complete_with_shrink_and_nudge(
     on_delta: StreamCallback | None,
     tool_name: ToolNameResolver | None,
 ) -> tuple[str, tuple[str, ...], tuple[tuple[Message, ...], ...]]:
-    """发送摘要请求；遇超窗按固定首拒基线 SHRINK_STEPS 渐进降采样，遇模板偏离或工具调用自动 NUDGE 纠偏一次。"""
+    """发送摘要请求；遇超窗按 SHRINK_STEPS 降采样，遇截断(length)有界扩容或压紧目标重试，遇模板偏离自动 NUDGE 纠偏一次。"""
     remaining = call.max_attempts
     nudge_left = call.nudge_retries
+    length_left = call.length_retries
     trims = 0
     budget_cap: int | None = None
     first_rejected_est: int | None = None
     last_sent_est: int | None = None
+    output_limit_override: int | None = None
+    target_override: int | None = None
+    length_expanded = False
+    compact_retry = False
     attempts: set[str] = set()
 
     async def observe(value: dict[str, str]) -> None:
@@ -806,6 +886,51 @@ async def _complete_with_shrink_and_nudge(
             attempts.add(value["call_record_id"])
         if on_delta is not None:
             await on_delta(value)
+
+    def _plan_length_recovery(current_output_limit: int, est_input: int) -> bool:
+        nonlocal length_left, output_limit_override, target_override, length_expanded, compact_retry
+        if length_left < 1 or (call.trim and remaining < 1):
+            return False
+        caps = model.descriptor.capabilities
+        window = caps.context_window
+        if window is None:
+            return False
+        headroom_cap = min(LENGTH_HEADROOM_CAP, caps.max_output_tokens or LENGTH_HEADROOM_CAP)
+        available = max(1, window - est_input)
+        expanded = min(current_output_limit * 2, headroom_cap, available)
+        if not length_expanded and expanded > current_output_limit:
+            length_expanded = True
+            length_left -= 1
+            output_limit_override = expanded
+            logger.warning(
+                "摘要输出触及长度上限(reason=length action=expand_output model=%s prev=%d next=%d est_in=%d rem=%d)",
+                model.descriptor.model_id,
+                current_output_limit,
+                expanded,
+                est_input,
+                remaining,
+            )
+            return True
+        if not compact_retry:
+            compact_retry = True
+            length_left -= 1
+            base_target = (
+                target_override
+                if target_override is not None
+                else _summary_target(limit, window, caps.max_output_tokens)
+            )
+            halved = max(1, base_target // 2)
+            target_override = max(MIN_COMPACT_TARGET_TOKENS, halved) if base_target >= MIN_COMPACT_TARGET_TOKENS else halved
+            logger.warning(
+                "摘要输出触及长度上限(reason=length action=compact_target model=%s out_limit=%d next_target=%d est_in=%d rem=%d)",
+                model.descriptor.model_id,
+                current_output_limit,
+                target_override,
+                est_input,
+                remaining,
+            )
+            return True
+        return False
 
     while True:
         summary_text, transcript_text, selected = _fit_transcript(
@@ -816,8 +941,19 @@ async def _complete_with_shrink_and_nudge(
             tool_name=tool_name,
             budget_cap=budget_cap,
             allow_clip_previous=call.trim,
+            target_override=target_override,
+            compact_retry=compact_retry,
         )
-        base_req = _build_request(model, summary_text, transcript_text, limit, budget_cap=budget_cap)
+        base_req = _build_request(
+            model,
+            summary_text,
+            transcript_text,
+            limit,
+            budget_cap=budget_cap,
+            target_override=target_override,
+            output_limit_override=output_limit_override,
+            compact_retry=compact_retry,
+        )
         sent_est = model.estimate_context_tokens(base_req.messages)
         last_sent_est = sent_est
         attempts.clear()
@@ -848,7 +984,11 @@ async def _complete_with_shrink_and_nudge(
             continue
 
         remaining -= max(1, len(attempts))
-        # 仅截断（length）等异常终止直接报错；tool_calls 视作偏离指令可走 NUDGE 纠偏。
+        if response.finish_reason == "length":
+            if _plan_length_recovery(request.max_output_tokens, sent_est):
+                continue
+            raise SummaryError("摘要生成未正常完成：length")
+        # 其他异常终止直接报错；tool_calls 视作偏离指令可走 NUDGE 纠偏。
         if response.finish_reason not in (None, "stop", "tool_calls"):
             raise SummaryError(f"摘要生成未正常完成：{response.finish_reason}")
         text = (response.content or "").strip()
@@ -883,7 +1023,12 @@ async def _complete_with_shrink_and_nudge(
                 if nudged_est <= min(window - 512, effective_cap + 256):
                     logger.warning("摘要响应未命中结构模板或包含工具调用，向 %s 发送一次 NUDGE 纠偏", model.descriptor.model_id)
                     attempts.clear()
-                    maximum = min(limit, caps.max_output_tokens or limit)
+                    generation_cap = (
+                        output_limit_override
+                        if output_limit_override is not None
+                        else _initial_output_limit(limit, caps.max_output_tokens)
+                    )
+                    maximum = min(generation_cap, caps.max_output_tokens or generation_cap)
                     nudged_req = ModelRequest(
                         nudged_rows,
                         max_output_tokens=min(maximum, max(1, window - nudged_est)),
@@ -907,6 +1052,10 @@ async def _complete_with_shrink_and_nudge(
                             continue
                         raise
                     remaining -= max(1, len(attempts))
+                    if retry.finish_reason == "length":
+                        if _plan_length_recovery(nudged_req.max_output_tokens, nudged_est):
+                            continue
+                        raise SummaryError("摘要生成未正常完成：length")
                     if (retry.finish_reason in (None, "stop") and not retry.tool_calls
                             and retry.call_record_id is not None):
                         retry_text = (retry.content or "").strip()

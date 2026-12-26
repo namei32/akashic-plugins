@@ -4,7 +4,7 @@ import asyncio
 import inspect
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, ExitStack, asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from typing import cast
 
@@ -44,6 +44,7 @@ from plugins.tools.contract import (
     TOOLS as TOOLS,
     ToolRef as ToolRef,
     ToolRelease,
+    ToolPresentation,
     ToolView as ToolView,
     normalize_tool_icon,
     tool_key,
@@ -124,6 +125,34 @@ class _Registration:
     release: ToolRelease | None = None
     icon: Mapping[str, object] | None = None
     label: str | None = None
+    metadata: Mapping[str, object] | None = None
+
+    def binding_metadata(self, preparation: _Preparation | None,
+                         state: Mapping[str, object] | None) -> Mapping[str, object]:
+        """Keep only the last descriptor, after capturing the current state."""
+        name = None if preparation is None else preparation.name
+        saved = self.metadata
+        if saved is None or saved["prepare"] != name or not _same_state(saved.get("state"), state):
+            saved = cast(Mapping[str, object], freeze_json({
+                "tool": self.ref.description, "prepare": name,
+                **({"state": state} if state is not None else {}),
+            }))
+            self.metadata = saved
+        return saved
+
+
+def _same_state(previous: object, current: Mapping[str, object] | None) -> bool:
+    """Compare flat settings without conflating JSON true, 1, 1.0 or signed zeros."""
+    if previous is current:
+        return True
+    if current is None or not isinstance(previous, Mapping) or len(previous) != len(current):
+        return False
+    old = cast(Mapping[str, object], previous)
+    return all(
+        type(value) in (str, bool, int, type(None))
+        and key in old and type(old[key]) is type(value) and old[key] == value
+        for key, value in current.items()
+    )
 
 
 # 旧 binding 可能带已退役的 "authorize" 字段；限制改为执行时读取当前注册，这里只忽略它。
@@ -205,6 +234,7 @@ class ToolCatalog:
         self._ctx = ctx
         self._task_admission = task_admission
         self._tools: dict[str, _Registration] = {}
+        self._public_view = ToolView(())
         self._groups: dict[str, tuple[bool, str, Mapping[str, object] | None]] = {}
 
     async def declare_group(
@@ -424,9 +454,14 @@ class ToolCatalog:
 
     # 只列出贡献者都已激活的工具：插件 apply 中途就注册工具，加载或重载期间绑定它会让整轮回复失败。
     def _all_view(self) -> ToolView:
-        return ToolView(tuple(self._tools[name].ref for name in sorted(self._tools)
-                              if self._tools[name].ref.description["public"]
-                              and _owners_active(self._tools[name])))
+        refs = tuple(self._tools[name].ref for name in sorted(self._tools)
+                     if self._tools[name].ref.description["public"] and _owners_active(self._tools[name]))
+        # 同名同描述的重新注册也会换引用。每次仍检查贡献者是否活跃。
+        saved = self._public_view
+        if len(refs) == len(saved.refs) and all(a is b for a, b in zip(refs, saved.refs, strict=True)):
+            return saved
+        self._public_view = ToolView(refs)
+        return self._public_view
 
     def group_always_on(self, ref: ToolRef) -> bool:
         registration = self._registration(ref)
@@ -475,12 +510,53 @@ class ToolCatalog:
                     if caller is not None and caller.cancelling():
                         raise
 
+    async def bind_defaults(self, refs: tuple[ToolRef, ...], bindings: Bindings) -> dict[str, str]:
+        """连续静态注册共用同一贡献者许可；挂起前释放，恢复后重新取注册。"""
+        async with self._ctx.runtime_scope():
+            return await self._bind_menu_in_scope(refs, bindings)
+
+    async def _bind_menu_in_scope(
+        self, refs: tuple[ToolRef, ...], bindings: Bindings, presentation: ToolPresentation | None = None,
+    ) -> dict[str, str]:
+        """Share the current tools scope for a menu or a nested capture."""
+        result: dict[str, str] = {}
+        with ExitStack() as scope:
+            owner = None
+            for ref in refs:
+                # Custom callbacks may change the registry. Run before lookup, outside any contributor scope.
+                if presentation is not None:
+                    options = presentation.configuration(ref.name)
+                    result[ref.name] = await self._bind_registration(
+                        self._registration(ref), bindings, configuration=options,
+                    )
+                    continue
+                item = self._registration(ref)
+                if item.capture is not None or item.preparation is not None:
+                    scope.close()
+                    owner = None
+                    result[ref.name] = await self._bind_registration(item, bindings, configuration=None)
+                    continue
+                if item.context is not owner:
+                    scope.close()
+                    owner = item.context
+                    _ = scope.enter_context(owner.call_scope())
+                result[ref.name] = bindings.bind(
+                    TOOLS, item.binding_metadata(None, None), contributors=(item.context,),
+                )
+        return result
+
     async def bind(
         self, ref: ToolRef, bindings: Bindings, *,
         configuration: Mapping[str, object] | None = None,
     ) -> str:
         """从真实注册 Context 固定闭包，不让调用者省略准备贡献或重选目标。"""
-        registration = self._registration(ref)
+        async with self._ctx.runtime_scope():
+            return await self._bind_registration(self._registration(ref), bindings, configuration=configuration)
+
+    async def _bind_registration(
+        self, registration: _Registration, bindings: Bindings, *, configuration: Mapping[str, object] | None,
+    ) -> str:
+        """Pin contributors while capturing the selected registration."""
         preparation = registration.preparation
         if configuration is not None and registration.capture is None:
             raise ValueError("该工具未声明 binding 配置入口")
@@ -488,10 +564,16 @@ class ToolCatalog:
             registration.context,
             *(() if preparation is None else (preparation.context,)),
         )
-        async with self._ctx.runtime_scope(), AsyncExitStack() as stack:
-            # capture 可以挂起；实际贡献者在绑定提交前都不能被排空。
-            for contributor in dict.fromkeys(contributors):
-                await stack.enter_async_context(contributor.runtime_scope())
+        if preparation is None and registration.capture is None:
+            with registration.context.call_scope():
+                return bindings.bind(TOOLS, registration.binding_metadata(None, None), contributors=contributors)
+        # Keep both contributors pinned across an async capture, in caller order.
+        prepare_scope = (
+            preparation.context.call_scope()
+            if preparation is not None and preparation.context is not registration.context
+            else nullcontext()
+        )
+        with registration.context.call_scope(), prepare_scope:
             state: Mapping[str, object] | None = None
             if registration.capture is not None:
                 _ = self._ctx.require_runtime_identity(TOOLS, self)
@@ -507,11 +589,7 @@ class ToolCatalog:
                 state = cast(Mapping[str, object], captured)
             return bindings.bind(
                 TOOLS,
-                {
-                    "tool": ref.description,
-                    "prepare": None if preparation is None else preparation.name,
-                    **({"state": state} if state is not None else {}),
-                },
+                registration.binding_metadata(preparation, state),
                 contributors=contributors,
             )
 

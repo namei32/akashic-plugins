@@ -6,6 +6,7 @@ import { PassThrough } from "node:stream";
 import { start as startRepl } from "node:repl";
 import { readFile, writeFile, rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
+import { createWaitUntil } from "./wait_until.mjs";
 
 let nextId = 1;
 const pending = new Map();
@@ -310,7 +311,17 @@ const repl = startRepl({
   ignoreUndefined: true,
   useGlobal: false,
 });
-// Reference service 使用私有 host；用户 REPL 只获得公开的输出与临时目录接口。
+// Reference service 使用私有 host；用户 REPL 只获得公开的输出、条件等待与临时目录接口。
+const waitUntilEnabled = process.env.AKASHIC_BU_WAIT_UNTIL !== "0";
+const waitUntil = createWaitUntil({ requireCall });
+
+if (waitUntilEnabled) {
+  Object.defineProperty(repl.context, "waitUntil", {
+    value: waitUntil,
+    enumerable: true,
+  });
+}
+
 Object.defineProperty(repl.context, "nodeRepl", {
   value: Object.freeze({
     write: nodeRepl.write,

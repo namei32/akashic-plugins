@@ -1,8 +1,7 @@
 /** 机器管理与单面板交互式目录/Worktree 浏览器：支持机器切换、最近目录、面包屑、Git 分支标示、行内建目录与 Worktree。 */
 import { useEffect, useMemo, useState } from "react";
-import type { ForkSessionResult, HerdrApi } from "./api";
-import type { DirListResponse, HarnessDescriptor, HerdrMachineMeta, HerdrProjectMeta, HerdrSessionMeta } from "./types";
-import { EFFORT_LABELS_ZH, effortsForRunner, runnerDisplayName } from "./composer";
+import type { HerdrApi } from "./api";
+import type { DirListResponse, HerdrMachineMeta } from "./types";
 
 export function MachineManagerDialog({
   api,
@@ -64,9 +63,9 @@ export function MachineManagerDialog({
               <span className={`herdr-machine-dot${m.online ? " is-online" : ""}`} />
               <div className="herdr-machine-row-copy">
                 <strong>{m.label}</strong>
-                <span>{m.transport === "ssh" ? `ssh ${m.ssh_target} · ${m.session}` : `${m.transport === "windows_host" ? "Windows 宿主" : "本机"} · ${m.session}`}</span>
+                <span>{m.transport === "local" ? `本机 · ${m.session}` : `ssh ${m.ssh_target} · ${m.session}`}</span>
               </div>
-              {m.transport === "ssh" && (
+              {m.id !== "local" && (
                 <button
                   type="button"
                   className="herdr-text-btn is-danger"
@@ -125,7 +124,7 @@ export function NewProjectDialog({
   recentDirsByMachine?: Record<string, readonly string[]>;
   worktreePrefs?: Record<string, { enabled?: boolean; branch?: string }>;
   onClose: () => void;
-  onCreated: (selected?: { machineId: string; workspaceId?: string; cwd: string; worktreeBranch: string; createWorktree?: boolean }) => void;
+  onCreated: (selected?: { machineId: string; cwd: string; worktreeBranch: string }) => void;
 }) {
   const [machineId, setMachineId] = useState(initialMachine.id);
   const machine = useMemo(
@@ -172,16 +171,6 @@ export function NewProjectDialog({
 
   const breadcrumbs = useMemo(() => {
     if (!listing?.path) return [];
-    if (listing.path.includes("\\")) {
-      const parts = listing.path.split("\\").filter(Boolean);
-      const crumbs: { name: string; path: string }[] = [];
-      let acc = "";
-      for (const part of parts) {
-        acc = acc ? `${acc}\\${part}` : `${part}\\`;
-        crumbs.push({ name: part, path: acc });
-      }
-      return crumbs.length > 5 ? [crumbs[0], { name: "…", path: "" }, ...crumbs.slice(-3)] : crumbs;
-    }
     const parts = listing.path.split("/").filter(Boolean);
     const crumbs: { name: string; path: string }[] = [{ name: "/", path: "/" }];
     let acc = "";
@@ -220,13 +209,11 @@ export function NewProjectDialog({
     setBusy(true);
     setErr("");
     try {
-      const created = await api.createProject(machine.id, listing.path, label.trim());
+      await api.createProject(machine.id, listing.path, label.trim());
       onCreated({
         machineId: machine.id,
-        workspaceId: created.workspace_id || "",
         cwd: listing.path,
         worktreeBranch: useWorktree ? worktreeBranch.trim() : "",
-        createWorktree: useWorktree,
       });
       onClose();
     } catch (e) {
@@ -265,7 +252,7 @@ export function NewProjectDialog({
             <span className="herdr-dir-recents__label">最近目录</span>
             <div className="herdr-dir-recents__chips">
               {recentDirs.slice(0, 5).map((dir) => {
-                const short = dir.split(/[\\/]/).filter(Boolean).at(-1) || dir;
+                const short = dir.split("/").filter(Boolean).at(-1) || dir;
                 return (
                   <button
                     key={dir}
@@ -352,12 +339,7 @@ export function NewProjectDialog({
               key={entry.name}
               type="button"
               className="herdr-dir-item"
-              onClick={() => {
-                if (!listing) return;
-                const sep = listing.path.includes("\\") ? "\\" : "/";
-                const base = listing.path.endsWith(sep) ? listing.path : `${listing.path}${sep}`;
-                void loadPath(`${base}${entry.name}`);
-              }}
+              onClick={() => listing && void loadPath(`${listing.path.replace(/\/$/, "")}/${entry.name}`)}
             >
               <span className="herdr-dir-item-main">
                 <span>{entry.name}</span>
@@ -406,126 +388,6 @@ export function NewProjectDialog({
           <button type="button" className="herdr-btn-secondary" onClick={onClose}>取消</button>
           <button type="button" className="herdr-btn-primary" disabled={!listing || busy} onClick={handleCreate}>
             {busy ? "创建中…" : "以此目录建项目"}
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-export function ForkSessionDialog({
-  api,
-  machine,
-  project,
-  session,
-  harness,
-  defaultWorktree = false,
-  defaultEffort = "",
-  onClose,
-  onForked,
-}: {
-  api: HerdrApi;
-  machine: HerdrMachineMeta;
-  project: HerdrProjectMeta;
-  session: HerdrSessionMeta;
-  harness?: HarnessDescriptor;
-  defaultWorktree?: boolean;
-  defaultEffort?: string;
-  onClose: () => void;
-  onForked: (result: ForkSessionResult) => void;
-}) {
-  const runner = (session.agent || "codex").trim().toLowerCase();
-  const isNativeFork = runner === "codex" || runner === "claude";
-  const efforts = effortsForRunner(runner, harness);
-  const [useWorktree, setUseWorktree] = useState(defaultWorktree);
-  const [branch, setBranch] = useState("");
-  const [effort, setEffort] = useState(defaultEffort || session.effort || "");
-  const [prompt, setPrompt] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState("");
-
-  const handleFork = async () => {
-    setBusy(true);
-    setErr("");
-    try {
-      const res = await api.forkSession({
-        machine_id: machine.id,
-        pane_id: session.pane_id,
-        create_worktree: useWorktree,
-        worktree_branch: useWorktree ? branch.trim() : "",
-        effort,
-        prompt: prompt.trim(),
-      });
-      onForked(res);
-      onClose();
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
-      setBusy(false);
-    }
-  };
-
-  return (
-    <div className="herdr-modal-scrim" role="dialog" aria-modal="true" aria-label="分叉对话分支" onClick={onClose}>
-      <div className="herdr-modal" onClick={(e) => e.stopPropagation()}>
-        <header className="herdr-modal-head">
-          <h3>分叉对话 · {session.title || session.pane_id}</h3>
-          <button type="button" className="herdr-icon-btn" onClick={onClose} aria-label="关闭">×</button>
-        </header>
-        <p className="herdr-empty-note">
-          {machine.label} / {project.label} · {runnerDisplayName(runner)}（{isNativeFork ? "原生对话分叉，保留原分支不变" : "新建会话并携带近期上下文摘要"}）
-        </p>
-        <div className="herdr-wt-box">
-          <label className="herdr-wt-toggle">
-            <input type="checkbox" checked={useWorktree} onChange={(e) => setUseWorktree(e.target.checked)} />
-            <span>同时在独立 Git Worktree 分支上展开</span>
-          </label>
-          {useWorktree ? (
-            <input
-              className="herdr-wt-input"
-              value={branch}
-              onChange={(e) => setBranch(e.target.value)}
-              placeholder="分支名（例如 fork/try-fix，留空自动命名）"
-            />
-          ) : null}
-        </div>
-        {efforts.length > 0 ? (
-          <div className="herdr-inline-field">
-            <span>推理强度（可选覆盖）</span>
-            <div className="herdr-pop-chips" role="radiogroup" aria-label="推理强度">
-              {efforts.map((eff) => (
-                <button
-                  key={eff}
-                  type="button"
-                  role="radio"
-                  aria-checked={effort === eff}
-                  className={`herdr-pop-chip${effort === eff ? " is-active" : ""}`}
-                  onClick={() => setEffort(eff)}
-                >
-                  {EFFORT_LABELS_ZH[eff] ?? eff}
-                </button>
-              ))}
-            </div>
-          </div>
-        ) : null}
-        <label className="herdr-inline-field">
-          <span>首条消息（可选）</span>
-          <input
-            value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
-            placeholder="留空则直接打开分叉后的新对话"
-            onKeyDown={(ev) => {
-              if (ev.key === "Enter" && !busy) {
-                ev.preventDefault();
-                void handleFork();
-              }
-            }}
-          />
-        </label>
-        {err && <p className="herdr-form-error">{err}</p>}
-        <div className="herdr-modal-actions">
-          <button type="button" className="herdr-btn-secondary" onClick={onClose}>取消</button>
-          <button type="button" className="herdr-btn-primary" disabled={busy} onClick={() => void handleFork()}>
-            {busy ? "分叉中…" : "分叉对话"}
           </button>
         </div>
       </div>

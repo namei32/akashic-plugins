@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import mimetypes
@@ -14,19 +15,21 @@ import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from plugins.design.contract import DesignBridge
 from plugins.visuals.contract import VisualRenderer
 
 from .adapters import (
     HARNESS_CATALOG,
+    agy_truncated_steps,
     build_launch_args,
     default_permission_mode,
     discover_commands,
     enrich_items_for_ui,
     extract_session_meta,
     is_generic_pane_title,
+    load_agy_full_map,
     locate_local_transcript,
     lookup_agy_native_title,
     normalize_permission_mode,
@@ -34,9 +37,15 @@ from .adapters import (
     search_transcript_snippet,
 )
 from .blocked import (
+    agy_write_in_ready,
     build_answer_steps,
     classify_visible_screen,
+    detect_missed_blocker,
+    has_empty_composer,
+    is_startup_waiting_screen,
+    multiselect_keys,
     parse_blocked_screen,
+    prompt_fingerprint,
     raw_fallback_prompt,
 )
 from .client import LocalHerdrClient
@@ -51,9 +60,9 @@ from .mcp_bridge import (
     herdr_design_session_id,
     sync_local_agent_assets,
 )
-from .protocol import HerdrError, HerdrUnavailableError, MachineConfig, is_valid_image_bytes, normalize_snapshot
+from .protocol import HerdrError, is_valid_image_bytes, normalize_snapshot, pane_mention
 from .remote_bridge import RemoteHerdrClient
-from .watches import WatchManager, now_ms
+from .watches import AgentWatch, ChatCursor, WatchManager, now_ms, prompt_digest
 
 logger = logging.getLogger(__name__)
 
@@ -71,14 +80,11 @@ def _make_agent_name(kind: str) -> str:
 class HerdrService:
     """统一管理本机与远端多机器 Herdr 生命周期、状态缓存与 Transcript 增量读取。"""
 
-    def __init__(
-        self, data_root: Path, local_session: str = "default", local_socket: str = "",
-        *, windows_host: MachineConfig | None = None,
-    ) -> None:
+    def __init__(self, data_root: Path, local_session: str = "default", local_socket: str = "") -> None:
         self.data_root = data_root
         self.upload_root = data_root / "uploads"
         self.visuals_root = data_root / "visuals"
-        self.registry = MachineRegistry(data_root, default_local_machine(local_session, local_socket), windows_host=windows_host)
+        self.registry = MachineRegistry(data_root, default_local_machine(local_session, local_socket))
         self._clients: dict[str, LocalHerdrClient | RemoteHerdrClient] = {}
         self._visual_renderer: VisualRenderer | None = None
         self._design_bridge: DesignBridge | None = None
@@ -97,19 +103,13 @@ class HerdrService:
         self._queued_prompts: dict[str, tuple[str, list[str] | None, str]] = {}
         self._transcript_cache: dict[tuple[str, str, str], str] = {}
         self._pane_transcript_cache: dict[tuple[str, str, str], tuple[float, str]] = {}
-        self._pane_transcript_miss: dict[tuple[str, str, str], tuple[float, int, str, str]] = {}
-        self._approval_probe_ts: dict[str, tuple[float, dict[str, Any] | None]] = {}
-        self._bg_refresh_tasks: dict[str, asyncio.Task[None]] = {}
         self._pane_first_seen: dict[str, float] = {}
-        self._last_pane_state: dict[str, tuple[str, int | None]] = {}
-        self._unread_done: dict[str, int] = {}
-        self._acknowledged_done: set[str] = set()
         self._pane_settings: dict[str, dict[str, str]] = {}
+        self._agy_mode_sample: dict[str, tuple[str, float]] = {}
         self._pending_model_switches: dict[str, tuple[str, str]] = {}
         self._pending_permission_switches: dict[str, str] = {}
         self._pending_drain_tasks: dict[str, asyncio.Task[None]] = {}
         self._pr_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
-        self._wt_cache: dict[str, tuple[float, dict[str, dict[str, Any]]]] = {}
         self._ui_state: dict[str, Any] = {
             "pins": [],
             "mutes": [],
@@ -123,7 +123,6 @@ class HerdrService:
         self._catalog_inflight: dict[tuple[str, str], asyncio.Task[dict[str, object]]] = {}
         self._warmed_machines: set[str] = set()
         self._pane_locks: dict[str, asyncio.Lock] = {}
-        self._chat_locks: dict[str, asyncio.Lock] = {}
         self._remote_meta_cache: dict[str, dict[str, Any]] = {}
         self._remote_meta_tasks: dict[str, asyncio.Task[None]] = {}
         self._remote_meta_last_fetch: dict[str, float] = {}
@@ -199,6 +198,7 @@ class HerdrService:
         return {
             "visuals": self._visual_renderer is not None,
             "design": self._design_bridge is not None,
+            "codex_speed_switch": True,
         }
 
     def _client_for(self, machine_id: str) -> LocalHerdrClient | RemoteHerdrClient:
@@ -231,28 +231,27 @@ class HerdrService:
     async def file_mtime(self, machine: str, path: str) -> int | None:
         return await self._client_for(machine).file_mtime(path)
 
-    async def file_stat_sig(self, machine: str, path: str) -> tuple[int, int] | None:
-        try:
-            async with asyncio.timeout(1.5):
-                return await self._client_for(machine).file_stat_sig(path)
-        except (OSError, HerdrError, TimeoutError):
-            return None
+    @staticmethod
+    def _chat_stamp(data: bytes) -> str:
+        """用最后一行的尾段检查历史是否已被重写，无需在监听记录里保存正文。"""
+        tail = data[-129:-1].rsplit(b"\n", 1)[-1]
+        return hashlib.sha256(tail).hexdigest()
 
-    async def chat_offset(self, pane: dict[str, Any]) -> int | None:
-        machine, pid = pane["machine_id"], pane["pane_id"]
-        agent = pane["agent"].lower()
-        session = pane.get("agent_session")
-        if not isinstance(session, dict):
-            session = {}
-        path = self._transcript_cache.get((machine, agent, str(session.get("value") or "")))
-        if not path:
-            path = self._pane_transcript_cache.get((machine, agent, pid), (0, ""))[1]
-        if path:
-            try:
-                async with asyncio.timeout(0.3):
-                    return (await self._client_for(machine).read_file_tail(path, max_bytes=16384)).get("end_offset")
-            except (OSError, HerdrError, TimeoutError):
-                return None
+    async def chat_cursor(self, pane: dict[str, Any]) -> ChatCursor | None:
+        """冷窗格也找一次真实日志。没有可确认的游标时，保留通知但不猜测结果范围。"""
+        try:
+            async with asyncio.timeout(2):
+                _, path = await self._chat_source(pane["machine_id"], pane)
+                if not path:
+                    return None
+                client = self._client_for(pane["machine_id"])
+                sample = await client.read_file_tail(path, max_bytes=16 * 1024)
+                if not sample["data"] and sample["size"]:
+                    sample = await client.read_file_tail(path, max_bytes=512 * 1024)
+                if sample["exists"] and (sample["data"] or not sample["size"]):
+                    return ChatCursor(hashlib.sha256(path.encode()).hexdigest(), sample["end_offset"], self._chat_stamp(sample["data"]))
+        except (OSError, HerdrError, TimeoutError):
+            logger.debug("无法确定监听的对话范围", exc_info=True)
         return None
 
     async def start(self) -> None:
@@ -277,9 +276,7 @@ class HerdrService:
         if drain and not drain.done():
             drain.cancel()
         self._pane_settings.pop(q_key, None)
-        self._last_pane_state.pop(q_key, None)
-        self._unread_done.pop(q_key, None)
-        self._acknowledged_done.discard(q_key)
+        self._agy_mode_sample.pop(q_key, None)
         self._pane_locks.pop(q_key, None)
         self._remote_meta_cache.pop(q_key, None)
         for key in [k for k in self._pending_tools if k.startswith(q_key + ":")]:
@@ -290,7 +287,6 @@ class HerdrService:
         if task and not task.done():
             task.cancel()
         self._remote_meta_last_fetch.pop(machine_id, None)
-        self._wt_cache.pop(machine_id, None)
         prefix = f"{machine_id}/"
         keys = (
             {k for k in self._queued_prompts if k.startswith(prefix)}
@@ -298,9 +294,7 @@ class HerdrService:
             | {k for k in self._pending_permission_switches if k.startswith(prefix)}
             | {k for k in self._pending_drain_tasks if k.startswith(prefix)}
             | {k for k in self._pane_settings if k.startswith(prefix)}
-            | {k for k in self._last_pane_state if k.startswith(prefix)}
-            | {k for k in self._unread_done if k.startswith(prefix)}
-            | {k for k in self._acknowledged_done if k.startswith(prefix)}
+            | {k for k in self._agy_mode_sample if k.startswith(prefix)}
             | {k for k in self._pane_locks if k.startswith(prefix)}
             | {k for k in self._remote_meta_cache if k.startswith(prefix)}
         )
@@ -322,9 +316,6 @@ class HerdrService:
         for task in list(self._pending_drain_tasks.values()):
             task.cancel()
         self._pending_drain_tasks.clear()
-        for task in list(self._bg_refresh_tasks.values()):
-            task.cancel()
-        self._bg_refresh_tasks.clear()
         watchers = list(self._watchers.values())
         for stop, task in watchers:
             stop.set()
@@ -415,7 +406,7 @@ class HerdrService:
                 proj_cwd = str(proj.get("cwd") or "")
                 for sess in proj.get("sessions") or []:
                     other_pid = str(sess.get("pane_id") or "")
-                    if not other_pid or other_pid == pane_id or sess.get("exited"):
+                    if not other_pid or other_pid == pane_id:
                         continue
                     other_sess = sess.get("agent_session") if isinstance(sess.get("agent_session"), dict) else None
                     other_ag = str((other_sess or {}).get("agent") or sess.get("agent") or "").lower()
@@ -439,58 +430,6 @@ class HerdrService:
                 if cid:
                     excluded.add(cid)
         return since_ms, excluded, has_rival
-
-    @staticmethod
-    def _snapshot_broadcast_sig(snap: dict[str, Any] | None) -> str:
-        if not isinstance(snap, dict):
-            return ""
-        slim_projects = [
-            {
-                "workspace_id": p.get("workspace_id"),
-                "label": p.get("label"),
-                "cwd": p.get("cwd"),
-                "sessions": [
-                    {k: v for k, v in s.items() if k != "revision"}
-                    for s in (p.get("sessions") or [])
-                    if isinstance(s, dict)
-                ],
-            }
-            for p in (snap.get("projects") or [])
-            if isinstance(p, dict)
-        ]
-        return json.dumps(
-            {
-                "online": snap.get("online"),
-                "error": snap.get("error"),
-                "projects": slim_projects,
-            },
-            sort_keys=True,
-            ensure_ascii=False,
-        )
-
-    def _schedule_machine_refresh(self, machine_id: str) -> None:
-        if self._closed:
-            return
-        existing = self._bg_refresh_tasks.get(machine_id)
-        if existing and not existing.done():
-            return
-
-        async def _run() -> None:
-            try:
-                await self.refresh_machine(machine_id)
-            except Exception:
-                logger.debug("Background machine refresh failed for %s", machine_id, exc_info=True)
-            finally:
-                if self._bg_refresh_tasks.get(machine_id) is asyncio.current_task():
-                    self._bg_refresh_tasks.pop(machine_id, None)
-
-        self._bg_refresh_tasks[machine_id] = asyncio.create_task(_run(), name=f"herdr-bg-refresh-{machine_id}")
-
-    async def _refresh_after_input(self, machine_id: str) -> None:
-        if self.watches.active(machine_id):
-            await self.refresh_machine(machine_id)
-        else:
-            self._schedule_machine_refresh(machine_id)
 
     def _wake(self, machine_id: str) -> None:
         self._reconcile_wake.setdefault(machine_id, asyncio.Event()).set()
@@ -532,9 +471,6 @@ class HerdrService:
                 client = self._client_for(machine_id)
 
                 async def on_event(ev: dict[str, Any]) -> None:
-                    ev_name = str(ev.get("event") or "")
-                    if ev_name.startswith(("worktree.", "workspace.")):
-                        self._wt_cache.pop(machine_id, None)
                     await self.refresh_machine(machine_id, broadcast=False)
                     self._broadcast({"type": "event", "machine_id": machine_id, "event": ev.get("event")})
 
@@ -542,14 +478,7 @@ class HerdrService:
                     wake = self._reconcile_wake.setdefault(machine_id, asyncio.Event())
                     while not stop.is_set():
                         wake.clear()
-                        idle_interval = (
-                            25.0
-                            if cfg.transport != "windows_host" or getattr(client, "_subscription_ready", False)
-                            else 10.0
-                        )
-                        if cfg.transport != "windows_host":
-                            idle_interval = 30.0
-                        interval = 3.0 if self._has_active_work(machine_id) else idle_interval
+                        interval = 3.0 if self._has_active_work(machine_id) else 30.0
                         if self._snapshots.get(machine_id, {}).get("online"):
                             interval = self.watches.interval(machine_id, interval)
                         try:
@@ -574,16 +503,8 @@ class HerdrService:
                     "projects": [],
                 }
                 self._broadcast({"type": "status", "machine_id": machine_id, "online": False})
-                wait_s = backoff
-                cur_client = self._clients.get(machine_id)
-                if (
-                    cfg.transport == "ssh"
-                    and isinstance(cur_client, RemoteHerdrClient)
-                    and cur_client.is_circuit_open()
-                ):
-                    wait_s = max(backoff, cur_client.circuit_remaining())
                 try:
-                    await asyncio.wait_for(stop.wait(), timeout=wait_s)
+                    await asyncio.wait_for(stop.wait(), timeout=backoff)
                 except TimeoutError:
                     backoff = min(15.0, backoff * 1.8)
             finally:
@@ -603,6 +524,34 @@ class HerdrService:
             notify = machine_id in self._broadcast_requested
             self._broadcast_requested.discard(machine_id)
             return await self._refresh_once(machine_id, notify)
+
+    async def _sample_foreground(self, client: LocalHerdrClient | RemoteHerdrClient, pane: dict[str, Any]) -> None:
+        """从目标机器的前台进程补齐 Claude 会话 ID 或采样 Agy 模式。"""
+        key = pane["id"]
+        agent = pane["agent"]
+        expected = (pane.get("agent_session") or {}).get("value")
+        if agent == "claude" and expected:
+            return
+        if agent == "agy":
+            terminal = pane["terminal_id"]
+            sampled_terminal, last = self._agy_mode_sample.get(key, ("", 0.0))
+            now = time.monotonic()
+            if terminal == sampled_terminal and now - last < 10:
+                return
+            self._agy_mode_sample[key] = (terminal, now)
+        try:
+            async with asyncio.timeout(1):
+                profile = await client.foreground_profile(pane["pane_id"], agent)
+        except (HerdrError, OSError, TimeoutError):
+            logger.debug("无法读取前台进程 %s", key, exc_info=True)
+            return
+        if agent == "claude":
+            if profile.get("id"):
+                pane["agent_session"] = {"agent": "claude", "kind": "id", "value": profile["id"]}
+            return
+        if profile.get("permission") and (not expected or expected == profile.get("id")):
+            settings = self._pane_settings.setdefault(key, {})
+            settings["permission"] = normalize_permission_mode("agy", profile["permission"])
 
     async def _refresh_once(self, machine_id: str, broadcast: bool) -> dict[str, Any]:
         cfg = self.registry.get(machine_id)
@@ -631,11 +580,16 @@ class HerdrService:
                 "projects": [],
             }
         prev = self._snapshots.get(machine_id)
+        blockers: dict[str, str] = {}
         # 刷新快照时保留已确认设置，并对落定窗格调度非破坏性排队切换排空
         if snap.get("online"):
+            await asyncio.gather(*(
+                self._sample_foreground(client, pane)
+                for project in snap["projects"] for pane in project["sessions"]
+                if pane["agent"] in ("agy", "claude") and not pane["exited"] and not pane["launch_pending"]
+            ))
             if (
-                cfg.transport != "windows_host"
-                and (self._visual_renderer is not None or self._design_bridge is not None)
+                (self._visual_renderer is not None or self._design_bridge is not None)
                 and machine_id not in self._mcp_script_by_machine
                 and machine_id not in self._mcp_sync_tasks
                 and not self._closed
@@ -644,9 +598,8 @@ class HerdrService:
                     self._background_sync_mcp_assets(machine_id),
                     name=f"herdr-mcp-sync-{machine_id}",
                 )
+            blockers = await self._probe_watch_screens(client, machine_id, snap, targets)
             for proj in snap.get("projects") or []:
-                proj_ws_id = str(proj.get("workspace_id") or "")
-                proj_label = str(proj.get("label") or "")
                 for sess in proj.get("sessions") or []:
                     pid = str(sess.get("pane_id") or "")
                     if not pid:
@@ -658,53 +611,12 @@ class HerdrService:
                             sess["model"] = cached_cfg["model"]
                         if cached_cfg.get("effort") and not sess.get("effort"):
                             sess["effort"] = cached_cfg["effort"]
+                        if cached_cfg.get("speed") and not sess.get("speed"):
+                            sess["speed"] = cached_cfg["speed"]
                         if cached_cfg.get("permission") and not sess.get("permission"):
                             sess["permission"] = cached_cfg["permission"]
-                    st = str(sess.get("agent_status") or "unknown")
-                    raw_comp_seq = sess.get("completion_seq")
-                    comp_seq = raw_comp_seq if isinstance(raw_comp_seq, int) and not isinstance(raw_comp_seq, bool) else None
-                    prev_state = self._last_pane_state.get(q_key)
-                    prev_st, prev_comp_seq = prev_state if prev_state is not None else ("", None)
-                    newly_done = False
-                    if st == "working":
-                        self._unread_done.pop(q_key, None)
-                        self._acknowledged_done.discard(q_key)
-                    elif st in ("idle", "done") and prev_state is not None:
-                        became_done = (
-                            prev_st == "working"
-                            or (prev_comp_seq is not None and comp_seq is not None and comp_seq > prev_comp_seq)
-                            or (st == "done" and prev_st != "done" and q_key not in self._acknowledged_done)
-                        )
-                        if became_done:
-                            newly_done = q_key not in self._unread_done
-                            self._unread_done[q_key] = now_ms()
-                    self._last_pane_state[q_key] = (st, comp_seq)
-                    if prev_state is not None and q_key not in self._ui_state["mutes"] and q_key not in self._ui_state["archived"]:
-                        custom_t = self._ui_state["renames"].get(q_key)
-                        display_t = str(custom_t).strip() if isinstance(custom_t, str) and custom_t.strip() else str(sess.get("title") or pid)
-                        if prev_st != "blocked" and st == "blocked":
-                            self._broadcast({
-                                "type": "attention",
-                                "kind": "blocked",
-                                "machine_id": machine_id,
-                                "machine_label": cfg.label,
-                                "workspace_id": proj_ws_id,
-                                "project_label": proj_label,
-                                "pane_id": pid,
-                                "title": display_t,
-                            })
-                        elif newly_done:
-                            self._broadcast({
-                                "type": "attention",
-                                "kind": "done",
-                                "machine_id": machine_id,
-                                "machine_label": cfg.label,
-                                "workspace_id": proj_ws_id,
-                                "project_label": proj_label,
-                                "pane_id": pid,
-                                "title": display_t,
-                            })
-                    if st in ("idle", "done") and (
+                    st = str(sess.get("agent_status") or "")
+                    if st in ("idle", "done") and not sess.get("launch_pending") and (
                         q_key in self._pending_model_switches or q_key in self._pending_permission_switches
                     ):
                         self._schedule_pending_drain(machine_id, pid)
@@ -718,17 +630,81 @@ class HerdrService:
                         mtimes[wid] = await client.file_mtime(path)
                     except (HerdrError, OSError, ValueError):
                         logger.warning("Cannot check done_file %s on %s", path, machine_id, exc_info=True)
+            # 在同一份快照上冻结结束位置。多个会话旁听同一窗格只取一次尾部。
+            panes = {p["pane_id"]: p for project in snap["projects"] for p in project["sessions"]}
+            due: dict[str, dict[str, Any]] = {}
+            for wid in targets:
+                watch = self.watches.records.get(wid)
+                if not watch or watch.state != "watching" or watch.chat_offset is None:
+                    continue
+                pane = panes.get(watch.pane_id)
+                if pane and (pane["agent_status"] == "blocked" or (
+                    pane["agent_status"] in ("idle", "done") and (not watch.settle_seconds or watch.pending_since_ms is not None)
+                )):
+                    due[watch.pane_id] = pane
+            samples = await asyncio.gather(*(self.chat_cursor(p) for p in due.values()))
+            cursors = dict(zip(due, samples, strict=True))
             try:
-                self.watches.on_snapshot(machine_id, snap, mtimes, sampled_at=sampled_at)
+                self.watches.on_snapshot(machine_id, snap, mtimes, sampled_at=sampled_at, blockers=blockers, cursors=cursors)
             except OSError:
                 logger.exception("Herdr watch persistence failed on %s, will retry", machine_id)
         was_active = self._has_active_work(machine_id)
         self._snapshots[machine_id] = snap
         if not was_active and self._has_active_work(machine_id):
             self._wake(machine_id)
-        if broadcast and self._snapshot_broadcast_sig(snap) != self._snapshot_broadcast_sig(prev):
+        if broadcast and snap != prev:
             self._broadcast({"type": "snapshot", "machine_id": machine_id})
         return snap
+
+    async def _probe_watch_screens(
+        self, client: Any, machine_id: str, snap: dict[str, Any], targets: dict[str, str]
+    ) -> dict[str, str]:
+        """复核已监听的停顿和 Agy 主动提示，避免把交互问题当成最终答复。"""
+        watched_panes: dict[str, AgentWatch] = {}
+        for wid in targets:
+            w = self.watches.records.get(wid)
+            if w and w.machine_id == machine_id and w.state == "watching":
+                _ = watched_panes.setdefault(w.pane_id, w)
+        blockers: dict[str, str] = {}
+        for proj in snap["projects"]:
+            for sess in proj["sessions"]:
+                pid = str(sess.get("pane_id") or "")
+                w = watched_panes.get(pid)
+                if sess.get("exited") or sess.get("launch_pending"):
+                    continue
+                # Agy 有时已报 done，标题仍标明需要输入。标题仅触发读屏，不决定结果。
+                needs_input = sess.get("agent") == "agy" and bool(
+                    re.match(r"^⚑\s*\d+\s+needs? you\b", str(sess.get("terminal_title") or ""))
+                )
+                blocked = sess.get("agent_status") == "blocked"
+                if not (w or needs_input or (blocked and sess.get("agent") == "agy")):
+                    continue
+                if not blocked and sess.get("agent_status") not in ("idle", "unknown", "done"):
+                    continue
+                try:
+                    vis = await client.call(
+                        "pane.read", {"pane_id": pid, "source": "visible", "format": "text"}, timeout=2.5
+                    )
+                except (HerdrError, OSError, ValueError, TimeoutError):
+                    continue
+                vis_text = str(((vis.get("read") if isinstance(vis, dict) else None) or {}).get("text") or "")
+                if not vis_text:
+                    continue
+                allow_generic = needs_input or bool(w and not w.seen_working and not w.seen_seq_advance)
+                prompt = parse_blocked_screen(vis_text) if blocked else detect_missed_blocker(vis_text, allow_generic=allow_generic)
+                if prompt:
+                    sess["agent_status"] = "blocked"
+                    q = str(prompt.get("question") or "").strip()
+                    if q:
+                        blockers[pid] = q
+                        # 换题时序号未必变化。移动光标和勾选都还在同一题。
+                        labels = [{"number": o["number"], "label": o["label"]} for o in prompt["options"]]
+                        sess["question_id"] = (
+                            prompt["fingerprint"] if prompt["kind"] == "agy_approval" else prompt_fingerprint(q, labels)
+                        )
+                elif is_startup_waiting_screen(vis_text):
+                    sess["launch_pending"] = True
+        return blockers
 
     @staticmethod
     def _apply_session_meta(sess: dict[str, Any], meta: dict[str, Any]) -> None:
@@ -737,10 +713,9 @@ class HerdrService:
         if meta_title and is_generic_pane_title(raw_title):
             sess["raw_title"] = raw_title
             sess["title"] = meta_title
-        if meta.get("model") and not sess.get("model"):
-            sess["model"] = str(meta["model"])
-        if meta.get("effort") and not sess.get("effort"):
-            sess["effort"] = str(meta["effort"])
+        for key in ("model", "effort", "speed"):
+            if meta.get(key) and (sess.get("agent") == "codex" or not sess.get(key)):
+                sess[key] = str(meta[key])
         if meta.get("permission") and not sess.get("permission"):
             sess["permission"] = str(meta["permission"])
         last_active = meta.get("last_active_ms")
@@ -785,78 +760,29 @@ class HerdrService:
 
         self._remote_meta_tasks[machine_id] = asyncio.create_task(_run(), name=f"herdr-meta-{machine_id}")
 
-    async def _apply_worktree_links(self, machine_id: str, snap: dict[str, Any], *, force: bool = False) -> None:
-        """通过 worktree.list 识别仓库主检出与 linked worktree 父子关系，按 repo_key 去重并缓存 30s。"""
-        now = time.monotonic()
-        cached = self._wt_cache.get(machine_id)
-        if not force and cached and now - cached[0] < 30.0:
-            links = cached[1]
-        else:
-            client = self._client_for(machine_id)
-            links = {}
-            seen_repos: set[str] = set()
-            seen_ws: set[str] = set()
-            for proj in snap.get("projects") or []:
-                ws_id = str(proj.get("workspace_id") or "")
-                if not ws_id or ws_id in seen_ws:
-                    continue
-                seen_ws.add(ws_id)
-                try:
-                    res = await client.call("worktree.list", {"workspace_id": ws_id}, timeout=3.0)
-                except (HerdrError, TimeoutError, OSError):
-                    continue
-                if not isinstance(res, dict):
-                    continue
-                raw_src = res.get("source")
-                source: dict[str, Any] = raw_src if isinstance(raw_src, dict) else {}
-                repo_key = str(source.get("repo_key") or source.get("repo_root") or "")
-                if repo_key and repo_key in seen_repos:
-                    continue
-                if repo_key:
-                    seen_repos.add(repo_key)
-                repo_root = str(source.get("repo_root") or "")
-                repo_name = str(source.get("repo_name") or "")
-                raw_wts = res.get("worktrees")
-                wts: list[Any] = raw_wts if isinstance(raw_wts, list) else []
-                main_ws_id = ""
-                for w in wts:
-                    if isinstance(w, dict) and not w.get("is_linked_worktree") and w.get("open_workspace_id"):
-                        main_ws_id = str(w["open_workspace_id"])
-                        break
-                for w in wts:
-                    if not isinstance(w, dict):
+    async def mentions(self) -> list[dict[str, str]]:
+        """从在场快照构建输入框候选。无需逐个读取聊天、屏幕或模型目录。"""
+        await asyncio.gather(*(self.machine_snapshot(cfg.id) for cfg in self.registry.list()))
+        return self.cached_mentions()
+
+    def cached_mentions(self) -> list[dict[str, str]]:
+        """准备模型上下文时只访问已有快照，避免为每步推理连接远端。"""
+        rows: list[dict[str, str]] = []
+        for machine in self._snapshots.values():
+            for project in machine["projects"]:
+                for pane in project["sessions"]:
+                    token = pane_mention(pane)
+                    if not token or pane["id"] in self._ui_state["archived"]:
                         continue
-                    ow_id = str(w.get("open_workspace_id") or "")
-                    if not ow_id:
-                        continue
-                    is_linked = bool(w.get("is_linked_worktree"))
-                    links[ow_id] = {
-                        "is_worktree": is_linked,
-                        "parent_workspace_id": main_ws_id if (is_linked and main_ws_id and main_ws_id != ow_id) else "",
-                        "repo_root": repo_root,
-                        "repo_name": repo_name,
-                        "worktree_path": str(w.get("path") or ""),
-                        "branch": str(w.get("branch") or ""),
-                    }
-                    seen_ws.add(ow_id)
-            self._wt_cache[machine_id] = (now, links)
-        for proj in snap.get("projects") or []:
-            ws_id = str(proj.get("workspace_id") or "")
-            meta = links.get(ws_id) or {}
-            proj["is_worktree"] = bool(meta.get("is_worktree", False))
-            proj["parent_workspace_id"] = str(meta.get("parent_workspace_id") or "")
-            proj["repo_root"] = str(meta.get("repo_root") or "")
-            proj["repo_name"] = str(meta.get("repo_name") or "")
-            proj["worktree_path"] = str(meta.get("worktree_path") or "")
-            if not proj.get("branch") and meta.get("branch"):
-                proj["branch"] = str(meta["branch"])
+                    rows.append({
+                        "token": token[1:], "agent": pane["agent"], "name": pane["agent_name"],
+                        "title": self._ui_state["renames"].get(pane["id"]) or pane["title"],
+                        "project": project["label"], "branch": project["branch"],
+                        "machine": machine["label"], "status": pane["agent_status"],
+                    })
+        return rows
 
     async def machine_snapshot(self, machine_id: str, refresh: bool = False) -> dict[str, Any]:
-        if refresh:
-            self._wt_cache.pop(machine_id, None)
-            existing = self._clients.get(machine_id)
-            if isinstance(existing, RemoteHerdrClient):
-                existing.reset_circuit()
         if refresh or machine_id not in self._snapshots:
             return await self.refresh_machine(machine_id)
         return self._snapshots[machine_id]
@@ -865,17 +791,17 @@ class HerdrService:
         pane = self._find_pane_meta(machine_id, pane_id)
         return pane.copy() if pane else None
 
+    def pane_title(self, machine_id: str, pane: dict[str, Any]) -> str:
+        key = f"{machine_id}/{pane['pane_id']}"
+        return str(self._ui_state["renames"].get(key) or pane["title"])
+
     async def fleet_snapshot(self, refresh: bool = False) -> dict[str, Any]:
         machines: list[dict[str, Any]] = []
         blocked_count = 0
         working_count = 0
-        done_count = 0
-        cfgs = self.registry.list()
-        snaps = await asyncio.gather(*(self.machine_snapshot(cfg.id, refresh) for cfg in cfgs))
-        for cfg, snap in zip(cfgs, snaps, strict=True):
+        for cfg in self.registry.list():
+            snap = await self.machine_snapshot(cfg.id, refresh)
             machines.append(snap)
-            if snap.get("online") and snap.get("projects"):
-                await self._apply_worktree_links(cfg.id, snap, force=refresh)
             use_host_local = (
                 cfg.transport == "local"
                 and self._host_streams is not None
@@ -890,19 +816,12 @@ class HerdrService:
                 proj_cwd = str(proj.get("cwd") or "")
                 for sess in proj.get("sessions", []):
                     st = sess.get("agent_status")
+                    if st == "blocked":
+                        blocked_count += 1
+                    elif st == "working":
+                        working_count += 1
                     pid = str(sess.get("pane_id") or "")
                     q_key = f"{cfg.id}/{pid}"
-                    is_muted = q_key in self._ui_state["mutes"]
-                    is_archived = q_key in self._ui_state["archived"]
-                    is_unread_done = (q_key in self._unread_done) and st in ("idle", "done")
-                    sess["unread_done"] = is_unread_done
-                    if not is_archived:
-                        if st == "blocked" and not is_muted:
-                            blocked_count += 1
-                        elif st == "working":
-                            working_count += 1
-                        elif is_unread_done and not is_muted:
-                            done_count += 1
                     agent_sess = sess.get("agent_session") if isinstance(sess.get("agent_session"), dict) else None
                     agent = str(sess.get("agent") or "")
                     if not agent and agent_sess and agent_sess.get("agent"):
@@ -914,6 +833,8 @@ class HerdrService:
                             sess["model"] = cached_cfg["model"]
                         if cached_cfg.get("effort"):
                             sess["effort"] = cached_cfg["effort"]
+                        if cached_cfg.get("speed"):
+                            sess["speed"] = cached_cfg["speed"]
                         if cached_cfg.get("permission"):
                             sess["permission"] = cached_cfg["permission"]
                     if use_local_fs and agent:
@@ -927,6 +848,7 @@ class HerdrService:
                             str(agent_sess.get("value") or "") if agent_sess else "",
                             sess_cwd,
                             pane_id=pid,
+                            herdr_session=cfg.session,
                             terminal_title=str(sess.get("terminal_title") or ""),
                             since_ms=since_ms,
                             excluded_ids=excluded_ids,
@@ -943,7 +865,7 @@ class HerdrService:
                             native_t = lookup_agy_native_title(str(agent_sess["value"]))
                             if native_t:
                                 self._apply_session_meta(sess, {"title": native_t})
-                    elif not use_local_fs and agent and cfg.transport != "windows_host":
+                    elif not use_local_fs and agent:
                         sess_cwd = str(sess.get("cwd") or proj_cwd)
                         cached_meta = self._remote_meta_cache.get(q_key)
                         if cached_meta:
@@ -969,9 +891,7 @@ class HerdrService:
                             need_remote_refresh = True
                     if agent and not sess.get("permission"):
                         sess["permission"] = default_permission_mode(agent)
-                    custom_title = self._ui_state["renames"].get(q_key)
-                    if isinstance(custom_title, str) and custom_title.strip():
-                        sess["title"] = custom_title.strip()
+                    sess["title"] = self.pane_title(cfg.id, sess)
                     sess["pinned"] = q_key in self._ui_state["pins"]
                     sess["muted"] = q_key in self._ui_state["mutes"]
                     sess["archived"] = q_key in self._ui_state["archived"]
@@ -992,7 +912,7 @@ class HerdrService:
                         sess["pending_permission"] = None
             if snap.get("online") and remote_meta_items and (need_remote_refresh or refresh):
                 self._schedule_remote_meta_refresh(cfg.id, remote_meta_items)
-            if snap.get("online") and cfg.transport != "windows_host" and cfg.id not in self._warmed_machines and not self._closed:
+            if snap.get("online") and cfg.id not in self._warmed_machines and not self._closed:
                 self._warmed_machines.add(cfg.id)
                 for kind in ("codex", "agy", "claude"):
                     self._schedule_catalog_fetch(cfg.id, kind)
@@ -1001,7 +921,6 @@ class HerdrService:
             "harnesses": list(HARNESS_CATALOG),
             "blocked_count": blocked_count,
             "working_count": working_count,
-            "done_count": done_count,
             "archived_count": len(self._ui_state["archived"]),
             "worktree_prefs": dict(self._ui_state["worktree_prefs"]),
             "recent_dirs": dict(self._ui_state["recent_dirs"]),
@@ -1032,6 +951,8 @@ class HerdrService:
             if now_wall - float(saved_at) > 86400 or data.get("state") != "ready":
                 continue
             mid, kind = k.split("|", 1)
+            if kind == "codex" and any("speeds" not in m for m in data.get("models", []) if isinstance(m, dict)):
+                continue  # 缺少速度能力的旧目录需要重新探测。
             # 标记为可立即展示，同时超过 300s 后台自动刷新
             self._catalog_cache[(mid, kind)] = (now_mono - 240.0, data)
 
@@ -1076,8 +997,7 @@ class HerdrService:
         now = time.monotonic()
         if not refresh and key in self._catalog_cache:
             ts, cached = self._catalog_cache[key]
-            state = cached.get("state")
-            ttl = 300.0 if state == "ready" else (60.0 if state == "unsupported" else 15.0)
+            ttl = 300.0 if cached.get("state") == "ready" else 15.0
             if now - ts < ttl:
                 return cached
             # 有已就绪缓存时：先返回并静默刷新，不让用户盯着"正在读取模型…"等待 5 秒。
@@ -1117,51 +1037,28 @@ class HerdrService:
             params["label"] = label.strip()
         res = await client.call("workspace.create", params, timeout=12.0)
         await self.refresh_machine(machine_id)
-        ws_id = str((res.get("workspace") or {}).get("workspace_id") or "")
-        pane_id = str((res.get("root_pane") or {}).get("pane_id") or "")
-        return {**res, "workspace_id": ws_id, "pane_id": pane_id}
+        return res
 
-    @staticmethod
-    def _auto_branch_name(prefix: str = "fork") -> str:
-        stamp = datetime.now(UTC).strftime("%m%d-%H%M")
-        return f"{prefix}/{stamp}-{secrets.token_hex(2)}"
-
-    async def create_worktree(self, machine_id: str, workspace_id: str, branch: str = "") -> dict[str, Any]:
-        """在指定项目 workspace 上独立创建 Git Worktree，无需立刻发送对话消息。"""
-        ws_id = workspace_id.strip()
-        if not ws_id:
-            raise HerdrError("bad_request", "创建 git worktree 需要先选择一个已有项目 workspace")
-        client = self._client_for(machine_id)
-        await client.ensure_server()
-        br = branch.strip() or self._auto_branch_name("wt")
-        wt = await client.call("worktree.create", {"workspace_id": ws_id, "branch": br}, timeout=20.0)
-        wt_ws = str((wt.get("workspace") or {}).get("workspace_id") or ws_id)
-        wt_pane = str((wt.get("root_pane") or {}).get("pane_id") or "")
-        wt_info = wt.get("worktree") if isinstance(wt.get("worktree"), dict) else {}
-        wt_path = str((wt_info or {}).get("path") or "")
-        self._wt_cache.pop(machine_id, None)
-        await self.refresh_machine(machine_id)
-        return {"machine_id": machine_id, "workspace_id": wt_ws, "pane_id": wt_pane, "branch": br, "path": wt_path}
-
-    async def remove_worktree(
-        self, machine_id: str, workspace_id: str = "", path: str = "", *, force: bool = False
-    ) -> dict[str, Any]:
-        """移除已创建的 Git Worktree 或关闭对应工作区。"""
-        client = self._client_for(machine_id)
-        await client.ensure_server()
-        params: dict[str, Any] = {}
-        if workspace_id.strip():
-            params["workspace_id"] = workspace_id.strip()
-        if path.strip():
-            params["path"] = path.strip()
-        if force:
-            params["force"] = True
-        if not params:
-            raise HerdrError("bad_request", "移除 worktree 需提供 workspace_id 或 path")
-        res = await client.call("worktree.remove", params, timeout=20.0)
-        self._wt_cache.pop(machine_id, None)
-        await self.refresh_machine(machine_id)
-        return {"ok": True, "result": res}
+    async def _check_codex_options(self, machine_id: str, model: str, speed: str, effort: str) -> None:
+        """在创建工作树或窗格前，向目标机器核实加速和持续工作能力。"""
+        if speed not in ("", "default", "fast", "ultrafast"):
+            raise HerdrError("bad_request", "Codex 速度可选 default、fast 或 ultrafast")
+        if effort and effort not in _EFFORT and effort != "persistent":
+            raise HerdrError("bad_request", "无法识别所选的 Codex 推理强度")
+        accelerated = speed in ("fast", "ultrafast")
+        if not accelerated and effort != "persistent":
+            return
+        if not model:
+            raise HerdrError("bad_request", "请先选择模型，以便核实目标机器支持的速度与推理强度")
+        catalog = await self.model_catalog(machine_id, "codex")
+        models = cast(list[dict[str, Any]], catalog.get("models", []))
+        selected = next((r for r in models if r.get("id") == model), None)
+        if catalog.get("state") != "ready" or not selected:
+            raise HerdrError("bad_request", f"无法在目标机器的 Codex 目录中确认 {model}")
+        if accelerated and speed not in selected.get("speeds", ()):
+            raise HerdrError("bad_request", f"{model} 不支持 {speed}，请更换速度或模型")
+        if effort and effort not in selected.get("efforts", ()):
+            raise HerdrError("bad_request", f"{model} 不支持 {effort} 推理强度")
 
     async def create_session(
         self,
@@ -1170,30 +1067,32 @@ class HerdrService:
         cwd: str = "",
         workspace_id: str = "",
         worktree_branch: str = "",
-        create_worktree: bool = False,
         agent_kind: str = "codex",
         model: str = "",
         effort: str = "",
+        speed: str = "",
         permission: str = "",
         title: str = "",
         prompt: str = "",
         image_paths: list[str] | None = None,
         before_send: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
+        speed = speed.strip().lower()
+        if agent_kind == "codex":
+            model, effort = model.strip(), effort.strip().lower()
+            await self._check_codex_options(machine_id, model, speed, effort)
+        elif speed:
+            raise HerdrError("bad_request", "speed 仅支持 Codex 会话")
         client = self._client_for(machine_id)
         await client.ensure_server()
         ws_id = workspace_id.strip()
-        orig_cwd = cwd.strip()
-        target_cwd = orig_cwd
+        target_cwd = cwd.strip()
         pane_id = ""
-        resolved_branch = worktree_branch.strip()
-        if create_worktree and not resolved_branch:
-            resolved_branch = self._auto_branch_name("wt")
 
-        if resolved_branch:
+        if worktree_branch.strip():
             if not ws_id:
                 raise HerdrError("bad_request", "创建 git worktree 需要先选择一个已有项目 workspace")
-            wt = await client.call("worktree.create", {"workspace_id": ws_id, "branch": resolved_branch}, timeout=20.0)
+            wt = await client.call("worktree.create", {"workspace_id": ws_id, "branch": worktree_branch.strip()}, timeout=20.0)
             wt_ws = (wt.get("workspace") or {}).get("workspace_id")
             wt_pane = (wt.get("root_pane") or {}).get("pane_id")
             wt_info = wt.get("worktree") or {}
@@ -1237,6 +1136,7 @@ class HerdrService:
             model=model,
             effort=effort,
             permission=norm_permission,
+            speed=speed,
             mcp_script_path=mcp_script,
         )
         start_params: dict[str, Any] = {
@@ -1287,6 +1187,7 @@ class HerdrService:
         created = {
             "machine_id": machine_id, "workspace_id": ws_id, "pane_id": pane_id,
             "agent": agent_kind, "agent_name": agent_name, "blocked_on_start": blocked_on_start,
+            **({"speed": speed} if speed else {}),
         }
         if before_send:
             await self.refresh_machine(machine_id, broadcast=False)
@@ -1308,18 +1209,17 @@ class HerdrService:
         self._pane_settings.setdefault(f"{machine_id}/{pane_id}", {}).update({
             **({"model": model} if model else {}),
             **({"effort": effort} if effort else {}),
+            **({"speed": speed} if speed else {}),
             "permission": norm_permission,
         })
         if target_cwd:
             recents = list(self._ui_state["recent_dirs"].get(machine_id) or [])
             recents = [target_cwd] + [x for x in recents if x != target_cwd]
             self._ui_state["recent_dirs"][machine_id] = recents[:8]
-            if resolved_branch:
-                pref_cwd = orig_cwd or target_cwd
-                self._ui_state["worktree_prefs"][f"{machine_id}:{pref_cwd}"] = {
+            if worktree_branch.strip():
+                self._ui_state["worktree_prefs"][f"{machine_id}:{target_cwd}"] = {
                     "enabled": True,
-                    "branch": resolved_branch,
-                    "last_branch": resolved_branch,
+                    "last_branch": worktree_branch.strip(),
                 }
             self._save_ui_state()
 
@@ -1348,7 +1248,26 @@ class HerdrService:
         if not pane:
             await self.refresh_machine(machine_id, broadcast=False)
             pane = self._find_pane_meta(machine_id, pane_id)
-        return dict(pane) if isinstance(pane, dict) else None
+        if not pane:
+            return None
+        pane = dict(pane)
+        runner = str(pane.get("agent") or "").lower()
+        if runner in ("codex", "agy") and not pane.get("agent_session") and pane.get("agent_status") in ("idle", "done"):
+            # agent.list 不一定有钩子报告的 ID。续接只认当前窗格或其前台进程，禁止按同目录或标题猜测。
+            current = (await client.call("pane.get", {"pane_id": pane_id}, timeout=3.0))["pane"]
+            if current.get("terminal_id") != pane.get("terminal_id") or current.get("agent") != runner:
+                raise HerdrError("pane_changed", "读取时目标窗格发生了变化")
+            if current.get("agent_session"):
+                pane["agent_session"] = current["agent_session"]
+        if (runner == "agy" or (runner == "codex" and not pane.get("agent_session"))) and pane.get("agent_status") in ("idle", "done"):
+            profile = await client.foreground_profile(pane_id, runner)
+            if profile.get("id"):
+                expected = (pane.get("agent_session") or {}).get("value")
+                if expected and expected != profile["id"]:
+                    raise HerdrError("pane_changed", "Agy 前台进程与当前会话不符，取消原位重启")
+                pane["agent_session"] = {"agent": runner, "kind": "id", "value": profile["id"]}
+                pane["launch_settings"] = profile
+        return pane
 
     def _resolve_effective_settings(self, machine_id: str, pane_id: str, pane: dict[str, Any], runner: str) -> dict[str, str]:
         """在停止旧进程前收集当前窗格已生效的 model / effort / permission（本机与 SSH 统一合同）。"""
@@ -1357,9 +1276,10 @@ class HerdrService:
         snap_pane = self._find_pane_meta(machine_id, pane_id) or {}
         model = str(cached.get("model") or pane.get("model") or snap_pane.get("model") or "").strip()
         effort = str(cached.get("effort") or pane.get("effort") or snap_pane.get("effort") or "").strip()
+        speed = str(cached.get("speed") or pane.get("speed") or snap_pane.get("speed") or "").strip()
         raw_perm = str(cached.get("permission") or pane.get("permission") or snap_pane.get("permission") or "").strip()
         cfg = self.registry.get(machine_id)
-        if cfg and cfg.transport == "local" and runner and (not model or not effort or not raw_perm):
+        if cfg and cfg.transport == "local" and runner and (not model or not effort or not raw_perm or (runner == "codex" and not speed)):
             agent_sess = pane.get("agent_session") if isinstance(pane.get("agent_session"), dict) else snap_pane.get("agent_session")
             path = locate_local_transcript(
                 runner,
@@ -1367,6 +1287,7 @@ class HerdrService:
                 str((agent_sess or {}).get("value") or ""),
                 str(pane.get("cwd") or snap_pane.get("cwd") or ""),
                 pane_id=pane_id,
+                herdr_session=cfg.session,
                 terminal_title=str(pane.get("terminal_title") or snap_pane.get("terminal_title") or ""),
             )
             if path:
@@ -1375,13 +1296,38 @@ class HerdrService:
                     model = str(meta["model"])
                 if not effort and meta.get("effort"):
                     effort = str(meta["effort"])
+                if not speed and meta.get("speed"):
+                    speed = meta["speed"]
                 if not raw_perm and meta.get("permission"):
                     raw_perm = str(meta["permission"])
+        launch: dict[str, str] = pane.get("launch_settings") or {}
+        model = model or str(launch.get("model") or "")
+        effort = effort or str(launch.get("effort") or "")
+        if runner == "agy" and launch.get("permission"):
+            raw_perm = launch["permission"]
+        else:
+            raw_perm = raw_perm or str(launch.get("permission") or "")
         permission = normalize_permission_mode(runner, raw_perm, strict=False) if raw_perm else default_permission_mode(runner)
-        return {"model": model, "effort": effort, "permission": permission}
+        return {"model": model, "effort": effort, "speed": speed, "permission": permission}
 
-    async def _stop_pane_agent_and_wait(self, client: LocalHerdrClient | RemoteHerdrClient, pane_id: str) -> bool:
-        """向窗格发送退出序列并确认旧 Agent 进程已真正退出；超时返回 False，绝不并发启动第二个实例。"""
+    async def _stop_pane_agent_and_wait(self, client: LocalHerdrClient | RemoteHerdrClient, pane: dict[str, Any]) -> bool:
+        """确认仍是原来的空闲窗格，保留用户草稿，等待旧进程退出才允许原位续接。"""
+        pane_id = pane["pane_id"]
+        agent = pane.get("agent")
+        current = (await client.call("pane.get", {"pane_id": pane_id}, timeout=3.0))["pane"]
+        if not agent or current.get("terminal_id") != pane.get("terminal_id") or current.get("agent") != agent:
+            raise HerdrError("pane_changed", "目标窗格的 Agent 已变化，取消原位重启")
+        if current.get("agent_status") not in ("idle", "done") or current.get("launch_pending"):
+            raise HerdrError("agent_busy", "请等当前操作结束再重启")
+        if pane.get("launch_settings"):
+            profile = await client.foreground_profile(pane_id, agent)
+            if profile.get("id") != pane["agent_session"]["value"]:
+                raise HerdrError("pane_changed", "会话已变化，取消原位重启")
+        elif current.get("agent_session") and current["agent_session"] != pane.get("agent_session"):
+            raise HerdrError("pane_changed", "会话已变化，取消原位重启")
+        visible = await client.call("pane.read", {"pane_id": pane_id, "source": "visible", "format": "ansi"}, timeout=3.0)
+        if not has_empty_composer(agent, visible["read"]["text"]):
+            raise HerdrError("input_in_use", "输入框中有草稿或菜单，取消原位重启")
         for key in ("esc", "ctrl+c", "ctrl+c"):
             await client.call("pane.send_keys", {"pane_id": pane_id, "keys": [key]}, timeout=3.0)
             await asyncio.sleep(0.2)
@@ -1395,186 +1341,34 @@ class HerdrService:
                 return True
         return False
 
-    async def _resolve_pane_session_id(
-        self, machine_id: str, pane_id: str, pane: dict[str, Any], runner: str
-    ) -> str:
-        """从实时元数据、已绑定缓存或日志发现中解析当前窗格的真实会话 ID（兼容旧版 Herdr 不上报 agent_session）。"""
-        sess_info = pane.get("agent_session") if isinstance(pane.get("agent_session"), dict) else None
-        direct = str((sess_info or {}).get("value") or "").strip()
-        if direct:
-            return direct
-        snap_pane = self._find_pane_meta(machine_id, pane_id) or {}
-        snap_sess = snap_pane.get("agent_session") if isinstance(snap_pane.get("agent_session"), dict) else None
-        snap_val = str((snap_sess or {}).get("value") or "").strip()
-        if snap_val:
-            return snap_val
-        r = runner.strip().lower()
-        cached = self._pane_transcript_cache.get((machine_id, r, pane_id))
-        path = cached[1] if cached else None
-        if not path and r in {"codex", "agy", "claude"}:
-            cwd = str(pane.get("cwd") or snap_pane.get("cwd") or "")
-            title = str(pane.get("terminal_title") or snap_pane.get("terminal_title") or "")
-            since_ms, excluded_ids, has_cwd_rival = self._pane_discovery_context(machine_id, pane_id, r, cwd)
-            client = self._client_for(machine_id)
-            if isinstance(client, RemoteHerdrClient):
-                path = await client.locate_transcript(
-                    r, "id", "", cwd, pane_id=pane_id, terminal_title=title,
-                    since_ms=since_ms, excluded_ids=excluded_ids, has_cwd_rival=has_cwd_rival,
-                )
-            else:
-                local_p = locate_local_transcript(
-                    r, "id", "", cwd, pane_id=pane_id, terminal_title=title,
-                    since_ms=since_ms, excluded_ids=excluded_ids, has_cwd_rival=has_cwd_rival,
-                )
-                path = str(local_p) if local_p else None
-            if path:
-                self._pane_transcript_cache[(machine_id, r, pane_id)] = (time.monotonic(), path)
-        return self._extract_session_id_from_path(r, path) if path else ""
-
-    def _build_fork_args(
-        self,
-        runner: str,
-        sess_val: str,
-        *,
-        model: str,
-        effort: str,
-        permission: str,
-        mcp_script_path: str = "",
-    ) -> tuple[list[str], str]:
-        base = build_launch_args(
-            runner, model=model, effort=effort, permission=permission, mcp_script_path=mcp_script_path
-        )
-        if sess_val:
-            if runner == "codex":
-                return ["fork", sess_val, *base], "native"
-            if runner == "claude":
-                return ["--resume", sess_val, "--fork-session", *base], "native"
-        return base, "context_handoff"
-
-    async def _build_handoff_draft(self, machine_id: str, pane_id: str) -> str:
-        try:
-            chat = await self.get_chat(machine_id, pane_id, mode="tail", limit=12)
-        except Exception:
-            return ""
-        lines: list[str] = []
-        for item in (chat.get("items") or [])[-8:]:
-            if not isinstance(item, dict):
-                continue
-            kind = item.get("kind")
-            txt = str(item.get("text") or "").strip()
-            if kind in {"user", "assistant"} and txt:
-                role = "用户" if kind == "user" else "助手"
-                lines.append(f"- **{role}**: {txt[:400]}{'…' if len(txt) > 400 else ''}")
-        if not lines:
-            return ""
-        return "以下是分叉自原会话的近期上下文摘要，请在此基础上继续：\n\n" + "\n".join(lines[-6:]) + "\n\n"
-
-    async def fork_session(
-        self,
-        *,
-        machine_id: str,
-        pane_id: str,
-        worktree_branch: str = "",
-        create_worktree: bool = False,
-        model: str = "",
-        effort: str = "",
-        permission: str = "",
-        title: str = "",
-        prompt: str = "",
-    ) -> dict[str, Any]:
-        """从现有 Agent 会话分叉一条独立对话分支（Codex/Claude 走原生 fork，Agy 走上下文交接），可选同时创建新 Git Worktree。"""
-        client = self._client_for(machine_id)
-        await client.ensure_server()
-        pane = await self._fetch_live_pane(machine_id, pane_id)
-        snap_pane = self._find_pane_meta(machine_id, pane_id) or {}
-        if not pane:
-            raise HerdrError("pane_not_found", f"未找到窗格 {machine_id}/{pane_id}")
-        runner = str(pane.get("agent") or snap_pane.get("agent") or "").strip().lower() or "codex"
-        ws_id = str(pane.get("workspace_id") or snap_pane.get("workspace_id") or "").strip()
-        orig_cwd = str(pane.get("cwd") or snap_pane.get("cwd") or "").strip()
-        target_cwd = orig_cwd
-        cur = self._resolve_effective_settings(machine_id, pane_id, pane, runner)
-        next_model = model.strip() or cur["model"]
-        next_effort = effort.strip() or cur["effort"]
-        next_perm = normalize_permission_mode(runner, permission.strip() or cur["permission"], strict=False)
-        sess_val = await self._resolve_pane_session_id(machine_id, pane_id, pane, runner)
-
-        resolved_branch = worktree_branch.strip()
-        if create_worktree and not resolved_branch:
-            resolved_branch = self._auto_branch_name("fork")
-
-        new_ws_id = ws_id
-        new_pane_id = ""
-        if resolved_branch:
-            if not ws_id:
-                raise HerdrError("bad_request", "分叉到新 worktree 需要原会话归属某个项目 workspace")
-            wt = await client.call("worktree.create", {"workspace_id": ws_id, "branch": resolved_branch}, timeout=20.0)
-            wt_ws = (wt.get("workspace") or {}).get("workspace_id")
-            wt_pane = (wt.get("root_pane") or {}).get("pane_id")
-            wt_info = wt.get("worktree") or {}
-            if isinstance(wt_info, dict) and wt_info.get("path"):
-                target_cwd = str(wt_info["path"])
-            if wt_ws and wt_pane:
-                new_ws_id = str(wt_ws)
-                new_pane_id = str(wt_pane)
-        if not new_pane_id:
-            tab_label = title.strip() or f"Fork · {str(snap_pane.get('title') or runner)[:24]}"
-            if new_ws_id:
-                tab_params: dict[str, Any] = {"workspace_id": new_ws_id, "label": tab_label}
-                if target_cwd:
-                    tab_params["cwd"] = target_cwd
-                tab_res = await client.call("tab.create", tab_params, timeout=12.0)
-                new_pane_id = str((tab_res.get("root_pane") or {}).get("pane_id") or "")
-            else:
-                ws_res = await client.call("workspace.create", {"cwd": target_cwd or "~", "label": tab_label}, timeout=12.0)
-                new_ws_id = str((ws_res.get("workspace") or {}).get("workspace_id") or "")
-                new_pane_id = str((ws_res.get("root_pane") or {}).get("pane_id") or "")
-        if not new_pane_id:
-            raise HerdrError("create_failed", "未能获取分叉后的新窗格 ID")
-
-        self._pane_first_seen[f"{machine_id}/{new_pane_id}"] = time.time() * 1000.0
-        agent_name = _make_agent_name(runner)
-        mcp_script = await self.ensure_machine_mcp_assets(machine_id)
-        launch_args, fork_mode = self._build_fork_args(
-            runner, sess_val, model=next_model, effort=next_effort, permission=next_perm, mcp_script_path=mcp_script
-        )
+    async def _resume_pane(
+        self, client: LocalHerdrClient | RemoteHerdrClient, pane: dict[str, Any], args: list[str],
+    ) -> None:
+        """在同一窗格续接。agent.start 可能早于 CLI 恢复历史，验证原 ID 后才提交设置。"""
+        pane_id = pane["pane_id"]
+        runner = pane["agent"]
+        name = pane.get("name") or pane.get("agent_name") or _make_agent_name(runner)
+        if not await self._stop_pane_agent_and_wait(client, pane):
+            raise HerdrError("conflict", "原进程尚未退出，未启动第二个实例")
         await client.call(
             "agent.start",
-            {"name": agent_name, "kind": runner, "pane_id": new_pane_id, "args": launch_args, "timeout_ms": 45_000},
+            {"name": name, "kind": runner, "pane_id": pane_id, "args": args, "timeout_ms": 45_000},
             timeout=50.0,
         )
-        handoff_draft = await self._build_handoff_draft(machine_id, pane_id) if fork_mode == "context_handoff" else ""
-        if prompt.strip():
-            full_prompt = f"{handoff_draft}{prompt.strip()}" if handoff_draft else prompt.strip()
-            await self.send_prompt(machine_id, new_pane_id, full_prompt, agent_name=agent_name)
-            handoff_draft = ""
-        self._pane_settings.setdefault(f"{machine_id}/{new_pane_id}", {}).update({
-            **({"model": next_model} if next_model else {}),
-            **({"effort": next_effort} if next_effort else {}),
-            "permission": next_perm,
-        })
-        if resolved_branch and orig_cwd:
-            self._ui_state["worktree_prefs"][f"{machine_id}:{orig_cwd}"] = {
-                "enabled": True,
-                "branch": resolved_branch,
-                "last_branch": resolved_branch,
-            }
-            self._save_ui_state()
-        if resolved_branch:
-            self._wt_cache.pop(machine_id, None)
-        await self.refresh_machine(machine_id)
-        return {
-            "machine_id": machine_id,
-            "workspace_id": new_ws_id,
-            "pane_id": new_pane_id,
-            "agent": runner,
-            "agent_name": agent_name,
-            "fork_mode": fork_mode,
-            "source_session_id": sess_val,
-            "worktree_branch": resolved_branch,
-            "cwd": target_cwd,
-            "handoff_draft": handoff_draft,
-        }
+        if runner not in ("codex", "agy"):
+            return
+        expected = pane["agent_session"]["value"]
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            live = await self._fetch_live_pane(client.machine.id, pane_id)
+            if live and live.get("agent") == runner and live.get("agent_status") in ("idle", "done"):
+                actual = (live.get("agent_session") or {}).get("value")
+                if actual == expected:
+                    return
+                if actual:
+                    raise HerdrError("pane_changed", "Agent 已重启，但会话 ID 发生变化，请检查窗格")
+            await asyncio.sleep(0.25)
+        raise HerdrError("resume_unconfirmed", "Agent 已启动，尚未确认原会话就绪，请查看现场，避免重复重启")
 
     def _build_resume_args(
         self,
@@ -1584,6 +1378,7 @@ class HerdrService:
         model: str,
         effort: str,
         permission: str,
+        speed: str = "",
         mcp_script_path: str = "",
     ) -> list[str]:
         base = build_launch_args(
@@ -1591,6 +1386,7 @@ class HerdrService:
             model=model,
             effort=effort,
             permission=permission,
+            speed=speed,
             mcp_script_path=mcp_script_path,
         )
         if not sess_val:
@@ -1645,10 +1441,6 @@ class HerdrService:
                 # 若同时排队了权限切换与模型切换，且支持原位重启，合并为一次重启避免二次中断
                 if pending_perm is not None and runner in {"agy", "claude", "codex", "opencode"} and sess_val:
                     client = self._client_for(machine_id)
-                    exited = await self._stop_pane_agent_and_wait(client, pane_id)
-                    if not exited:
-                        self._broadcast({"type": "switch_failed", "machine_id": machine_id, "pane_id": pane_id, "error": "旧进程未在限定时间内退出"})
-                        return
                     mcp_script = await self.ensure_machine_mcp_assets(machine_id) if (self._visual_renderer or self._design_bridge) else ""
                     args = self._build_resume_args(
                         runner,
@@ -1656,14 +1448,10 @@ class HerdrService:
                         model=target_model,
                         effort=target_effort,
                         permission=target_perm,
+                        speed=cur["speed"],
                         mcp_script_path=mcp_script,
                     )
-                    agent_name = str(pane.get("name") or pane.get("agent_name") or _make_agent_name(runner))
-                    await client.call(
-                        "agent.start",
-                        {"name": agent_name, "kind": runner, "pane_id": pane_id, "args": args, "timeout_ms": 45_000},
-                        timeout=50.0,
-                    )
+                    await self._resume_pane(client, pane, args)
                     self._pane_settings.setdefault(q_key, {}).update({"model": target_model, "effort": target_effort, "permission": target_perm})
                     self._pending_permission_switches.pop(q_key, None)
                     self._pending_model_switches.pop(q_key, None)
@@ -1691,7 +1479,7 @@ class HerdrService:
                     await self.set_session_model(machine_id, pane_id, pending_model[0], pending_model[1], queue_if_busy=False)
                     self._broadcast({"type": "model_switched", "machine_id": machine_id, "pane_id": pane_id, "model": pending_model[0], "effort": pending_model[1]})
                 except HerdrError as exc:
-                    if "回复结束后" not in str(exc):
+                    if exc.code not in {"agent_busy", "model_switch_unavailable"}:
                         self._pending_model_switches.pop(q_key, None)
                         self._broadcast({"type": "switch_failed", "machine_id": machine_id, "pane_id": pane_id, "error": str(exc)})
             if pending_perm is not None:
@@ -1700,11 +1488,18 @@ class HerdrService:
                     if not res.get("applied") and not res.get("queued"):
                         self._pending_permission_switches.pop(q_key, None)
                 except HerdrError as exc:
-                    if "回复结束后" not in str(exc):
+                    if exc.code not in {"agent_busy", "model_switch_unavailable"}:
                         self._pending_permission_switches.pop(q_key, None)
                         self._broadcast({"type": "switch_failed", "machine_id": machine_id, "pane_id": pane_id, "error": str(exc)})
         except asyncio.CancelledError:
             raise
+        except HerdrError as exc:
+            if exc.code == "agent_busy":
+                return
+            # 已发出的重启不能重放，尤其不能在会话被替换后向新进程重放。
+            self._pending_permission_switches.pop(q_key, None)
+            self._pending_model_switches.pop(q_key, None)
+            self._broadcast({"type": "switch_failed", "machine_id": machine_id, "pane_id": pane_id, "error": str(exc)})
         except Exception as exc:
             logger.debug("Herdr switch failed", exc_info=True)
             self._broadcast({"type": "switch_failed", "machine_id": machine_id, "pane_id": pane_id, "error": str(exc)})
@@ -1713,7 +1508,8 @@ class HerdrService:
                 self._pending_drain_tasks.pop(q_key, None)
 
     async def set_session_model(
-        self, machine_id: str, pane_id: str, model: str, effort: str, *, queue_if_busy: bool = True
+        self, machine_id: str, pane_id: str, model: str, effort: str, *,
+        queue_if_busy: bool = True, expected_agent: str = "",
     ) -> dict[str, Any]:
         client = self._client_for(machine_id)
         q_key = f"{machine_id}/{pane_id}"
@@ -1724,114 +1520,108 @@ class HerdrService:
                 raise HerdrError("pane_not_found", f"未找到窗格 {machine_id}/{pane_id}")
             runner = str(pane.get("agent") or "").strip().lower()
             status = str(pane.get("agent_status") or "")
-            cur_settings = self._resolve_effective_settings(machine_id, pane_id, pane, runner or "codex")
-            target_model = model.strip() or cur_settings["model"]
-            target_effort = effort.strip().lower()
-            effort_only = bool(target_effort and (not model.strip() or target_model == cur_settings["model"]))
+
+            if expected_agent:
+                if runner != expected_agent:
+                    raise HerdrError("pane_changed", "实际 Agent 与目标不符，请用 herdr_list 重新核对")
+                if status not in ("idle", "done") or pane.get("launch_pending"):
+                    raise HerdrError("agent_busy", "请等会话空闲后再切换设置")
+                if not model and effort and runner == "codex":
+                    sid = str((pane.get("agent_session") or {}).get("value") or "")
+                    current = await self._codex_profile(client, pane_id, sid) if sid else {}
+                    model = str(current.get("model") or "")
+                    if not model:
+                        raise HerdrError("bad_request", "无法确认当前型号，请显式提供 model")
 
             catalog = await self.model_catalog(machine_id, runner)
             models = catalog.get("models", [])
-            match = (
-                next((row for row in models if isinstance(row, dict) and row.get("id") == target_model), None)
-                if isinstance(models, list) and target_model
-                else None
-            )
-            if not effort_only and (catalog.get("state") != "ready" or match is None):
+            match = next((row for row in models if isinstance(row, dict) and row.get("id") == model), None) if isinstance(models, list) else None
+            if catalog.get("state") != "ready" or match is None:
                 raise HerdrError("bad_request", "目标机器的实时目录中没有此模型")
+
+            if runner == "codex":
+                supported_effs = match.get("efforts", [])
+                if effort and (effort not in _EFFORT or (isinstance(supported_effs, list) and supported_effs and effort not in supported_effs)):
+                    raise HerdrError("bad_request", "目标模型不支持该推理强度")
 
             if status not in ("idle", "done", "unknown"):
                 if queue_if_busy:
-                    self._pending_model_switches[q_key] = (target_model, target_effort)
-                    self._broadcast({"type": "model_queued", "machine_id": machine_id, "pane_id": pane_id, "model": target_model, "effort": target_effort})
-                    return {"model": target_model, "effort": target_effort, "queued": True}
+                    self._pending_model_switches[q_key] = (model, effort)
+                    self._broadcast({"type": "model_queued", "machine_id": machine_id, "pane_id": pane_id, "model": model, "effort": effort})
+                    return {"model": model, "effort": effort, "queued": True}
                 raise HerdrError("model_switch_unavailable", "请等当前回复结束后再切换模型")
 
+            cur_settings = self._resolve_effective_settings(machine_id, pane_id, pane, runner or "codex")
+
             if runner == "codex":
-                supported_effs = match.get("efforts", []) if isinstance(match, dict) else []
-                if target_effort and (target_effort not in _EFFORT or (isinstance(supported_effs, list) and supported_effs and target_effort not in supported_effs)):
-                    raise HerdrError("bad_request", "目标模型不支持该推理强度")
-                tui_ok = False
-                actual_effort = target_effort
-                if isinstance(match, dict) and (pane.get("interactive_ready") or status in ("idle", "done")):
-                    try:
-                        actual_effort = await switch_model(client.call, pane_id, target_model, str(match["label"]), target_effort)
-                        tui_ok = True
-                    except HerdrError:
-                        tui_ok = False
-                if not tui_ok:
-                    conv_id = await self._resolve_pane_session_id(machine_id, pane_id, pane, "codex")
-                    if not conv_id:
-                        raise HerdrError("model_switch_unavailable", "Codex 菜单切换失败且未能识别会话 ID，请先清空终端草稿后重试")
-                    exited = await self._stop_pane_agent_and_wait(client, pane_id)
-                    if not exited:
-                        raise HerdrError("conflict", "旧 Codex 进程未在限定时间内退出，已取消原位切换")
-                    mcp_script = await self.ensure_machine_mcp_assets(machine_id)
-                    agent_name = str(pane.get("name") or pane.get("agent_name") or _make_agent_name("codex"))
-                    resume_args = self._build_resume_args(
-                        "codex", conv_id, model=target_model, effort=target_effort,
-                        permission=cur_settings["permission"], mcp_script_path=mcp_script,
-                    )
-                    await client.call(
-                        "agent.start",
-                        {"name": agent_name, "kind": "codex", "pane_id": pane_id, "args": resume_args, "timeout_ms": 45_000},
-                        timeout=50.0,
-                    )
-                    await self.refresh_machine(machine_id)
+                if not pane.get("interactive_ready") and status not in ("idle", "done"):
+                    raise HerdrError("model_switch_unavailable", "只有空闲的交互式 Codex 会话支持切换模型")
+                actual_effort = await switch_model(client.call, pane_id, model, str(match["label"]), effort)
                 self._pending_model_switches.pop(q_key, None)
-                self._pane_settings.setdefault(q_key, {}).update({"model": target_model, "effort": actual_effort, "permission": cur_settings["permission"]})
-                return {"model": target_model, "effort": actual_effort}
+                self._pane_settings.setdefault(q_key, {}).update({"model": model, "effort": actual_effort, "permission": cur_settings["permission"]})
+                return {"model": model, "effort": actual_effort}
 
             if runner == "agy":
-                conv_id = await self._resolve_pane_session_id(machine_id, pane_id, pane, "agy")
+                sess_info = pane.get("agent_session") if isinstance(pane.get("agent_session"), dict) else None
+                conv_id = str((sess_info or {}).get("value") or "").strip()
                 if not conv_id:
-                    raise HerdrError("model_switch_unavailable", "未能识别当前 Agy 会话 ID，无法原地续接换模型/强度")
-                exited = await self._stop_pane_agent_and_wait(client, pane_id)
-                if not exited:
-                    raise HerdrError("conflict", "旧 Agy 进程未在限定时间内退出，已取消原位重启")
-                mcp_script = await self.ensure_machine_mcp_assets(machine_id)
-                agent_name = str(pane.get("name") or pane.get("agent_name") or _make_agent_name("agy"))
-                resume_args = self._build_resume_args(
-                    "agy", conv_id, model=target_model, effort=target_effort,
-                    permission=cur_settings["permission"], mcp_script_path=mcp_script,
-                )
-                await client.call(
-                    "agent.start",
-                    {"name": agent_name, "kind": "agy", "pane_id": pane_id, "args": resume_args, "timeout_ms": 45_000},
-                    timeout=50.0,
-                )
+                    raise HerdrError("model_switch_unavailable", "未能识别当前 Agy 会话 ID，无法原地续接换模型")
+                resume_args = self._build_resume_args("agy", conv_id, model=model, effort=effort, permission=cur_settings["permission"])
+                await self._resume_pane(client, pane, resume_args)
                 self._pending_model_switches.pop(q_key, None)
-                self._pane_settings.setdefault(q_key, {}).update({"model": target_model, "effort": target_effort, "permission": cur_settings["permission"]})
+                self._pane_settings.setdefault(q_key, {}).update({"model": model, "effort": effort, "permission": cur_settings["permission"]})
                 await self.refresh_machine(machine_id)
-                return {"model": target_model, "effort": target_effort}
+                return {"model": model, "effort": effort}
 
             if runner == "claude":
-                conv_id = await self._resolve_pane_session_id(machine_id, pane_id, pane, "claude")
-                if target_effort and conv_id:
-                    exited = await self._stop_pane_agent_and_wait(client, pane_id)
-                    if not exited:
-                        raise HerdrError("conflict", "旧 Claude 进程未在限定时间内退出，已取消原位切换")
-                    agent_name = str(pane.get("name") or pane.get("agent_name") or _make_agent_name("claude"))
-                    resume_args = self._build_resume_args(
-                        "claude", conv_id, model=target_model, effort=target_effort, permission=cur_settings["permission"]
-                    )
-                    await client.call(
-                        "agent.start",
-                        {"name": agent_name, "kind": "claude", "pane_id": pane_id, "args": resume_args, "timeout_ms": 45_000},
-                        timeout=50.0,
-                    )
-                else:
-                    if not target_model:
-                        raise HerdrError("model_switch_unavailable", "未能识别当前 Claude 会话 ID，无法单独切换强度")
-                    await client.call("pane.send_text", {"pane_id": pane_id, "text": f"/model {target_model}"}, timeout=5.0)
-                    await asyncio.sleep(0.12)
-                    await client.call("pane.send_keys", {"pane_id": pane_id, "keys": ["enter"]}, timeout=5.0)
+                await client.call("pane.send_text", {"pane_id": pane_id, "text": f"/model {model}"}, timeout=5.0)
+                await asyncio.sleep(0.12)
+                await client.call("pane.send_keys", {"pane_id": pane_id, "keys": ["enter"]}, timeout=5.0)
                 self._pending_model_switches.pop(q_key, None)
-                eff_out = target_effort or cur_settings["effort"]
-                self._pane_settings.setdefault(q_key, {}).update({"model": target_model, "effort": eff_out, "permission": cur_settings["permission"]})
+                self._pane_settings.setdefault(q_key, {}).update({"model": model, "effort": cur_settings["effort"], "permission": cur_settings["permission"]})
                 await self.refresh_machine(machine_id)
-                return {"model": target_model, "effort": eff_out}
+                return {"model": model, "effort": ""}
 
             raise HerdrError("model_switch_unavailable", f"运行器 {runner or '未知'} 暂不支持在线切换模型")
+
+    async def delegate_prompt(
+        self, pane: dict[str, Any], text: str, before_send: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> dict[str, Any]:
+        """模型派发新任务时先检查现场，禁止给工作中的 Agent 排队或向普通 shell 粘贴。"""
+        machine, pid = pane["machine_id"], pane["pane_id"]
+        async with self._pane_locks.setdefault(f"{machine}/{pid}", asyncio.Lock()):
+            # 等锁期间现场可能已经变化。新监听只能在这次确认之后替换旧监听。
+            snap = await self.refresh_machine(machine, broadcast=False)
+            if not snap["online"]:
+                raise HerdrError("offline", snap["error"] or "机器离线")
+            current = self._find_pane_meta(machine, pid)
+            if not current or current["exited"] or not current["agent"]:
+                raise HerdrError("no_agent", "目标窗格没有运行中的 Agent，未发送")
+            if any(current[k] != pane[k] for k in ("terminal_id", "agent", "agent_name")):
+                raise HerdrError("pane_changed", "窗格已变化，未发送。请用 herdr_list 重新确认")
+            if current["agent_status"] == "working":
+                raise HerdrError("agent_busy", "Agent 正在工作，未发送。用 herdr_follow 等待这轮结束")
+            if current["agent_status"] not in ("idle", "done") or current["launch_pending"]:
+                raise HerdrError("not_ready", "Agent 尚未就绪，未发送。请用 herdr_read 查看现场")
+            client = self._client_for(machine)
+            visible = await client.call("pane.read", {"pane_id": pid, "source": "visible", "format": "ansi"}, timeout=4.0)
+            screen = str(visible["read"]["text"])
+            if not has_empty_composer(current["agent"], screen):
+                raise HerdrError("input_in_use", "无法确认输入框为空，已保留草稿。请用 herdr_read(mode='screen') 查看")
+            await before_send(current)
+            # 由 Herdr 自己确认提交后的第一次状态变化。超时也不能盲目重发或回退到终端按键。
+            params: dict[str, Any] = {
+                "target": pid, "text": text,
+                "wait": {"until": ["working", "blocked", "done", "idle"], "timeout_ms": 6500},
+            }
+            try:
+                _ = await client.call("agent.prompt", params, timeout=10.0)
+            except HerdrError as exc:
+                if exc.code not in ("agent_prompt_stalled", "timeout"):
+                    raise
+                raise HerdrError(exc.code, "提交后未确认开始，请先用 herdr_read 检查，避免重复派发") from exc
+            _ = await self.refresh_machine(machine)
+            return current
 
     async def send_prompt(
         self,
@@ -1851,8 +1641,6 @@ class HerdrService:
         full_text = self._compose_prompt_with_images(text, image_paths)
         if not full_text.strip():
             raise HerdrError("bad_request", "发送内容不能为空")
-        self._unread_done.pop(f"{machine_id}/{pane_id}", None)
-        self._acknowledged_done.add(f"{machine_id}/{pane_id}")
         client = self._client_for(machine_id)
         target_name = agent_name.strip()
         pane = self._find_pane_meta(machine_id, pane_id)
@@ -1868,8 +1656,7 @@ class HerdrService:
         if target_name:
             try:
                 res = await client.call("agent.prompt", {"target": target_name, "text": full_text}, timeout=15.0)
-                self._pane_transcript_miss = {k: v for k, v in self._pane_transcript_miss.items() if k[0] != machine_id or k[2] != pane_id}
-                await self._refresh_after_input(machine_id)
+                await self.refresh_machine(machine_id)
                 return res
             except HerdrError as exc:
                 if "not an active named agent" not in str(exc) and "unknown variant" not in str(exc):
@@ -1879,8 +1666,7 @@ class HerdrService:
         await client.call("pane.send_text", {"pane_id": pane_id, "text": full_text}, timeout=10.0)
         await asyncio.sleep(0.15)
         res = await client.call("pane.send_keys", {"pane_id": pane_id, "keys": ["enter"]}, timeout=10.0)
-        self._pane_transcript_miss = {k: v for k, v in self._pane_transcript_miss.items() if k[0] != machine_id or k[2] != pane_id}
-        await self._refresh_after_input(machine_id)
+        await self.refresh_machine(machine_id)
         return res
 
     def _find_pane_meta(self, machine_id: str, pane_id: str) -> dict[str, Any] | None:
@@ -1893,31 +1679,11 @@ class HerdrService:
                     return sess
         return None
 
-    async def get_chat(
-        self,
-        machine_id: str,
-        pane_id: str,
-        from_offset: int = 0,
-        *,
-        mode: str = "since",
-        before: int = -1,
-        limit: int = 60,
-    ) -> dict[str, Any]:
-        if machine_id not in self._snapshots:
-            await self.refresh_machine(machine_id, broadcast=False)
-        pane = self._find_pane_meta(machine_id, pane_id)
-        if not pane:
-            await self.refresh_machine(machine_id, broadcast=False)
-            pane = self._find_pane_meta(machine_id, pane_id)
-        if not pane:
-            snap = self._snapshots.get(machine_id)
-            if isinstance(snap, dict) and not snap.get("online"):
-                raise HerdrUnavailableError(str(snap.get("error") or f"机器 {machine_id} 暂时离线"))
-            raise HerdrError("pane_not_found", f"未找到窗格 {machine_id}/{pane_id}")
-
+    async def _chat_source(self, machine_id: str, pane: dict[str, Any]) -> tuple[str, str | None]:
+        """读取和监听使用同一套会话定位，定位本身不触发队列、审批或设置更新。"""
+        pane_id = pane["pane_id"]
         client = self._client_for(machine_id)
         agent = str(pane.get("agent") or "")
-        status = str(pane.get("agent_status") or "unknown")
         sess_info = pane.get("agent_session") if isinstance(pane.get("agent_session"), dict) else None
         cwd = str(pane.get("cwd") or "")
 
@@ -1926,7 +1692,7 @@ class HerdrService:
         kind = str((sess_info or {}).get("kind") or "id")
         val = str((sess_info or {}).get("value") or "")
         term_title = str(pane.get("terminal_title") or "")
-        if val or (ag.lower() in {"agy", "codex", "claude"} and (cwd or pane_id or term_title)):
+        if val or (ag.lower() in {"agy", "codex"} and (cwd or pane_id or term_title)):
             ag_low = ag.lower()
             if val:
                 cache_key = (machine_id, ag_low, val)
@@ -1938,7 +1704,7 @@ class HerdrService:
                         ag, kind, val, cwd, pane_id=pane_id, terminal_title=term_title
                     )
                 else:
-                    local_p = locate_local_transcript(ag, kind, val, cwd, pane_id=pane_id, terminal_title=term_title)
+                    local_p = locate_local_transcript(ag, kind, val, cwd, pane_id=pane_id, terminal_title=term_title, herdr_session=client.machine.session)
                     transcript_path = str(local_p) if local_p else None
                 if transcript_path:
                     self._transcript_cache[cache_key] = transcript_path
@@ -1946,18 +1712,12 @@ class HerdrService:
                 pane_cache_key = (machine_id, ag_low, pane_id)
                 now_mono = time.monotonic()
                 cached_entry = self._pane_transcript_cache.get(pane_cache_key)
-                miss_entry = self._pane_transcript_miss.get(pane_cache_key)
-                miss_backoff = 0.0
-                if miss_entry and miss_entry[2] == term_title and miss_entry[3] == status:
-                    miss_backoff = min(12.0, 2.5 * (2 ** min(miss_entry[1] - 1, 2)))
                 if (
                     cached_entry
-                    and now_mono - cached_entry[0] < 30.0
+                    and now_mono - cached_entry[0] < 4.0
                     and (isinstance(client, RemoteHerdrClient) or Path(cached_entry[1]).is_file())
                 ):
                     transcript_path = cached_entry[1]
-                elif not cached_entry and miss_entry and now_mono - miss_entry[0] < miss_backoff:
-                    transcript_path = None
                 else:
                     since_ms, excluded_ids, has_cwd_rival = self._pane_discovery_context(
                         machine_id, pane_id, ag_low, cwd
@@ -1981,6 +1741,7 @@ class HerdrService:
                             val,
                             cwd,
                             pane_id=pane_id,
+                            herdr_session=client.machine.session,
                             terminal_title=term_title,
                             since_ms=since_ms,
                             excluded_ids=excluded_ids,
@@ -1989,16 +1750,43 @@ class HerdrService:
                         transcript_path = str(local_p) if local_p else None
                     if transcript_path:
                         self._pane_transcript_cache[pane_cache_key] = (now_mono, transcript_path)
-                        self._pane_transcript_miss.pop(pane_cache_key, None)
-                    elif cached_entry and (isinstance(client, RemoteHerdrClient) or Path(cached_entry[1]).is_file()):
-                        # 已成功绑定的日志不因单次重探失败而被驱逐，避免滚动或标题变化导致中途丢回复
-                        transcript_path = cached_entry[1]
-                        self._pane_transcript_cache[pane_cache_key] = (now_mono, transcript_path)
                     else:
-                        prev_misses = miss_entry[1] if (miss_entry and miss_entry[2] == term_title and miss_entry[3] == status) else 0
-                        self._pane_transcript_miss[pane_cache_key] = (now_mono, prev_misses + 1, term_title, status)
                         self._pane_transcript_cache.pop(pane_cache_key, None)
             agent = ag or agent
+
+        return agent, transcript_path
+
+    async def get_chat(
+        self,
+        machine_id: str,
+        pane_id: str,
+        from_offset: int = 0,
+        *,
+        mode: str = "since",
+        before: int = -1,
+        limit: int = 60,
+        watch: AgentWatch | None = None,
+    ) -> dict[str, Any]:
+        if machine_id not in self._snapshots:
+            await self.refresh_machine(machine_id, broadcast=False)
+        pane = self._find_pane_meta(machine_id, pane_id)
+        if not pane:
+            await self.refresh_machine(machine_id, broadcast=False)
+            pane = self._find_pane_meta(machine_id, pane_id)
+        if not pane:
+            raise HerdrError("pane_not_found", f"未找到窗格 {machine_id}/{pane_id}")
+
+        client = self._client_for(machine_id)
+        agent, transcript_path = await self._chat_source(machine_id, pane)
+        status = str(pane.get("agent_status") or "unknown")
+        if watch:
+            if (
+                watch.chat_offset is None or watch.chat_end is None or not transcript_path
+                or (watch.baseline_terminal_id and watch.baseline_terminal_id != pane.get("terminal_id"))
+                or hashlib.sha256(transcript_path.encode()).hexdigest() != watch.chat_source
+            ):
+                raise HerdrError("result_unavailable", "无法确认原会话及本次范围，请省略 watch_id 查看现场")
+            from_offset, before = watch.chat_offset, watch.chat_end
 
         items: list[dict[str, Any]] = []
         start_offset = max(0, from_offset)
@@ -2007,84 +1795,131 @@ class HerdrService:
         file_size = 0
         reset_stream = False
         q_key = f"{machine_id}/{pane_id}"
-        settings = self._pane_settings.setdefault(q_key, {})
+        settings = {} if watch or mode == "preview" else self._pane_settings.setdefault(q_key, {})
 
         async def _parse_data(data_bytes: bytes, pending_map: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
-            if not data_bytes:
+            stream = pending_map.get("__agy_last_step__", {})
+            waiting = stream.get("waiting")
+            if not data_bytes and not waiting:
                 return []
             local_path_obj = None if isinstance(client, RemoteHerdrClient) else (Path(transcript_path) if transcript_path else None)
             full_map_override: dict[int, dict[str, Any]] | None = None
-            if agent.lower() == "agy" and isinstance(client, RemoteHerdrClient) and b"truncated_fields" in data_bytes and transcript_path:
-                trunc_steps: list[int] = []
-                for raw_ln in data_bytes.splitlines():
-                    if b"truncated_fields" not in raw_ln:
-                        continue
-                    try:
-                        obj = json.loads(raw_ln.decode("utf-8", errors="replace"))
-                        if isinstance(obj, dict) and obj.get("truncated_fields") and isinstance(obj.get("step_index"), int):
-                            trunc_steps.append(obj["step_index"])
-                    except json.JSONDecodeError:
-                        continue
-                if trunc_steps:
+            if agent.lower() == "agy" and transcript_path:
+                trunc_steps = agy_truncated_steps(data_bytes)
+                if waiting:
+                    # 副本在紧凑日志之后落盘。仅在副本变化时补查，避免每次 WS 心跳扫描全文件。
+                    full_path = posixpath.join(posixpath.dirname(transcript_path), "transcript_full.jsonl")
+                    mtime = await client.file_mtime(full_path)
+                    if "full_mtime" not in stream or stream["full_mtime"] != mtime:
+                        trunc_steps.extend(waiting)
+                        stream["full_mtime"] = mtime
+                    full_map_override = {}
+                if not data_bytes and not trunc_steps:
+                    return []
+                if trunc_steps and isinstance(client, RemoteHerdrClient):
                     full_map_override = await client.read_agy_full_lines(transcript_path, trunc_steps)
+                elif trunc_steps:
+                    full_map_override = await asyncio.to_thread(load_agy_full_map, Path(transcript_path), set(trunc_steps))
             parsed = parse_transcript_chunk(
                 agent,
                 data_bytes,
                 pending_map,
                 local_path_obj,
-                settings=settings,
+                # 向上翻页时旧轮次只能改变展示窗口，不能回写当前模型与推理强度。
+                settings=settings if before < 0 else None,
                 full_map_override=full_map_override,
             )
             return enrich_items_for_ui(parsed)
 
         if transcript_path:
             key = f"{machine_id}/{pane_id}:{transcript_path}"
-            chat_lock = self._chat_locks.setdefault(q_key, asyncio.Lock())
-            use_tail = mode == "tail" or before >= 0
-            async with chat_lock:
-                if use_tail:
-                    # 尾部优先自适应倍增读取（参考 Alma ET.readBefore）：122MB 长会话毫秒级只读尾窗！
-                    target_before = before if before >= 0 else -1
-                    win = max(256 * 1024, min(2 * 1024 * 1024, limit * 12 * 1024))
-                    chosen_sl: dict[str, Any] = {}
-                    chosen_items: list[dict[str, Any]] = []
-                    temp_pending: dict[str, dict[str, Any]] = {}
-                    for _ in range(4):
-                        temp_pending = {}
-                        sl = await client.read_file_tail(transcript_path, before_offset=target_before, max_bytes=win)
-                        chosen_sl = sl
-                        chosen_items = await _parse_data(sl.get("data") or b"", temp_pending)
-                        if len(chosen_items) >= limit or not sl.get("has_older") or win >= 8 * 1024 * 1024:
-                            break
-                        win = min(8 * 1024 * 1024, win * 4)
-                    if chosen_sl.get("exists") is False:
-                        self._pane_transcript_cache.pop((machine_id, agent.lower(), pane_id), None)
-                    file_size = int(chosen_sl.get("size") or 0)
-                    start_offset = int(chosen_sl.get("start_offset") or 0)
-                    next_offset = int(chosen_sl.get("end_offset") or 0)
-                    has_older = bool(chosen_sl.get("has_older"))
-                    items = chosen_items
-                    if before < 0:
-                        # 首次尾读完成后把 pending_tools 对齐到文件末尾供后续增量 WS 使用
-                        self._pending_tools[key] = temp_pending
-                else:
-                    if from_offset <= 0:
-                        self._pending_tools[key] = {}
-                    pending = self._pending_tools.setdefault(key, {})
-                    sl = await client.read_file_slice(transcript_path, offset=from_offset, limit=1024 * 1024)
-                    if sl.get("exists") is False:
-                        self._pane_transcript_cache.pop((machine_id, agent.lower(), pane_id), None)
+            use_tail = mode in ("tail", "preview") or before >= 0
+            if use_tail:
+                # 尾部优先自适应倍增读取（参考 Alma ET.readBefore）：122MB 长会话毫秒级只读尾窗！
+                target_before = before if before >= 0 else -1
+                win = max(256 * 1024, min(2 * 1024 * 1024, limit * 12 * 1024))
+                chosen_sl: dict[str, Any] = {}
+                chosen_items: list[dict[str, Any]] = []
+                temp_pending: dict[str, dict[str, Any]] = {}
+                for _ in range(4):
+                    temp_pending = {}
+                    sl = await client.read_file_tail(transcript_path, before_offset=target_before, max_bytes=win)
+                    if watch:
+                        if not sl["exists"] or sl["end_offset"] != before:
+                            raise HerdrError("result_unavailable", "委托对应的历史已缺失")
+                        if sl["start_offset"] <= from_offset:
+                            sl["data"] = sl["data"][from_offset - sl["start_offset"]:]
+                            sl["start_offset"] = from_offset
+                            sl["has_older"] = False
+                    chosen_sl = sl
+                    chosen_items = await _parse_data(sl.get("data") or b"", temp_pending)
+                    if mode == "preview" or len(chosen_items) >= limit or not sl.get("has_older") or win >= 8 * 1024 * 1024:
+                        break
+                    win = min(8 * 1024 * 1024, win * 4)
+                file_size = int(chosen_sl.get("size") or 0)
+                start_offset = int(chosen_sl.get("start_offset") or 0)
+                next_offset = int(chosen_sl.get("end_offset") or 0)
+                has_older = bool(chosen_sl.get("has_older"))
+                items = chosen_items
+                if mode == "preview":
+                    # 工具输出可能盖住本轮问题。只补用户输入，不改实时工具、会话设置或排队操作。
+                    if has_older and agent in ("codex", "agy", "claude") and not any(i["kind"] == "user" for i in items):
+                        raw = await client.task_inputs(transcript_path, agent, next_offset)
+                        inputs = parse_transcript_chunk(agent, raw, {}, full_map_override={})
+                        task = next((i for i in reversed(inputs) if i["kind"] == "user"), None)
+                        if task:
+                            items.insert(0, task)
+                    return {"items": items, "settings": settings}
+                if watch:
+                    if before > from_offset and self._chat_stamp(chosen_sl["data"]) != watch.chat_stamp:
+                        raise HerdrError("result_unavailable", "委托记录已变化或超出读取范围，请检查现场")
+                    if watch.first_prompt:
+                        # Codex 可能到第一条消息才创建日志。找不到原指令时不能回传其他轮次。
+                        for i in range(len(items) - 1, -1, -1):
+                            item = items[i]
+                            if item["kind"] != "user":
+                                continue
+                            text = str(item.get("text") or "")
+                            if prompt_digest(text) == watch.first_prompt or (
+                                agent == "agy" and prompt_digest(text.removeprefix("/plan ")) == watch.first_prompt
+                            ):
+                                items, has_older = items[i:], False
+                                break
+                        else:
+                            raise HerdrError("result_unavailable", "无法定位本轮首条指令，请检查现场")
+                    return {"items": items, "offset": next_offset, "has_older": has_older}
+                if before < 0:
+                    # 首次尾读完成后把 pending_tools 对齐到文件末尾供后续增量 WS 使用
+                    self._pending_tools[key] = temp_pending
+                    if "__agy_last_step__" in temp_pending:
+                        temp_pending["__agy_last_step__"]["offset"] = next_offset
+            else:
+                if from_offset <= 0:
+                    self._pending_tools[key] = {}
+                pending = self._pending_tools.setdefault(key, {})
+                sl = await client.read_file_slice(transcript_path, offset=from_offset, limit=1024 * 1024)
+                file_size = int(sl.get("size") or 0)
+                if from_offset > file_size:
+                    self._pending_tools[key] = {}
+                    pending = self._pending_tools[key]
+                    sl = await client.read_file_slice(transcript_path, offset=0, limit=1024 * 1024)
                     file_size = int(sl.get("size") or 0)
-                    if from_offset > file_size:
-                        self._pending_tools[key] = {}
-                        pending = self._pending_tools[key]
-                        sl = await client.read_file_slice(transcript_path, offset=0, limit=1024 * 1024)
-                        file_size = int(sl.get("size") or 0)
-                        reset_stream = True
-                    start_offset = 0 if reset_stream else max(0, from_offset)
-                    next_offset = int(sl.get("offset") or 0)
-                    has_older = False
-                    items = await _parse_data(sl.get("data") or b"", pending)
+                    reset_stream = True
+                start_offset = 0 if reset_stream else max(0, from_offset)
+                next_offset = int(sl.get("offset") or 0)
+                has_older = False
+                items = await _parse_data(sl.get("data") or b"", pending)
+                if (stream := pending.get("__agy_last_step__")) is not None:
+                    if stream.pop("rewound", False) and stream.get("offset") == from_offset:
+                        # 旧分支可能比新分支长。整页替换让下游移除已经撤回的回答。
+                        settings.clear()
+                        fresh = await self.get_chat(machine_id, pane_id, mode="tail", limit=limit)
+                        fresh["reset"] = True
+                        return fresh
+                    stream["offset"] = next_offset
+
+        if mode == "preview":
+            return {"items": [], "settings": {}}
 
         # 读接口不直接 pop 队列，仅在空闲时触发单实例锁内排空
         if status in ("idle", "done") and (
@@ -2094,35 +1929,29 @@ class HerdrService:
 
         approval: dict[str, Any] | None = None
         if status == "blocked" or (not transcript_path and status != "working"):
-            now_probe = time.monotonic()
-            cached_probe = self._approval_probe_ts.get(q_key)
-            if status != "blocked" and cached_probe and now_probe - cached_probe[0] < 4.0:
-                approval = cached_probe[1]
-            else:
-                try:
-                    vis = await client.call("pane.read", {"pane_id": pane_id, "source": "visible", "format": "text"}, timeout=4.0)
-                    vis_text = str((vis.get("read") or {}).get("text") or "")
-                    approval = parse_blocked_screen(vis_text)
-                    if not approval and status == "blocked" and vis_text.strip():
-                        # 防止 herdr 守护进程因 Codex 底部 warning/运行状态误报 blocked 而伪造无法解除的假确认卡
-                        screen_state = classify_visible_screen(vis_text)
-                        if screen_state == "working":
-                            status = "working"
-                            self._patch_snapshot_pane_status(machine_id, pane_id, "working")
-                        elif screen_state == "idle":
-                            status = "idle"
-                            self._patch_snapshot_pane_status(machine_id, pane_id, "idle")
-                            queued = self._queued_prompts.pop(q_key, None)
-                            if queued:
-                                q_text, q_imgs, q_agent = queued
-                                asyncio.create_task(
-                                    self.send_prompt(machine_id, pane_id, q_text, image_paths=q_imgs, agent_name=q_agent)
-                                )
-                        else:
-                            approval = raw_fallback_prompt(vis_text)
-                    self._approval_probe_ts[q_key] = (now_probe, approval)
-                except HerdrError:
-                    approval = None
+            try:
+                vis = await client.call("pane.read", {"pane_id": pane_id, "source": "visible", "format": "text"}, timeout=4.0)
+                vis_text = str((vis.get("read") or {}).get("text") or "")
+                approval = parse_blocked_screen(vis_text)
+                if not approval and status == "blocked" and vis_text.strip():
+                    # 防止 herdr 守护进程因 Codex 底部 warning/运行状态误报 blocked 而伪造无法解除的假确认卡
+                    screen_state = classify_visible_screen(vis_text)
+                    if screen_state == "working":
+                        status = "working"
+                        self._patch_snapshot_pane_status(machine_id, pane_id, "working")
+                    elif screen_state == "idle":
+                        status = "idle"
+                        self._patch_snapshot_pane_status(machine_id, pane_id, "idle")
+                        queued = self._queued_prompts.pop(q_key, None)
+                        if queued:
+                            q_text, q_imgs, q_agent = queued
+                            asyncio.create_task(
+                                self.send_prompt(machine_id, pane_id, q_text, image_paths=q_imgs, agent_name=q_agent)
+                            )
+                    else:
+                        approval = raw_fallback_prompt(vis_text)
+            except HerdrError:
+                approval = None
 
         pending_sw = self._pending_model_switches.get(q_key)
         pending_perm = self._pending_permission_switches.get(q_key)
@@ -2144,15 +1973,36 @@ class HerdrService:
             "pending_permission": pending_perm,
         }
 
+    async def _select_checkboxes(
+        self, client: LocalHerdrClient | RemoteHerdrClient, pane_id: str, prompt: dict[str, Any], numbers: list[int],
+        *, write_in: bool,
+    ) -> dict[str, Any]:
+        """只在终端显示预期选择后才允许提交。若中途换题，绝不向新题发回车。"""
+        keys, fingerprint, cursor = multiselect_keys(prompt, numbers, write_in=write_in)
+        if not keys:
+            return prompt
+        _ = await client.call("pane.send_keys", {"pane_id": pane_id, "keys": keys}, timeout=5.0)
+        deadline = time.monotonic() + 2.0
+        while True:
+            vis = await client.call("pane.read", {"pane_id": pane_id, "source": "visible", "format": "text"}, timeout=4.0)
+            current = parse_blocked_screen(vis["read"]["text"])
+            if current and current["fingerprint"] == fingerprint and current["cursor"] == cursor:
+                return current
+            if not current or current["question"] != prompt["question"] or time.monotonic() >= deadline:
+                raise HerdrError("stale_prompt", "无法确认勾选结果，未发送提交键，请刷新核对")
+            await asyncio.sleep(0.08)
+
     async def answer_blocked(
         self,
         machine_id: str,
         pane_id: str,
         *,
         option: int | None = None,
+        options: list[int] | None = None,
         text: str | None = None,
         cancel: bool = False,
         expected_fingerprint: str = "",
+        before_answer: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         q_key = f"{machine_id}/{pane_id}"
         lock = self._pane_locks.setdefault(q_key, asyncio.Lock())
@@ -2161,6 +2011,15 @@ class HerdrService:
             vis = await client.call("pane.read", {"pane_id": pane_id, "source": "visible", "format": "text"}, timeout=4.0)
             vis_text = str((vis.get("read") or {}).get("text") or "")
             prompt = parse_blocked_screen(vis_text)
+            if prompt and prompt["kind"] == "agy_approval" and not expected_fingerprint:
+                raise HerdrError("bad_answer", "请先核对 Agy 子任务的命令并提供题目指纹")
+            if options is not None:
+                if option is not None or cancel or not expected_fingerprint:
+                    raise HerdrError("bad_answer", "提交 options 需要题目指纹，不能混用单选或取消")
+                if text is not None and not text.strip():
+                    raise HerdrError("bad_answer", "自填项需要提供非空文本")
+                if not prompt:
+                    raise HerdrError("stale_prompt", "多选题已消失，请刷新核对")
             if not prompt:
                 screen_state = classify_visible_screen(vis_text)
                 if screen_state in ("working", "idle"):
@@ -2182,24 +2041,37 @@ class HerdrService:
             else:
                 if expected_fingerprint and prompt.get("fingerprint") != expected_fingerprint:
                     raise HerdrError("stale_prompt", "屏幕上的确认内容已变化，请刷新后再确认")
-                if option is None and text:
+                if option is None and options is None and text:
                     custom = [o["number"] for o in prompt["options"] if o.get("allows_text")]
                     if len(custom) == 1:
                         option = custom[0]
                 try:
-                    steps = build_answer_steps(prompt, option=option, text=text, cancel=cancel)
+                    if options is not None:
+                        prompt = await self._select_checkboxes(client, pane_id, prompt, options, write_in=text is not None)
+                        if text is None:
+                            steps = [{"keys": ["enter"]}]
+                        else:
+                            steps = build_answer_steps(prompt, option=prompt["cursor"] + 1, text=text)
+                    else:
+                        steps = build_answer_steps(prompt, option=option, text=text, cancel=cancel)
                 except ValueError as exc:
                     raise HerdrError("bad_answer", str(exc)) from exc
 
+            # 过期、无效或已经消失的问题都不能替换原监听。提交前挂载，避免漏掉快速回复。
+            if before_answer:
+                before_answer()
             for step in steps:
                 if step.get("keys"):
                     await client.call("pane.send_keys", {"pane_id": pane_id, "keys": step["keys"]}, timeout=5.0)
                 elif "text" in step:
+                    if step.get("write_in"):
+                        assert prompt is not None
+                        current = await client.call("pane.read", {"pane_id": pane_id, "source": "visible", "format": "text"}, timeout=4.0)
+                        if not agy_write_in_ready(current["read"]["text"], prompt):
+                            raise HerdrError("stale_prompt", "未确认当前题目的空白自填框，未输入文本，请核对现场")
                     await client.call("pane.send_text", {"pane_id": pane_id, "text": step["text"]}, timeout=5.0)
                 await asyncio.sleep(0.12)
 
-            self._unread_done.pop(q_key, None)
-            self._acknowledged_done.add(q_key)
             if cancel:
                 self._queued_prompts.pop(q_key, None)
             elif q_key in self._queued_prompts:
@@ -2223,7 +2095,7 @@ class HerdrService:
         async with lock:
             client = self._client_for(machine_id)
             res = await client.call("pane.send_keys", {"pane_id": pane_id, "keys": keys}, timeout=5.0)
-            await self._refresh_after_input(machine_id)
+            await self.refresh_machine(machine_id)
             return res
 
     async def visible_approval(self, machine_id: str, pane_id: str) -> dict[str, Any]:
@@ -2319,7 +2191,7 @@ class HerdrService:
         raw_entries = raw.get("entries")
         entries: list[Any] = raw_entries if isinstance(raw_entries, list) else []
         dirs = [str(e["name"]) for e in entries if isinstance(e, dict) and e.get("name")]
-        parent = str(raw.get("parent") or (str(Path(cur).parent) if cur and cur != "/" else "/"))
+        parent = str(Path(cur).parent) if cur and cur != "/" else "/"
         return {
             "path": cur,
             "parent": parent,
@@ -2337,9 +2209,6 @@ class HerdrService:
 
     async def _validate_workspace_cwd(self, machine_id: str, cwd: str) -> str:
         """校验请求的 cwd 归属于目标机器当前已知的 Herdr 项目/工作区根目录，拒绝任意路径探查。"""
-        cfg = self.registry.get(machine_id)
-        if cfg and cfg.transport == "windows_host":
-            raise HerdrError("not_supported", "Windows 宿主暂不支持网页文件浏览")
         raw = (cwd or "").strip()
         if not raw:
             raise HerdrError("bad_request", "缺少工作区路径 cwd")
@@ -2418,13 +2287,6 @@ class HerdrService:
         self._broadcast({"type": "ui_state", "machine_id": machine_id, "pane_id": pane_id})
         return {"ok": True, "pinned": pinned}
 
-    def ack_session(self, machine_id: str, pane_id: str) -> dict[str, Any]:
-        key = f"{machine_id}/{pane_id}"
-        self._unread_done.pop(key, None)
-        self._acknowledged_done.add(key)
-        self._broadcast({"type": "ui_state", "machine_id": machine_id, "pane_id": pane_id})
-        return {"ok": True, "unread_done": False}
-
     def set_mute(self, machine_id: str, pane_id: str, muted: bool) -> dict[str, Any]:
         key = f"{machine_id}/{pane_id}"
         mutes: list[str] = list(self._ui_state["mutes"])
@@ -2451,7 +2313,6 @@ class HerdrService:
     def archive_session(self, machine_id: str, pane_id: str, archived: bool, meta: dict[str, Any] | None = None) -> dict[str, Any]:
         key = f"{machine_id}/{pane_id}"
         if archived:
-            self._unread_done.pop(key, None)
             pane = self._find_pane_meta(machine_id, pane_id) or {}
             self._ui_state["archived"][key] = {
                 "machine_id": machine_id,
@@ -2475,7 +2336,19 @@ class HerdrService:
         )
         return {"archived": rows, "items": rows}
 
-    async def restart_session(self, machine_id: str, pane_id: str) -> dict[str, Any]:
+    async def _codex_profile(
+        self, client: LocalHerdrClient | RemoteHerdrClient, pane_id: str, session_id: str,
+    ) -> dict[str, Any]:
+        """按原会话 ID 读取 Codex 实际落盘的配置，避免把申请值当成生效值。"""
+        if isinstance(client, RemoteHerdrClient):
+            profiles = await client.session_metas([
+                {"pane_id": pane_id, "agent": "codex", "kind": "id", "value": session_id},
+            ])
+            return profiles.get(pane_id, {})
+        path = await asyncio.to_thread(locate_local_transcript, "codex", "id", session_id)
+        return await asyncio.to_thread(extract_session_meta, "codex", path) if path else {}
+
+    async def restart_session(self, machine_id: str, pane_id: str, *, speed: str = "") -> dict[str, Any]:
         """原位无损重启 Agent（锁内确认旧进程退出后再以原会话 ID 续接）。"""
         q_key = f"{machine_id}/{pane_id}"
         lock = self._pane_locks.setdefault(q_key, asyncio.Lock())
@@ -2485,14 +2358,25 @@ class HerdrService:
             if not pane:
                 raise HerdrError("pane_not_found", f"未找到窗格 {machine_id}/{pane_id}")
             runner = str(pane.get("agent") or "").strip().lower() or "codex"
-            sess_val = await self._resolve_pane_session_id(machine_id, pane_id, pane, runner)
+            sess_info = pane.get("agent_session") if isinstance(pane.get("agent_session"), dict) else None
+            sess_val = str((sess_info or {}).get("value") or "").strip()
             if not sess_val:
                 raise HerdrError("conflict", "当前会话尚无落盘会话 ID，已取消原位重启以避免丢失上下文")
             cur = self._resolve_effective_settings(machine_id, pane_id, pane, runner)
-
-            exited = await self._stop_pane_agent_and_wait(client, pane_id)
-            if not exited:
-                raise HerdrError("conflict", "旧 Agent 进程未在限定时间内退出，已取消原位重启")
+            if speed:
+                if pane.get("agent") != "codex":
+                    raise HerdrError("bad_request", "速度调整只适用于 Codex")
+                if pane.get("agent_status") not in {"idle", "done"} or pane.get("launch_pending"):
+                    raise HerdrError("agent_busy", "请等会话空闲后再调整速度")
+                current = await self._codex_profile(client, pane_id, sess_val)
+                if not current.get("model") or not current.get("speed"):
+                    raise HerdrError("conflict", "无法从原会话确认模型和速度，未重启")
+                if speed == current["speed"]:
+                    return {"ok": True, "pane_id": pane_id, "resumed": False, "speed": speed}
+                cur["model"] = current["model"]
+                cur["effort"] = current.get("effort") or cur["effort"]
+                await self._check_codex_options(machine_id, cur["model"], speed, cur["effort"])
+                cur["speed"] = current["speed"]
 
             mcp_script = await self.ensure_machine_mcp_assets(machine_id) if (self._visual_renderer or self._design_bridge) else ""
             args = self._build_resume_args(
@@ -2501,17 +2385,23 @@ class HerdrService:
                 model=cur["model"],
                 effort=cur["effort"],
                 permission=cur["permission"],
+                speed=speed or cur["speed"],
                 mcp_script_path=mcp_script,
             )
-            agent_name = str(pane.get("name") or pane.get("agent_name") or _make_agent_name(runner))
-            await client.call(
-                "agent.start",
-                {"name": agent_name, "kind": runner, "pane_id": pane_id, "args": args, "timeout_ms": 45_000},
-                timeout=50.0,
-            )
+            await self._resume_pane(client, pane, args)
             self._pane_settings.setdefault(q_key, {}).update(cur)
+            if speed:
+                deadline = time.monotonic() + 8
+                while True:
+                    live = await self._codex_profile(client, pane_id, sess_val)
+                    if live.get("speed") == speed and live.get("model") == cur["model"]:
+                        self._pane_settings[q_key]["speed"] = speed
+                        break
+                    if time.monotonic() >= deadline:
+                        raise HerdrError("speed_unconfirmed", "已重启，未确认 Codex 采用所选速度，请检查现场，避免重复操作")
+                    await asyncio.sleep(0.25)
             await self.refresh_machine(machine_id)
-            return {"ok": True, "pane_id": pane_id, "resumed": bool(sess_val)}
+            return {"ok": True, "pane_id": pane_id, "resumed": True, **({"speed": speed} if speed else {})}
 
     async def compact_session(self, machine_id: str, pane_id: str) -> dict[str, Any]:
         return await self.send_prompt(machine_id, pane_id, "/compact")
@@ -2540,7 +2430,8 @@ class HerdrService:
                 raise HerdrError("model_switch_unavailable", "请等当前回复结束后再切换审批模式")
 
             cur = self._resolve_effective_settings(machine_id, pane_id, pane, runner)
-            sess_val = await self._resolve_pane_session_id(machine_id, pane_id, pane, runner)
+            sess_info = pane.get("agent_session") if isinstance(pane.get("agent_session"), dict) else None
+            sess_val = str((sess_info or {}).get("value") or "").strip()
 
             if runner not in {"agy", "claude", "codex", "opencode"} or not sess_val:
                 # 无法原位重启时不伪造已生效状态，保留当前真实有效模式
@@ -2556,10 +2447,6 @@ class HerdrService:
                 }
 
             client = self._client_for(machine_id)
-            exited = await self._stop_pane_agent_and_wait(client, pane_id)
-            if not exited:
-                raise HerdrError("conflict", "旧 Agent 进程未在限定时间内退出，审批模式未切换")
-
             mcp_script = await self.ensure_machine_mcp_assets(machine_id) if (self._visual_renderer or self._design_bridge) else ""
             args = self._build_resume_args(
                 runner,
@@ -2567,14 +2454,10 @@ class HerdrService:
                 model=cur["model"],
                 effort=cur["effort"],
                 permission=clean,
+                speed=cur["speed"],
                 mcp_script_path=mcp_script,
             )
-            agent_name = str(pane.get("name") or pane.get("agent_name") or _make_agent_name(runner))
-            await client.call(
-                "agent.start",
-                {"name": agent_name, "kind": runner, "pane_id": pane_id, "args": args, "timeout_ms": 45_000},
-                timeout=50.0,
-            )
+            await self._resume_pane(client, pane, args)
             # 仅在新进程成功启动后提交新模式，失败时保持原有显示状态不变
             self._pending_permission_switches.pop(q_key, None)
             self._pane_settings.setdefault(q_key, {}).update({
@@ -2628,6 +2511,7 @@ class HerdrService:
                             str((agent_sess or {}).get("value") or ""),
                             sess_cwd,
                             pane_id=pid,
+                            herdr_session=self._client_for(mid).machine.session,
                             terminal_title=str(sess.get("terminal_title") or ""),
                             since_ms=since_ms,
                             excluded_ids=excluded_ids,
@@ -2677,14 +2561,12 @@ class HerdrService:
                 checks = row.get("statusCheckRollup") or []
                 failing = any(str(c.get("conclusion") or "").upper() in {"FAILURE", "ERROR", "TIMED_OUT"} for c in checks if isinstance(c, dict))
                 pending = any(str(c.get("status") or "").upper() in {"IN_PROGRESS", "QUEUED", "PENDING"} for c in checks if isinstance(c, dict))
-                ci_state = "fail" if failing else ("pending" if pending else "pass")
                 prs.append({
                     "number": row.get("number"),
                     "title": str(row.get("title") or ""),
                     "branch": str(row.get("headRefName") or ""),
                     "url": str(row.get("url") or ""),
-                    "ci": ci_state,
-                    "checks": ci_state,
+                    "ci": "fail" if failing else ("pending" if pending else "pass"),
                 })
             self._pr_cache[key] = (now, prs)
             return {"prs": prs}
@@ -2735,9 +2617,6 @@ class HerdrService:
 
     async def ensure_machine_mcp_assets(self, machine_id: str, *, register_mcp: bool = True) -> str:
         """幂等向本机或 SSH 远端同步 mcp-server.py、受管 Skill 及 Agy/Codex MCP 配置。"""
-        cfg = self.registry.get(machine_id)
-        if cfg and cfg.transport == "windows_host":
-            return ""
         cached = self._mcp_script_by_machine.get(machine_id)
         if cached:
             return cached

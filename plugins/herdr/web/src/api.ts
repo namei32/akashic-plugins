@@ -3,6 +3,7 @@ import type { WebHostContextV1 } from "@akashic/web-ui-v1";
 import type {
   ArchivedSessionItem,
   ChatResponse,
+  CodexSpeed,
   CommandItem,
   DirListResponse,
   FileEntry,
@@ -39,47 +40,14 @@ export interface CreateSessionPayload {
   workspace_id?: string;
   cwd?: string;
   worktree_branch?: string;
-  create_worktree?: boolean;
   agent_kind: string;
   model?: string;
   effort?: string;
+  speed?: CodexSpeed;
   permission?: string;
   title?: string;
   prompt?: string;
   image_paths?: string[];
-}
-
-export interface ForkSessionPayload {
-  machine_id: string;
-  pane_id: string;
-  worktree_branch?: string;
-  create_worktree?: boolean;
-  model?: string;
-  effort?: string;
-  permission?: string;
-  title?: string;
-  prompt?: string;
-}
-
-export interface ForkSessionResult {
-  machine_id: string;
-  workspace_id: string;
-  pane_id: string;
-  agent: string;
-  agent_name: string;
-  fork_mode: "native" | "context_handoff" | string;
-  source_session_id?: string;
-  worktree_branch?: string;
-  cwd?: string;
-  handoff_draft?: string;
-}
-
-export interface CreateWorktreeResult {
-  machine_id: string;
-  workspace_id: string;
-  pane_id: string;
-  branch: string;
-  path: string;
 }
 
 export interface CreateSessionResult {
@@ -204,30 +172,12 @@ export class HerdrApi {
     return this.json("/dirs", { method: "POST", body: { machine_id: machineId, parent, name } });
   }
 
-  createProject(machineId: string, cwd: string, label = ""): Promise<{ workspace_id?: string; pane_id?: string }> {
+  createProject(machineId: string, cwd: string, label = ""): Promise<unknown> {
     return this.json("/projects", { method: "POST", body: { machine_id: machineId, cwd, label } });
   }
 
   createSession(payload: CreateSessionPayload): Promise<CreateSessionResult> {
     return this.json("/sessions", { method: "POST", body: payload });
-  }
-
-  forkSession(payload: ForkSessionPayload): Promise<ForkSessionResult> {
-    return this.json("/sessions/fork", { method: "POST", body: payload });
-  }
-
-  createWorktree(machineId: string, workspaceId: string, branch = ""): Promise<CreateWorktreeResult> {
-    return this.json("/worktrees", { method: "POST", body: { machine_id: machineId, workspace_id: workspaceId, branch } });
-  }
-
-  removeWorktree(machineId: string, workspaceId = "", path = "", force = false): Promise<{ ok: boolean }> {
-    const q = new URLSearchParams({
-      machine_id: machineId,
-      ...(workspaceId ? { workspace_id: workspaceId } : {}),
-      ...(path ? { path } : {}),
-      ...(force ? { force: "1" } : {}),
-    });
-    return this.json(`/worktrees?${q.toString()}`, { method: "DELETE" });
   }
 
   closeSession(machineId: string, paneId: string): Promise<unknown> {
@@ -368,10 +318,10 @@ export class HerdrApi {
     });
   }
 
-  restartSession(machineId: string, paneId: string): Promise<{ pane_id?: string; ok?: boolean }> {
+  restartSession(machineId: string, paneId: string, speed?: CodexSpeed): Promise<{ pane_id?: string; ok?: boolean; speed?: CodexSpeed }> {
     return this.json("/restart", {
       method: "POST",
-      body: { machine_id: machineId, pane_id: paneId },
+      body: { machine_id: machineId, pane_id: paneId, speed },
     });
   }
 
@@ -401,10 +351,6 @@ export class HerdrApi {
 
   setMute(machineId: string, paneId: string, muted: boolean): Promise<{ muted: boolean }> {
     return this.json("/mutes", { method: "POST", body: { machine_id: machineId, pane_id: paneId, muted } });
-  }
-
-  ackSession(machineId: string, paneId: string): Promise<{ ok: boolean; unread_done: boolean }> {
-    return this.json("/ack", { method: "POST", body: { machine_id: machineId, pane_id: paneId } });
   }
 
   renameSession(machineId: string, paneId: string, title: string): Promise<{ title: string }> {
@@ -506,15 +452,5 @@ export class HerdrApi {
       from_offset: String(Math.max(0, offset)),
     });
     return this.ctx.http.webSocketUrl(`${BASE}/chat-ws?${q.toString()}`);
-  }
-
-  screenWsUrl(machineId: string, paneId: string, lines = 200, fmt: "text" | "ansi" = "ansi"): string {
-    const q = new URLSearchParams({
-      machine_id: machineId,
-      pane_id: paneId,
-      lines: String(lines),
-      fmt,
-    });
-    return this.ctx.http.webSocketUrl(`${BASE}/screen-ws?${q.toString()}`);
   }
 }

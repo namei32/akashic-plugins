@@ -33,11 +33,11 @@ from plugins.tools.contract import TOOL_DISPLAY
 from plugins.context.contract import (
     CONTEXT, IDLE_COMPACT_MINUTES, IDLE_COMPACT_TOKENS, MATERIALS_V4, OUTPUT_RESERVE_TOKENS,
     MaterialData, ReductionStatus, SUMMARY_SOFT_LIMIT, background_idle_anchor, background_idle_due,
-    extend_coverage, output_reserve, summary_due,
+    SummaryCoverage, extend_coverage, hidden_indexes, output_reserve,
 )
 from plugins.ledger.contract import ARTIFACT_READ, BINDINGS
 from plugins.ledger.contract import MESSAGE_CATALOG, MESSAGE_WRITERS, OWNER_STATE
-from plugins.ledger.contract import CallRef, ContentPart, ContentReferences, Control, HistoryWindow, Input, Message, MessageReader, Output, ToolCall, ToolResult
+from plugins.ledger.contract import ContentPart, ContentReferences, HistoryWindow, Input, Message, MessageReader, Output
 
 from .records import StoredSummary, SummaryLookup, SummaryRecord, SummaryRecords
 from .message_summary import (
@@ -68,6 +68,7 @@ SETTINGS = ServiceKey[Configuration]("compaction.settings.v1")
 SETTING_FIELDS = (
     "model",
     "keep_recent_tokens",
+    "soft_limit_tokens",
     "max_summary_tokens",
     "idle_scope",
     "idle_sessions",
@@ -83,6 +84,50 @@ IDLE_DEADLINE_SECONDS = 120.0
 # 软水位摘要挡在业务生成之前，但失败只是保留原文继续，真超窗还有硬路径兜底：
 # 期限取能容纳一次正常摘要、又不让用户空等一小时的折中，比阻断回合的硬路径短。
 SOFT_DEADLINE_SECONDS = 600.0
+# 软水位压缩的最小净节省比例：单轮内全是未结算工具结果占空间时，省不到该比例则跳过微压缩，避免高频振荡。
+SOFT_MIN_SAVING = 0.10
+# 软水位切点滞回净空比例：压缩后留出一定安全余量，避免刚压完 1~2 步又立刻顶破软水位。
+SOFT_HYSTERESIS_RATIO = 0.10
+# 中小窗口下原文保留量上限占窗口比例，防止 20k 默认保留把小窗口软水位挤满导致 2 条一压。
+KEEP_RECENT_WINDOW_RATIO = 0.25
+
+
+def _soft_limit(window: int, cap: int | None) -> int:
+    limit = int(window * SUMMARY_SOFT_LIMIT)
+    return limit if cap is None else min(limit, cap)
+
+
+def _plan_cutpoint_budget(
+    *,
+    window: int,
+    max_summary_tokens: int,
+    keep_recent_tokens: int,
+    parent_summary_tokens: int,
+    soft_limit_cap: int | None = None,
+) -> tuple[int, int, int, int]:
+    """计算切点规划的预期摘要占用、软水位、滞回目标水位与自适应原文保留目标。"""
+    target_summary_tokens = max(1, min(max_summary_tokens // 2, window // 4))
+    expected_summary_tokens = min(
+        max_summary_tokens,
+        max(target_summary_tokens, parent_summary_tokens),
+    )
+    soft_limit_tokens = _soft_limit(window, soft_limit_cap)
+    hysteresis = max(2048, int(window * SOFT_HYSTERESIS_RATIO))
+    soft_target_tokens = max(1, soft_limit_tokens - hysteresis)
+    effective_keep_recent = min(
+        keep_recent_tokens,
+        max(4096, int(window * KEEP_RECENT_WINDOW_RATIO)),
+    )
+    return expected_summary_tokens, soft_limit_tokens, soft_target_tokens, effective_keep_recent
+
+
+def _soft_saving_sufficient(before: int, planned_without_summary: int, expected_summary_tokens: int) -> tuple[bool, int, int]:
+    """判断软水位非强制压缩的预期净节省是否达到门槛，防止未结算工具期高频空转。"""
+    expected_saving = before - (planned_without_summary + expected_summary_tokens)
+    min_soft_saving = max(1024, int(before * SOFT_MIN_SAVING))
+    return expected_saving >= min_soft_saving, expected_saving, min_soft_saving
+
+
 # 按计划节省不到请求估算的这一比例时不值得花钱（新摘要按父摘要原长估算）。
 IDLE_MIN_SAVING = 0.2
 IDLE_SWEEP_SECONDS = 60.0
@@ -184,6 +229,7 @@ class Config(BaseModel):
     model_config = ConfigDict(extra="forbid")
     keep_recent_tokens: int = Field(default=20_000, gt=0, strict=True)
     max_summary_tokens: int = Field(default=8192, gt=0, le=OUTPUT_RESERVE_TOKENS, strict=True)
+    soft_limit_tokens: int | None = Field(default=None, gt=0, strict=True)
     idle_scope: Literal["selected", "all", "off"] = Field(default="selected")
     idle_sessions: tuple[str, ...] = Field(default=())
     idle_trigger_minutes: int = Field(default=IDLE_COMPACT_MINUTES, ge=0, strict=True)
@@ -241,52 +287,8 @@ def _latest_conversation(reader: MessageReader) -> Message | None:
     return found[-1] if found else None
 
 
-def _visible_messages(messages: tuple[Message, ...], source: str) -> tuple[Message, ...]:
-    """与 reply_program 保持同一隐藏规则：其他来源未收尾或含未配对调用的失败段不进入后台评估与摘要，
-    同时保证结算已可见调用的迟到 ToolResult 保持成对可见（#2126）。"""
-    resolved = {
-        message.body.call_ref
-        for message in messages
-        if isinstance(message.body, ToolResult)
-    }
-    hidden: set[int] = set()
-    segments: dict[str, list[int]] = {}
-    unresolved: dict[str, bool] = {}
-
-    def flush(other_source: str, *, hide: bool) -> None:
-        indexes = segments.pop(other_source, None)
-        has_unresolved = unresolved.pop(other_source, False)
-        if indexes and (hide or has_unresolved):
-            hidden.update(indexes)
-
-    for index, message in enumerate(messages):
-        if message.source == source:
-            continue
-        other = message.source
-        segments.setdefault(other, []).append(index)
-        body = message.body
-        if isinstance(body, Output):
-            for part_index, part in enumerate(body.parts):
-                if isinstance(part, ToolCall) and CallRef(message.message_id, part_index) not in resolved:
-                    unresolved[other] = True
-            if body.finish != "continue":
-                flush(other, hide=False)
-        elif isinstance(body, Control) and body.action in {"failure", "abandon"}:
-            flush(other, hide=False)
-
-    for other in list(segments):
-        flush(other, hide=True)
-    hidden_output_ids = {
-        messages[idx].message_id
-        for idx in hidden
-        if isinstance(messages[idx].body, Output)
-    }
-    for index, message in enumerate(messages):
-        if message.source != source and isinstance(message.body, ToolResult):
-            if message.body.call_ref.message_id in hidden_output_ids:
-                hidden.add(index)
-            else:
-                hidden.discard(index)
+def _visible_messages(messages: tuple[Message, ...], source: str, coverage: SummaryCoverage | None = None) -> tuple[Message, ...]:
+    hidden = hidden_indexes(messages, source, coverage)
     if not hidden:
         return messages
     return tuple(message for index, message in enumerate(messages) if index not in hidden)
@@ -622,10 +624,13 @@ async def apply(ctx: Context) -> None:
 
     async def history_start(session_id: str) -> HistoryWindow | None:
         state = read_state or records()
-        catalog = ctx.require(MESSAGE_CATALOG)
         record = await run_file_io(lambda: current_head(state, session_id))
+        return await covered_window(session_id, record)
+
+    async def covered_window(session_id: str, record: StoredSummary | None) -> HistoryWindow | None:
         if record is None:
             return None
+        catalog = ctx.require(MESSAGE_CATALOG)
         window = windows.get(record.reference)
         if window is None or window.revision is None or window.revision != await run_file_io(catalog.prefix_revision):
             reader = catalog.reader(session_id)
@@ -686,7 +691,7 @@ async def apply(ctx: Context) -> None:
                 return None
             soft_due = False
         else:
-            if not summary_due(before, window, force=force):
+            if not force and before < _soft_limit(window, config.soft_limit_tokens):
                 return None
             soft_due = True
         state = records()
@@ -713,10 +718,10 @@ async def apply(ctx: Context) -> None:
                     if (
                         not force
                         and before + output_reserve(request.max_output_tokens, window) <= window
-                        and before < int(window * SUMMARY_SOFT_LIMIT)
+                        and before < _soft_limit(window, config.soft_limit_tokens)
                     ):
                         return material(parent), parent
-                    soft_due = force or before >= int(window * SUMMARY_SOFT_LIMIT)
+                    soft_due = force or before >= _soft_limit(window, config.soft_limit_tokens)
             else:
                 raise ValueError("本次已取得摘要与当前 Session head 不一致")
         turns = ctx.require(TURN_PROJECTION)
@@ -741,9 +746,28 @@ async def apply(ctx: Context) -> None:
         sizes = range(len(groups), 0, -1) if groups else range(0 if parent is not None else -1, -1, -1)
         selected: int | None = None
         fallback: int | None = None
+        soft_fallback: int | None = None
         deepest: int | None = None
-        retained_tokens = deepest_tokens = 0
+        retained_tokens = soft_retained_tokens = deepest_tokens = 0
         planned_tokens: dict[int, int] = {}
+        # 切点规划必须计入预期新摘要体积，避免用 3-token 占位符低估压后体积导致贴线高频振荡。
+        parent_summary_tokens = (
+            0
+            if parent is None
+            else model.estimate_context_tokens(({"role": "user", "content": parent.content},))
+        )
+        (
+            expected_summary_tokens,
+            soft_limit_tokens,
+            soft_target_tokens,
+            effective_keep_recent,
+        ) = _plan_cutpoint_budget(
+            window=window,
+            max_summary_tokens=config.max_summary_tokens,
+            keep_recent_tokens=config.keep_recent_tokens,
+            parent_summary_tokens=parent_summary_tokens,
+            soft_limit_cap=config.soft_limit_tokens,
+        )
         # 估算放得下却被 provider 拒绝时估算不可信：按它保留原文会把超窗内容一直留在尾部，只能选最深切点。
         rejected = hard_limit and before + output_reserve(request.max_output_tokens, window) <= window
         # 原文保留量来自实际 Model 投影，包含尚未闭合的尾部与当前输入。
@@ -770,31 +794,39 @@ async def apply(ctx: Context) -> None:
             if error is not None:
                 continue
             planned_tokens[size] = projection.estimate(candidate)
+            projected_after = planned_tokens[size] + expected_summary_tokens
+            tail_tokens = projection.estimate(tail)
             if deepest is None:
-                deepest, deepest_tokens = size, projection.estimate(tail)
+                deepest, deepest_tokens = size, tail_tokens
                 # 组边界已结算，工具配对完整；当前 Input 由 keep_input_ids 保留原文。
                 if rejected:
                     break
-            if planned_tokens[size] > int(window * SUMMARY_SOFT_LIMIT):
+            if projected_after > soft_limit_tokens:
+                continue
+            if soft_fallback is None:
+                soft_fallback, soft_retained_tokens = size, tail_tokens
+            if projected_after > soft_target_tokens:
                 continue
             if fallback is None:
-                fallback, retained_tokens = size, projection.estimate(tail)
-            if projection.estimate(tail) >= config.keep_recent_tokens:
+                fallback, retained_tokens = size, tail_tokens
+            if tail_tokens >= effective_keep_recent:
                 selected = size
                 break
+        if fallback is None and soft_fallback is not None:
+            fallback, retained_tokens = soft_fallback, soft_retained_tokens
         if selected is None:
             if not soft_due:
                 if fallback is None or fallback == 0:
                     skip_idle(snapshot, "no_cut", "没有合适的切点（估算 %d tokens，原文保留量 %d）",
-                              before, config.keep_recent_tokens)
+                              before, effective_keep_recent)
                     return None
                 selected, retained_tokens = fallback, retained_tokens
             else:
                 # 没有切点能回到软水位时仍摘要全部已结算内容；是否放得下交给下面的硬容量核对。
                 selected, retained_tokens = (fallback, retained_tokens) if fallback is not None else (deepest, deepest_tokens)
-                if selected and on_status is not None and not (rejected and retained_tokens >= config.keep_recent_tokens):
+                if selected and on_status is not None and not (rejected and retained_tokens >= effective_keep_recent):
                     await on_status(f"上下文空间不足，这一轮只保留了最近约 {retained_tokens:,} tokens 的原文"
-                                    f"（目标 {config.keep_recent_tokens:,}），更早的内容改用摘要。"
+                                    f"（目标 {effective_keep_recent:,}），更早的内容改用摘要。"
                                     "当前输入和进行中的工具调用完整保留。", True)
         if selected is None:
             if before + output_reserve(request.max_output_tokens, window) <= window:
@@ -803,11 +835,26 @@ async def apply(ctx: Context) -> None:
                                        "请放弃本轮后发送较短内容；对话可用 /abandon，程序可用 programmatic/message/abandon")
         if not soft_due:
             # 花钱前核对收益：planned 用占位摘要，新摘要至少按父摘要原长算。
-            kept = 0 if parent is None else model.estimate_context_tokens(({"role": "user", "content": parent.content},))
+            kept = parent_summary_tokens
             if before - planned_tokens[selected] - kept < before * IDLE_MIN_SAVING:
                 skip_idle(snapshot, "saving", "预估节省 %d tokens 不到 %d%%（估算 %d，门槛 %d）",
                           before - planned_tokens[selected] - kept, int(IDLE_MIN_SAVING * 100),
                           before, int(before * IDLE_MIN_SAVING))
+                return None
+        elif not hard_limit and not force:
+            # 软水位非硬容量路径：如果压完预期净节省过小（多半是未结算工具结果占空间），跳过微压缩防振荡。
+            ok, expected_saving, min_soft_saving = _soft_saving_sufficient(
+                before, planned_tokens[selected], expected_summary_tokens,
+            )
+            if not ok:
+                logger.info(
+                    "[compaction] 软水位跳过低收益压缩: session=%s before=%d projected=%d saving=%d < min=%d",
+                    snapshot[0].session_id,
+                    before,
+                    planned_tokens[selected] + expected_summary_tokens,
+                    expected_saving,
+                    min_soft_saving,
+                )
                 return None
         plan_tokens = planned_tokens[selected]
         inputs = summary_groups(groups[:selected], snapshot)
@@ -1010,11 +1057,11 @@ async def apply(ctx: Context) -> None:
         await _wait_background_for_turn(session_id, on_status)
         async with hold_session_lock(session_id):
             # 前台只在软水位、硬容量或强制时压缩；空闲预压缩只由后台巡检在静默期完成，不挡用户的回合。
-            if not summary_due(before, window, force=force):
+            if not force and before < _soft_limit(window, config.soft_limit_tokens):
                 return None
             hard_limit = (force and required) or before + output_reserve(request.max_output_tokens, window) > window
             # An optional shrink must not rewrite a request already within the raw-history target.
-            if (force or before < int(window * SUMMARY_SOFT_LIMIT)) and not hard_limit and before <= config.keep_recent_tokens:
+            if force and not hard_limit and before <= config.keep_recent_tokens:
                 return None
             state = failure_state(snapshot, source, model)
             budget = (f"模型 {model.descriptor.model_id}；窗口 {window:,}；输入估算 {before:,}；"
@@ -1115,9 +1162,13 @@ async def apply(ctx: Context) -> None:
                     or (tried is not None and tried.gap == latest.message_id)):
                 return False
             # 只读当前摘要覆盖之后的窗口：之前的消息已被覆盖，空闲压缩只在窗口内选新增覆盖。
-            raw_snapshot = await reader.committed_window_async(await history_start(session_id))
+            if read_state is None:
+                return False
+            summary_state = read_state
+            parent = await run_file_io(lambda: current_head(summary_state, session_id))
+            raw_snapshot = await reader.committed_window_async(await covered_window(session_id, parent))
             history_after = raw_snapshot.after_seq
-            snapshot = _visible_messages(tuple(raw_snapshot), "conversation")
+            snapshot = _visible_messages(tuple(raw_snapshot), "conversation", None if parent is None else parent.coverage)
             settled = context.settled_prefixes(snapshot) if snapshot else ()
             anchor = background_idle_anchor(snapshot, source="conversation", boundary_source=BOUNDARY_SOURCE)
             if not settled or settled[-1] != len(snapshot) or anchor is None:

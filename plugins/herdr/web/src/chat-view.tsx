@@ -299,19 +299,30 @@ export function ApprovalCard({
   onOpenTerminal?: () => void;
 }) {
   const [customText, setCustomText] = useState("");
+  const customInput = useRef<HTMLInputElement>(null);
   const [checkedSet, setCheckedSet] = useState<Set<number>>(
-    () => new Set(approval.options.filter((o) => o.checked).map((o) => o.number)),
+    () => new Set(approval.options.filter((o) => o.checked && !o.allows_text).map((o) => o.number)),
   );
   const isMulti = Boolean(approval.multi_select || approval.kind === "checkbox");
-  const freeformOpt = approval.options.find(
-    (o) => o.allows_text || /(?:other|type|custom|输入|说明|补充)/i.test(o.label),
-  );
+  const isSubagent = approval.kind === "agy_approval";
+  const freeformOpt = approval.options.find((o) => o.allows_text && !o.blocked_by_danger);
+  const terminalText = isMulti && freeformOpt?.checked != null;
+  const text = customText.trim();
   const fp = approval.fingerprint;
 
+  const submit = () => {
+    if (busy) return;
+    if (isMulti && (checkedSet.size || text)) {
+      void onAnswer({ options: [...checkedSet].sort((a, b) => a - b), text: text || undefined, expected_fingerprint: fp });
+    } else if (freeformOpt && text) {
+      void onAnswer({ option: freeformOpt.number, text, expected_fingerprint: fp });
+    }
+  };
+
   useEffect(() => {
-    if (!shortcutsEnabled) return;
+    if (!shortcutsEnabled || isSubagent) return;
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.defaultPrevented || busy) return;
+      if (ev.defaultPrevented || busy || ev.isComposing) return;
       const target = ev.target as HTMLElement | null;
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) {
         return;
@@ -326,13 +337,14 @@ export function ApprovalCard({
         const opt = approval.options.find((o) => o.number === num);
         if (opt && !opt.blocked_by_danger) {
           ev.preventDefault();
-          void onAnswer({ option: opt.number, expected_fingerprint: fp });
+          if (opt.allows_text) customInput.current?.focus();
+          else void onAnswer({ option: opt.number, expected_fingerprint: fp });
         }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [approval.options, busy, fp, isMulti, onAnswer, shortcutsEnabled]);
+  }, [approval.options, busy, fp, isMulti, isSubagent, onAnswer, shortcutsEnabled]);
 
   const toggleMulti = (num: number) => {
     setCheckedSet((prev) => {
@@ -350,10 +362,10 @@ export function ApprovalCard({
     >
       <div className="herdr-approval-head">
         <span className="herdr-approval-eyebrow">
-          {approval.dangerous ? "高危操作风控确认" : isMulti ? "多选确认" : "需要确认"}
+          {approval.dangerous ? "高风险操作" : isSubagent ? "子任务审批" : isMulti ? "可多选" : freeformOpt ? "请选择" : "需要确认"}
         </span>
         <span className="herdr-approval-keys" aria-hidden="true">
-          {isMulti ? "勾选后提交 · Esc 取消" : "快捷键 1–9 · Esc 取消"}
+          {isSubagent ? "拒绝需在管理页确认" : isMulti ? "勾选后提交 · Esc 取消" : "快捷键 1–9 · Esc 取消"}
         </span>
       </div>
       <h3 className="herdr-approval-question">{approval.question}</h3>
@@ -366,6 +378,7 @@ export function ApprovalCard({
       <div className="herdr-approval-options">
         {approval.options.map((opt) => {
           const locked = Boolean(opt.blocked_by_danger);
+          if (opt.allows_text && !locked) return null;
           const isChecked = checkedSet.has(opt.number);
           return (
             <button
@@ -373,13 +386,14 @@ export function ApprovalCard({
               type="button"
               className={`herdr-approval-opt${!isMulti && opt.selected && !locked ? " is-default" : ""}${isMulti && isChecked ? " is-checked" : ""}${locked ? " is-locked" : ""}`}
               disabled={busy || locked}
+              aria-pressed={isMulti ? isChecked : undefined}
               title={locked ? "高危命令禁止永久放行" : undefined}
               onClick={() => {
                 if (isMulti) toggleMulti(opt.number);
                 else void onAnswer({ option: opt.number, expected_fingerprint: fp });
               }}
             >
-              <span className="herdr-approval-num">{isMulti ? (isChecked ? "✓" : "○") : opt.number}</span>
+              {!isSubagent && <span className="herdr-approval-num">{isMulti ? (isChecked ? "✓" : "○") : opt.number}</span>}
               <span>{opt.label}</span>
               {locked ? <span className="herdr-approval-lock">已锁定</span> : null}
             </button>
@@ -387,50 +401,43 @@ export function ApprovalCard({
         })}
       </div>
       <div className="herdr-approval-custom">
+        {freeformOpt && !terminalText ? (
+          <input
+            ref={customInput}
+            value={customText}
+            disabled={busy}
+            onChange={(e) => setCustomText(e.target.value)}
+            aria-label="自填答案"
+            placeholder={isMulti ? "也可以补充自己的答案" : `${freeformOpt.number} · 输入自己的答案`}
+            onKeyDown={(e) => {
+              if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+              e.preventDefault();
+              submit();
+            }}
+          />
+        ) : null}
         {isMulti ? (
           <button
             type="button"
             className="herdr-btn-primary"
-            disabled={busy || checkedSet.size === 0}
-            onClick={() => void onAnswer({ options: [...checkedSet].sort((a, b) => a - b), expected_fingerprint: fp })}
+            disabled={busy || (!checkedSet.size && !text)}
+            onClick={submit}
           >
-            确认所选 ({checkedSet.size})
+            提交答案 ({checkedSet.size + (text ? 1 : 0)})
+          </button>
+        ) : freeformOpt ? (
+          <button type="button" className="herdr-btn-primary" disabled={busy || !text} onClick={submit}>
+            提交答案
           </button>
         ) : null}
-        {freeformOpt && (
-          <>
-            <input
-              value={customText}
-              onChange={(e) => setCustomText(e.target.value)}
-              placeholder={`输入“${freeformOpt.label}”说明后提交…`}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && customText.trim() && !busy) {
-                  void onAnswer({ option: freeformOpt.number, text: customText.trim(), expected_fingerprint: fp });
-                  setCustomText("");
-                }
-              }}
-            />
-            <button
-              type="button"
-              className="herdr-btn-secondary"
-              disabled={busy || !customText.trim()}
-              onClick={() => {
-                void onAnswer({ option: freeformOpt.number, text: customText.trim(), expected_fingerprint: fp });
-                setCustomText("");
-              }}
-            >
-              提交文本
-            </button>
-          </>
-        )}
-        {!approval.options.some((o) => /取消|cancel|\besc\b/i.test(o.label)) ? (
+        {!isSubagent && !approval.options.some((o) => /取消|cancel|\besc\b/i.test(o.label)) ? (
           <button
             type="button"
             className="herdr-text-btn"
             disabled={busy}
             onClick={() => void onAnswer({ cancel: true, expected_fingerprint: fp })}
           >
-            取消 (Esc)
+            取消
           </button>
         ) : null}
         {approval.kind === "raw" && onRefresh ? (
@@ -443,14 +450,14 @@ export function ApprovalCard({
             刷新状态
           </button>
         ) : null}
-        {approval.kind === "raw" && onOpenTerminal ? (
+        {(approval.kind === "raw" || terminalText) && onOpenTerminal ? (
           <button
             type="button"
             className="herdr-text-btn"
             disabled={busy}
             onClick={onOpenTerminal}
           >
-            打开终端处理
+            {terminalText ? "在终端自填" : "打开终端处理"}
           </button>
         ) : null}
       </div>

@@ -297,8 +297,9 @@ def test_remote_bridge_session_metas_and_service_enrichment(tmp_path: Path, monk
     cfg_b64 = base64.b64encode(
         json.dumps({"event_kinds": [], "session": "default", "socket_path": "", "herdr_bin": "herdr"}).encode()
     ).decode("ascii")
-    # 截取主循环之前，直接测试 handle()
-    script_body = REMOTE_BRIDGE_SCRIPT.split('\nemit({"kind": "hello"', 1)[0]
+    # 只需要 handle，不能启动后台监听线程。
+    script_body, start, _ = REMOTE_BRIDGE_SCRIPT.partition("\nstart_mcp_socket_server()\n")
+    assert start
     monkeypatch.setattr("sys.argv", ["bridge", "-", cfg_b64])
     exec(compile(script_body, "<remote_bridge>", "exec"), ns)
     handle_fn = ns["handle"]
@@ -333,9 +334,6 @@ def test_remote_bridge_session_metas_and_service_enrichment(tmp_path: Path, monk
 
             async def session_metas(self, items: list[dict[str, object]]) -> dict[str, dict[str, object]]:
                 return {"w8:p7Z": {"title": "Alma UI Rendering Analysis", "model": "gemini-4-neon-high", "last_active_ms": 1700000000000}}
-
-            async def call(self, method: str, params: dict[str, object] | None = None, timeout: float = 10.0) -> dict[str, object]:
-                return {}
 
             async def close(self) -> None:
                 pass
@@ -409,7 +407,8 @@ def test_remote_codex_locate_by_terminal_title_when_proc_has_no_open_fd(
     cfg_b64 = base64.b64encode(
         json.dumps({"event_kinds": [], "session": "default", "socket_path": "", "herdr_bin": "herdr"}).encode()
     ).decode("ascii")
-    script_body = REMOTE_BRIDGE_SCRIPT.split('\nemit({"kind": "hello"', 1)[0]
+    script_body, start, _ = REMOTE_BRIDGE_SCRIPT.partition("\nstart_mcp_socket_server()\n")
+    assert start
     monkeypatch.setattr("sys.argv", ["bridge", "-", cfg_b64])
     ns: dict[str, object] = {}
     exec(compile(script_body, "<remote_bridge>", "exec"), ns)

@@ -81,57 +81,7 @@ def parse_ops(raw: object) -> tuple[Op, ...]:
     items = cast(dict[str, object], raw)["ops"]
     if not isinstance(items, list):
         raise InvalidDraft("ops 必须是数组")
-    parsed: list[Op] = []
-    errors: list[str] = []
-    for index, item in enumerate(cast(list[object], items), start=1):
-        try:
-            parsed.append(_parse_op(item))
-        except InvalidDraft as error:
-            errors.append(f"第 {index} 条操作: {error}")
-    if errors:
-        if len(errors) == 1:
-            raise InvalidDraft(errors[0].split(": ", 1)[1])
-        shown = "；".join(errors[:5])
-        extra = f"（其余 {len(errors) - 5} 条省略）" if len(errors) > 5 else ""
-        raise InvalidDraft(f"共 {len(errors)} 条操作校验失败：{shown}{extra}")
-    return tuple(parsed)
-
-
-def _validate_line(line: str) -> None:
-    """按具体违反项给出明确错误，避免一次修正时模型猜错修改方向。"""
-    preview = line[:40]
-    reasons: list[str] = []
-    if not line or line.splitlines() != [line]:
-        reasons.append("必须为非空单行，不能包含换行符")
-    missing_prefix = not line.startswith("- ")
-    if missing_prefix:
-        reasons.append("缺少 '- ' 开头（必须在字符串最前面加上 '- '）")
-    elif not line[2:].strip():
-        reasons.append("'- ' 后面正文不能为空")
-    if "```" in line:
-        reasons.append("不能包含代码块围栏 '```'")
-    effective_len = len(line) + (2 if missing_prefix else 0)
-    if len(line) > MAX_LINE_CHARS:
-        excess = effective_len - MAX_LINE_CHARS
-        reasons.append(f"超长（当前 {len(line)} 字，上限 {MAX_LINE_CHARS} 字，请至少精简 {excess} 字）")
-    elif missing_prefix and effective_len > MAX_LINE_CHARS:
-        excess = effective_len - MAX_LINE_CHARS
-        reasons.append(f"补齐 '- ' 后将达到 {effective_len} 字，超出 {MAX_LINE_CHARS} 字上限，请同步精简 {excess} 字")
-    if reasons:
-        raise InvalidDraft(f"新条目格式不合格（{'；'.join(reasons)}）: {preview}")
-
-
-def _validate_description(description: str) -> None:
-    reasons: list[str] = []
-    if not description.strip():
-        reasons.append("不能为空")
-    if description and description.splitlines() != [description]:
-        reasons.append("必须为单行，不能包含换行符")
-    if len(description) > MAX_DESCRIPTION_CHARS:
-        excess = len(description) - MAX_DESCRIPTION_CHARS
-        reasons.append(f"超长（当前 {len(description)} 字，上限 {MAX_DESCRIPTION_CHARS} 字，请至少精简 {excess} 字）")
-    if reasons:
-        raise InvalidDraft(f"description 格式不合格（{'；'.join(reasons)}）")
+    return tuple(_parse_op(item) for item in cast(list[object], items))
 
 
 def _parse_op(item: object) -> Op:
@@ -151,9 +101,15 @@ def _parse_op(item: object) -> Op:
         raise InvalidDraft(f"{name} 操作的文本字段必须是字符串")
     # 条目在操作边界校验，不能靠文档差异判断：空行或已有标题也可能是非法替换结果。
     if "line" in values:
-        _validate_line(cast(str, values["line"]))
+        line = cast(str, values["line"])
+        if (not line.startswith("- ") or not line[2:].strip() or line.splitlines() != [line]
+                or len(line) > MAX_LINE_CHARS or "```" in line):
+            raise InvalidDraft(f"新条目必须是不超过 {MAX_LINE_CHARS} 字的非空单行 '- ' 条目: {line[:40]}")
     if "description" in values:
-        _validate_description(cast(str, values["description"]))
+        description = cast(str, values["description"])
+        if (not description.strip() or len(description) > MAX_DESCRIPTION_CHARS
+                or description.splitlines() != [description]):
+            raise InvalidDraft(f"description 必须是不超过 {MAX_DESCRIPTION_CHARS} 字的非空单行文本")
     olds = data.get("olds", [])
     if name == "merge" and (not isinstance(olds, list) or len(cast(list[object], olds)) < 2
                             or any(not isinstance(old, str) for old in cast(list[object], olds))):

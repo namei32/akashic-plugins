@@ -6,7 +6,8 @@ import base64
 import json
 import logging
 import secrets
-import time
+import shlex
+import zlib
 from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
@@ -21,16 +22,18 @@ from .protocol import (
     HerdrTimeoutError,
     HerdrUnavailableError,
     MachineConfig,
-    clean_terminal_title,
 )
-from .windows_bridge import WINDOWS_BRIDGE_SCRIPT
 
 logger = logging.getLogger(__name__)
 
 EventCallback = Callable[[dict[str, Any]], Coroutine[Any, Any, None]]
 ReverseHandler = Callable[[str, dict[str, Any]], Coroutine[Any, Any, dict[str, Any]]]
 
-REMOTE_BRIDGE_SCRIPT = PROBE_SOURCE + r'''
+REMOTE_BRIDGE_SCRIPT = (
+    Path(__file__).with_name("foreground.py").read_text(encoding="utf-8")
+    + Path(__file__).with_name("transcript_io.py").read_text(encoding="utf-8")
+    + PROBE_SOURCE
+) + r'''
 import base64, json, mimetypes, os, re, secrets, shutil, socket, sqlite3, stat, subprocess, sys, threading, time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -363,7 +366,12 @@ _AGY_ISO_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d+)
 _CODEX_ROLLOUT_ID_RE = re.compile(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?=\.jsonl$)")
 
 def _pane_matches_env(want, env_raw):
-    for item in env_raw.split(b"\x00"):
+    entries = env_raw.split(b"\x00")
+    if SESSION and not want.startswith("hc:"):
+        session = next((v[14:] for v in entries if v.startswith(b"HERDR_SESSION=")), b"default")
+        if session != SESSION.encode():
+            return False
+    for item in entries:
         if item.startswith(b"HERDR_PANE_ID="):
             if item[14:].decode("utf-8", errors="ignore").strip() == want:
                 return True
@@ -600,9 +608,11 @@ def locate_transcript(agent, kind, value, cwd, pane_id="", terminal_title="", si
     if agent == "agy":
         conv_id = value.strip().lower() if value and _SESS_ID_RE.match(value) else ""
         if not conv_id:
-            proc_hit, _pane_seen = _scan_proc("agy", pane_id)
+            proc_hit, pane_seen = _scan_proc("agy", pane_id)
             if proc_hit:
                 conv_id = proc_hit
+            elif pane_seen:
+                return None
         if not conv_id and cwd and not has_cwd_rival:
             conv_id = _locate_agy_by_summaries_db(cwd, since_ms=since_ms, excluded_ids=excluded_ids) or ""
         if not conv_id:
@@ -614,15 +624,17 @@ def locate_transcript(agent, kind, value, cwd, pane_id="", terminal_title="", si
         return None
     if agent == "codex":
         if not value:
+            proc_hit, pane_seen = _scan_proc("codex", pane_id)
+            if proc_hit and Path(proc_hit).is_file():
+                return proc_hit
+            if pane_seen and has_cwd_rival:
+                return None
             cleaned_tt = _clean_term_title(terminal_title)
             if cleaned_tt:
                 title_hit = _locate_codex_by_title(cleaned_tt, cwd=cwd, excluded_ids=excluded_ids)
                 if title_hit:
                     return title_hit
-            proc_hit, _pane_seen = _scan_proc("codex", pane_id)
-            if proc_hit and Path(proc_hit).is_file():
-                return proc_hit
-            if has_cwd_rival:
+            if pane_seen or has_cwd_rival:
                 return None
             if cwd:
                 resolved_cwd = str(Path(cwd).expanduser().resolve())
@@ -690,6 +702,8 @@ _AGY_DB_TITLE_CACHE = {}
 _AGY_JSON_TITLE_CACHE = {}
 _CODEX_IDX_CACHE = {}
 _REMOTE_FILE_META_CACHE = {}
+
+''' + Path(__file__).with_name("claude_meta.py").read_text(encoding="utf-8") + r'''
 
 def _clean_meta_title(raw, max_len=56):
     if not isinstance(raw, str) or not raw.strip():
@@ -823,6 +837,8 @@ def _codex_idx_maps():
 def _codex_idx_titles():
     return _codex_idx_maps()[1]
 
+''' + Path(__file__).with_name("codex_settings.py").read_text(encoding="utf-8") + r'''
+
 def _extract_file_meta(agent, path_str):
     tp = Path(path_str)
     try:
@@ -834,7 +850,7 @@ def _extract_file_meta(agent, path_str):
     if cached is not None:
         return dict(cached)
     a = agent.lower()
-    title, model, effort, permission = "", "", "", ""
+    title, model, effort, speed, permission = "", "", "", "", ""
     try:
         with tp.open("rb") as f:
             head = f.read(128 * 1024)
@@ -886,11 +902,10 @@ def _extract_file_meta(agent, path_str):
             pl = rec.get("payload")
             if not isinstance(pl, dict):
                 continue
-            if rt == "turn_context":
-                if isinstance(pl.get("model"), str) and pl["model"].strip():
-                    model = pl["model"].strip()
-                if isinstance(pl.get("effort"), str) and pl["effort"].strip():
-                    effort = pl["effort"].strip()
+            if rt == "turn_context" or (rt == "event_msg" and pl.get("type") == "thread_settings_applied"):
+                cfg = codex_settings(pl)
+                model, effort, speed = cfg.get("model", model), cfg.get("effort", effort), cfg.get("speed", speed)
+                permission = cfg.get("permission", permission)
             elif rt == "event_msg" and pl.get("type") == "user_message" and not first_user:
                 if isinstance(pl.get("message"), str):
                     first_user = _clean_meta_title(pl["message"])
@@ -902,34 +917,13 @@ def _extract_file_meta(agent, path_str):
                         first_user = _clean_meta_title(raw_t)
         title = idx_t or first_user
     elif a == "claude":
-        custom, summary, first_user = "", "", ""
-        for ln in head_lines + tail_lines:
-            if not ln.startswith("{"):
-                continue
-            try:
-                rec = json.loads(ln)
-            except Exception:
-                continue
-            rt = rec.get("type")
-            if rt == "custom-title" and isinstance(rec.get("customTitle"), str):
-                custom = rec["customTitle"].strip()
-            elif rt == "summary" and isinstance(rec.get("summary"), str) and not summary:
-                summary = rec["summary"].strip()
-            elif rt == "assistant":
-                msg = rec.get("message")
-                if isinstance(msg, dict) and isinstance(msg.get("model"), str) and msg["model"].strip():
-                    model = msg["model"].strip()
-            elif rt == "user" and not rec.get("isMeta") and not rec.get("isSidechain") and not first_user:
-                msg = rec.get("message")
-                cnt = msg.get("content") if isinstance(msg, dict) else None
-                txt = ""
-                if isinstance(cnt, str):
-                    txt = cnt
-                elif isinstance(cnt, list) and not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in cnt):
-                    txt = " ".join(str(b.get("text") or "") for b in cnt if isinstance(b, dict) and b.get("type") == "text")
-                first_user = _clean_meta_title(txt)
+        try:
+            custom, summary, first_user, meta = read_claude_meta(tp, _clean_meta_title)
+        except OSError:
+            return {}
+        model, permission = meta.get("model", ""), meta.get("permission", "")
         title = _clean_meta_title(custom) or _clean_meta_title(summary) or first_user
-    res = {k: v for k, v in (("title", title), ("model", model), ("effort", effort), ("permission", permission)) if v}
+    res = {k: v for k, v in (("title", title), ("model", model), ("effort", effort), ("speed", speed), ("permission", permission)) if v}
     res["last_active_ms"] = int(st.st_mtime * 1000)
     if len(_REMOTE_FILE_META_CACHE) > 2048:
         _REMOTE_FILE_META_CACHE.clear()
@@ -984,9 +978,14 @@ def _collect_session_metas(items):
             out[pid] = meta
     return out
 
+''' + Path(__file__).with_name("preview.py").read_text(encoding="utf-8") + r'''
+
 def handle(req):
     op = req.get("op")
     p = req.get("params") or {}
+    if op == "task_inputs":
+        lines = read_task_inputs(p["path"], p["agent"], p["end"])
+        return {"data": base64.b64encode(lines).decode("ascii")}
     if op == "file_stat":
         try:
             info = Path(p["path"]).stat()
@@ -994,13 +993,16 @@ def handle(req):
             return {}
         if not stat.S_ISREG(info.st_mode):
             raise ValueError("需要普通文件")
-        return {"mtime_ms": info.st_mtime_ns // 1000000, "mtime_ns": info.st_mtime_ns, "size": info.st_size}
+        return {"mtime_ms": info.st_mtime_ns // 1000000}
     if op == "model_catalog":
         return probe_catalog(p.get("kind"))
     if op == "rpc":
         return rpc_once(p["method"], p.get("params"), float(p.get("timeout", 10.0)))
     if op == "ensure_server":
         return ensure_server()
+    if op == "foreground_profile":
+        reply = rpc_once("pane.process_info", {"pane_id": p["pane_id"]}, timeout=4.0)
+        return foreground_profile(p["agent"], reply["process_info"])
     if op == "session_metas":
         return {"metas": _collect_session_metas(p.get("items") or [])}
     if op == "locate_transcript":
@@ -1022,80 +1024,33 @@ def handle(req):
         t = Path(p["path"]).with_name("transcript_full.jsonl")
         want_steps = set(int(x) for x in (p.get("steps") or []))
         records = {}
-        if t.is_file() and want_steps:
-            try:
-                raw_lines = t.read_bytes().splitlines()
-            except OSError:
-                raw_lines = []
-            for line in raw_lines:
-                if not line.strip():
-                    continue
-                try:
-                    obj = json.loads(line.decode("utf-8", errors="replace"))
-                except Exception:
-                    continue
-                if isinstance(obj, dict) and isinstance(obj.get("step_index"), int) and obj["step_index"] in want_steps:
-                    records[str(obj["step_index"])] = obj
+        try:
+            with t.open("rb") as stream:
+                for line in stream:
+                    if not line.endswith(b"\n"):
+                        break
+                    head = re.match(rb'^\s*\{\s*"step_index"\s*:\s*(\d+)\b', line)
+                    if head and int(head[1]) not in want_steps:
+                        continue
+                    try:
+                        obj = json.loads(line.decode("utf-8", errors="replace"))
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(obj, dict) and type(obj.get("step_index")) is int and obj["step_index"] in want_steps:
+                        records[str(obj["step_index"])] = obj
+        except FileNotFoundError:
+            pass
         return {"records": records}
-    if op == "read_slice":
-        t = Path(p["path"])
-        if not t.is_file():
-            return {"exists": False, "size": 0, "offset": 0, "b64": ""}
-        sz = t.stat().st_size
-        start = min(max(0, int(p.get("offset", 0))), sz)
-        lim = max(0, min(int(p.get("limit", 512*1024)), sz - start))
-        with t.open("rb") as fh:
-            fh.seek(start)
-            chunk = fh.read(lim)
-        nl = chunk.rfind(b"\n")
-        if nl >= 0:
-            chunk = chunk[: nl + 1]
-        elif start + len(chunk) < sz and len(chunk) >= int(p.get("limit", 512*1024)):
-            with t.open("rb") as fh:
-                fh.seek(start + len(chunk))
-                chunk = chunk + fh.readline(4 * 1024 * 1024)
-        else:
-            chunk = b""
-        return {"exists": True, "size": sz, "offset": start + len(chunk), "b64": base64.b64encode(chunk).decode("ascii")}
-    if op == "read_tail":
-        t = Path(p["path"])
-        if not t.is_file():
-            return {"exists": False, "size": 0, "start_offset": 0, "end_offset": 0, "has_older": False, "b64": ""}
-        sz = t.stat().st_size
-        if sz == 0:
-            return {"exists": True, "size": 0, "start_offset": 0, "end_offset": 0, "has_older": False, "b64": ""}
-        before_off = int(p.get("before_offset", -1))
-        max_b = max(16 * 1024, int(p.get("max_bytes", 512 * 1024)))
-        end = sz if before_off < 0 or before_off > sz else before_off
-        if end == 0:
-            return {"exists": True, "size": sz, "start_offset": 0, "end_offset": 0, "has_older": False, "b64": ""}
-        read_start = max(0, end - max_b)
-        with t.open("rb") as fh:
-            fh.seek(read_start)
-            raw = fh.read(end - read_start)
-        if before_off < 0:
-            last_nl = raw.rfind(b"\n")
-            if last_nl >= 0:
-                end = read_start + last_nl + 1
-                raw = raw[: last_nl + 1]
+    if op in ("read_slice", "read_tail"):
+        try:
+            if op == "read_slice":
+                page = read_records(p["path"], int(p["limit"]), offset=int(p["offset"]))
             else:
-                return {"exists": True, "size": sz, "start_offset": end, "end_offset": end, "has_older": read_start > 0, "b64": ""}
-        start = read_start
-        if start > 0:
-            first_nl = raw.find(b"\n")
-            if first_nl >= 0:
-                start = read_start + first_nl + 1
-                raw = raw[first_nl + 1 :]
-            else:
-                return {"exists": True, "size": sz, "start_offset": end, "end_offset": end, "has_older": True, "b64": ""}
-        return {
-            "exists": True,
-            "size": sz,
-            "start_offset": start,
-            "end_offset": end,
-            "has_older": start > 0,
-            "b64": base64.b64encode(raw).decode("ascii"),
-        }
+                page = read_records(p["path"], int(p["max_bytes"]), before=int(p["before_offset"]))
+        except OverflowError as exc:
+            raise RuntimeError(f"too_large:{exc}") from exc
+        page["b64"] = base64.b64encode(page.pop("data")).decode("ascii")
+        return page
     if op == "list_dirs":
         r = Path(p.get("path") or "~").expanduser().resolve()
         if not r.is_dir():
@@ -1109,31 +1064,7 @@ def handle(req):
                     entries.append({"name": c.name, "path": str(c)})
             except OSError:
                 continue
-        is_git, branch = False, ""
-        cur_p = r
-        for _ in range(12):
-            gd = cur_p / ".git"
-            if gd.exists():
-                is_git = True
-                try:
-                    head_p = gd / "HEAD" if gd.is_dir() else None
-                    if head_p is None and gd.is_file():
-                        gd_txt = gd.read_text(encoding="utf-8", errors="replace").strip()
-                        if gd_txt.startswith("gitdir:"):
-                            gdir = Path(gd_txt[7:].strip())
-                            if not gdir.is_absolute():
-                                gdir = (cur_p / gdir).resolve()
-                            head_p = gdir / "HEAD"
-                    if head_p and head_p.is_file():
-                        htxt = head_p.read_text(encoding="utf-8", errors="replace").strip()
-                        branch = htxt[16:].strip() if htxt.startswith("ref: refs/heads/") else htxt[:12]
-                except OSError:
-                    pass
-                break
-            if cur_p.parent == cur_p:
-                break
-            cur_p = cur_p.parent
-        return {"path": str(r), "home": str(Path.home()), "is_git_repo": is_git, "git_branch": branch, "entries": entries}
+        return {"path": str(r), "home": str(Path.home()), "entries": entries}
     if op == "mkdir":
         raw_name = str(p.get("name") or "").strip()
         name = Path(raw_name).name
@@ -1768,12 +1699,8 @@ def respond(req):
 start_sub_thread()
 start_mcp_socket_server()
 emit({"kind": "hello", "home": str(Path.home()), "mcp_socket": str(_mcp_sock_path())})
-_ASYNC_OPS = {
-    "model_catalog", "list_files", "browse_workspace", "read_workspace_file",
-    "read_workspace_binary", "git_status", "git_diff", "sync_agent_assets",
-    "session_metas", "locate_transcript", "read_slice", "read_tail", "read_agy_full", "file_stat",
-}
-_ASYNC_SEM = threading.BoundedSemaphore(24)
+_ASYNC_OPS = {"model_catalog", "task_inputs", "list_files", "browse_workspace", "read_workspace_file", "read_workspace_binary", "git_status", "git_diff", "sync_agent_assets"}
+_ASYNC_SEM = threading.BoundedSemaphore(16)
 
 def _run_async_req(req):
     try:
@@ -1781,7 +1708,7 @@ def _run_async_req(req):
     finally:
         _ASYNC_SEM.release()
 
-with ThreadPoolExecutor(max_workers=6) as worker_pool:
+with ThreadPoolExecutor(max_workers=4) as worker_pool:
     for raw in sys.stdin:
         if not raw.strip():
             continue
@@ -1810,10 +1737,6 @@ MAX_STREAM_CHUNK = 512 * 1024
 
 class RemoteHerdrClient:
     """经 SSH 或 Host-Bridge stdio NDJSON 轻桥管理 Herdr 节点，接口与 LocalHerdrClient 保持对称。"""
-
-    _cb_failures: int = 0
-    _cb_open_until: float = 0.0
-    _cb_last_err: str = ""
 
     def __init__(
         self,
@@ -1844,38 +1767,6 @@ class RemoteHerdrClient:
         self._subscription_ready = False
         self.remote_home: str = ""
         self.remote_mcp_socket: str = ""
-        self._cb_failures: int = 0
-        self._cb_open_until: float = 0.0
-        self._cb_last_err: str = ""
-
-    def is_circuit_open(self) -> bool:
-        return self.machine.transport == "ssh" and time.monotonic() < self._cb_open_until
-
-    def circuit_remaining(self) -> float:
-        return max(0.0, self._cb_open_until - time.monotonic())
-
-    def reset_circuit(self) -> None:
-        self._cb_failures = 0
-        self._cb_open_until = 0.0
-        self._cb_last_err = ""
-
-    def _record_ssh_failure(self, message: str) -> None:
-        if self.machine.transport != "ssh":
-            return
-        self._cb_failures += 1
-        delay = min(60.0, 15.0 * (2 ** min(self._cb_failures - 1, 2)))
-        self._cb_open_until = time.monotonic() + delay
-        self._cb_last_err = message
-
-    def _record_ssh_success(self) -> None:
-        if self._cb_failures or self._cb_open_until:
-            self.reset_circuit()
-
-    def _circuit_error(self) -> HerdrUnavailableError:
-        wait_s = int(self.circuit_remaining()) + 1
-        return HerdrUnavailableError(
-            f"SSH 离线冷却中（{wait_s}s 后自动重试，可点刷新立即重连）：{self._cb_last_err}"
-        )
 
     def _owner_key(self) -> str:
         return f"herdr:{self.machine.id}"
@@ -1895,7 +1786,6 @@ class RemoteHerdrClient:
             return
         kind = msg.get("kind")
         if kind == "hello":
-            self._record_ssh_success()
             self.remote_home = str(msg.get("home") or "")
             self.remote_mcp_socket = str(msg.get("mcp_socket") or "")
         elif kind == "reverse_req":
@@ -1920,7 +1810,6 @@ class RemoteHerdrClient:
                     else:
                         fut.set_exception(HerdrError(code, message))
                 else:
-                    self._record_ssh_success()
                     fut.set_result(dict(msg.get("result") or {}))
         elif kind == "sub_error":
             self._subscription_ready = False
@@ -1937,7 +1826,6 @@ class RemoteHerdrClient:
         self._subscription_ready = False
         self._conn_gen += 1
         err = self._disconnect_error()
-        self._record_ssh_failure(str(err))
         for fut in list(self._pending.values()):
             if not fut.done():
                 fut.set_exception(err)
@@ -1969,11 +1857,8 @@ class RemoteHerdrClient:
             logger.debug("Reverse reply failed", exc_info=True)
 
     def _build_argv(self) -> tuple[str, ...]:
-        if self.machine.transport == "windows_host":
-            if self._host_streams is None:
-                raise HerdrUnavailableError("Windows 宿主需启用受管宿主进程流")
-            return ("python3", "-u", "-c", WINDOWS_BRIDGE_SCRIPT, self.machine.herdr_bin, self.machine.session)
-        script_b64 = base64.b64encode(REMOTE_BRIDGE_SCRIPT.encode("utf-8")).decode("ascii")
+        # Linux 4 KiB 页下单个参数上限为 128 KiB，SSH 会把整个远端命令放进一个参数。
+        script_b64 = base64.b64encode(zlib.compress(REMOTE_BRIDGE_SCRIPT.encode("utf-8"))).decode("ascii")
         cfg_b64 = base64.b64encode(
             json.dumps(
                 {
@@ -1987,35 +1872,28 @@ class RemoteHerdrClient:
                 }
             ).encode("utf-8")
         ).decode("ascii")
+        command = (
+            "python3", "-u", "-c",
+            "import base64,sys,zlib; exec(zlib.decompress(base64.b64decode(sys.argv[1])))",
+            script_b64, cfg_b64,
+        )
         if self._local_on_host:
-            return (
-                "python3",
-                "-u",
-                "-c",
-                "import base64,sys; exec(base64.b64decode(sys.argv[1]))",
-                script_b64,
-                cfg_b64,
-            )
+            return command
         if not self.machine.ssh_target:
             raise HerdrUnavailableError(f"机器 {self.machine.id} 未配置 ssh_target")
-        remote_cmd = (
-            "python3 -u -c "
-            "'import base64,sys; exec(base64.b64decode(sys.argv[1]))' "
-            f"{script_b64} {cfg_b64}"
-        )
         return (
             "ssh",
             "-o",
             "BatchMode=yes",
             "-o",
-            "ConnectTimeout=5",
+            "ConnectTimeout=8",
             "-o",
-            "ServerAliveInterval=10",
+            "ServerAliveInterval=15",
             "-o",
-            "ServerAliveCountMax=2",
+            "ServerAliveCountMax=3",
             "--",
             self.machine.ssh_target,
-            remote_cmd,
+            shlex.join(command),
         )
 
     async def _drain_stderr(self, proc: asyncio.subprocess.Process) -> None:
@@ -2041,11 +1919,7 @@ class RemoteHerdrClient:
             logger.debug("Herdr stderr stream closed", exc_info=True)
 
     async def _ensure_bridge(self) -> None:
-        if self.is_circuit_open():
-            raise self._circuit_error()
         async with self._lock:
-            if self.is_circuit_open():
-                raise self._circuit_error()
             if self._host_streams is not None:
                 if self._stream_id is not None and not self._disconnected.is_set():
                     return
@@ -2161,11 +2035,6 @@ class RemoteHerdrClient:
             await asyncio.wait_for(proc.stdin.drain(), timeout=min(5.0, timeout))
 
     async def _request(self, op: str, params: dict[str, Any], timeout: float = 15.0) -> dict[str, Any]:
-        return await self._request_once(op, params, timeout)
-
-    async def _request_once(self, op: str, params: dict[str, Any], timeout: float) -> dict[str, Any]:
-        if self.is_circuit_open():
-            raise self._circuit_error()
         await self._ensure_bridge()
         rid = secrets.token_hex(6)
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
@@ -2175,11 +2044,7 @@ class RemoteHerdrClient:
             await self._write_payload(payload, timeout)
             return await asyncio.wait_for(fut, timeout=timeout)
         except TimeoutError as exc:
-            self._record_ssh_failure(f"远端操作超时: {op}")
             raise HerdrTimeoutError(f"远端操作超时: {op}") from exc
-        except HerdrUnavailableError as exc:
-            self._record_ssh_failure(str(exc))
-            raise
         finally:
             self._pending.pop(rid, None)
 
@@ -2201,22 +2066,6 @@ class RemoteHerdrClient:
 
     async def subscribe(self, on_event: EventCallback, stop: asyncio.Event) -> None:
         await self._ensure_bridge()
-        if self.machine.transport == "windows_host":
-            try:
-                await self._request(
-                    "start_sub",
-                    {
-                        "event_kinds": list(EVENT_KINDS),
-                        "pane_event_kinds": list(PANE_EVENT_KINDS),
-                        "pane_topology_events": sorted(
-                            PANE_TOPOLOGY_EVENTS | {k.replace(".", "_") for k in PANE_TOPOLOGY_EVENTS}
-                        ),
-                    },
-                    timeout=5.0,
-                )
-            except HerdrError as exc:
-                if exc.code != "not_supported":
-                    logger.debug("Windows event subscription unavailable: %s", exc)
         disconnected = self._disconnected
         self._callbacks.add(on_event)
         stop_task = asyncio.create_task(stop.wait())
@@ -2254,9 +2103,7 @@ class RemoteHerdrClient:
                 "value": value,
                 "cwd": cwd,
                 "pane_id": pane_id,
-                "terminal_title": (
-                    clean_terminal_title(terminal_title) if self.machine.transport == "windows_host" else terminal_title
-                ),
+                "terminal_title": terminal_title,
                 "since_ms": since_ms,
                 "excluded_ids": sorted(excluded_ids) if excluded_ids else [],
                 "has_cwd_rival": has_cwd_rival,
@@ -2264,6 +2111,9 @@ class RemoteHerdrClient:
         )
         path = res.get("path")
         return str(path) if isinstance(path, str) and path else None
+
+    async def foreground_profile(self, pane_id: str, agent: str) -> dict[str, str]:
+        return await self._request("foreground_profile", {"pane_id": pane_id, "agent": agent}, timeout=6.0)
 
     async def session_metas(self, items: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         if not items:
@@ -2283,16 +2133,12 @@ class RemoteHerdrClient:
             return {}
         return {int(k): v for k, v in raw_recs.items() if str(k).isdigit() and isinstance(v, dict)}
 
+    async def task_inputs(self, path: str, agent: str, end: int) -> bytes:
+        res = await self._request("task_inputs", {"path": path, "agent": agent, "end": end}, timeout=6.0)
+        return base64.b64decode(res["data"], validate=True)
+
     async def file_mtime(self, path: str) -> int | None:
         return (await self._request("file_stat", {"path": path}, timeout=3.0)).get("mtime_ms")
-
-    async def file_stat_sig(self, path: str) -> tuple[int, int] | None:
-        res = await self._request("file_stat", {"path": path}, timeout=3.0)
-        size = res.get("size")
-        mtime_ns = res.get("mtime_ns")
-        if isinstance(size, int) and isinstance(mtime_ns, int):
-            return (size, mtime_ns)
-        return None
 
     async def read_file_slice(self, path: str, offset: int = 0, limit: int = 512 * 1024) -> dict[str, Any]:
         res = await self._request("read_slice", {"path": path, "offset": offset, "limit": limit})

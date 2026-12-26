@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { useSpaceFactories } from "./factories";
 import type { ChatModelRuntime } from "@akashic/models-ui-v1";
 import type {
+  CodexSpeed,
   FleetSnapshot,
   HarnessDescriptor,
   HerdrMachineMeta,
@@ -17,91 +18,17 @@ export interface NewSessionSelection {
   workspaceId: string;
   cwd: string;
   worktreeBranch: string;
-  createWorktree?: boolean;
   agentKind: string;
   model: string;
   effort: string;
+  speed: CodexSpeed | "";
   permission: string;
 }
 
-export const EFFORT_LABELS_ZH: Record<string, string> = {
-  none: "无",
-  minimal: "极低",
-  low: "低",
-  medium: "中",
-  high: "高",
-  xhigh: "极高",
-  max: "最高",
-  ultra: "极致",
-};
-
-export function effortsForRunner(runner: string, harness?: HarnessDescriptor): readonly string[] {
-  if (harness?.efforts?.length) return harness.efforts;
-  const key = runner.trim().toLowerCase();
-  if (key === "codex") return ["low", "medium", "high", "xhigh"];
-  if (key === "agy") return ["low", "medium", "high", "xhigh", "max"];
-  if (key === "claude") return ["low", "medium", "high", "max"];
-  return [];
-}
-
-/** 独立 1-click 思考强度胶囊（对齐 design.md §3.9：与模型选择解耦，仅显示中文档名，选中即关闭）。 */
-function EffortCapsulePill({
-  efforts,
-  value,
-  disabled = false,
-  onSelect,
-}: {
-  efforts: readonly string[];
-  value: string;
-  disabled?: boolean;
-  onSelect: (effort: string) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const btnRef = useRef<HTMLButtonElement>(null);
-  if (!efforts.length) return null;
-  const current = value && efforts.includes(value) ? value : "";
-  const label = current ? (EFFORT_LABELS_ZH[current] ?? current) : "强度";
-
-  return (
-    <>
-      <button
-        ref={btnRef}
-        type="button"
-        className={`herdr-composer-pill${open ? " is-open" : ""}`}
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        disabled={disabled}
-        title={current ? `推理强度：${label}` : "选择推理强度"}
-        onClick={() => setOpen((v) => !v)}
-      >
-        <span className="herdr-pill-text">{label}</span>
-      </button>
-      <AnchoredPopover open={open} anchorRef={btnRef} onClose={() => setOpen(false)} label="选择推理强度" width={148}>
-        <div className="herdr-pop-list" role="listbox" aria-label="推理强度">
-          {efforts.map((eff) => {
-            const active = eff === current;
-            const zh = EFFORT_LABELS_ZH[eff] ?? eff;
-            return (
-              <button
-                key={eff}
-                type="button"
-                role="option"
-                aria-selected={active}
-                className={`herdr-pop-row${active ? " is-selected" : ""}`}
-                onClick={() => {
-                  setOpen(false);
-                  onSelect(eff);
-                }}
-              >
-                <span className="herdr-pop-row-main">{zh}</span>
-                {active ? <CheckMark /> : null}
-              </button>
-            );
-          })}
-        </div>
-      </AnchoredPopover>
-    </>
-  );
+/** 模型、强度与加速能力都来自目标机器的目录。 */
+export function selectMachine(selection: NewSessionSelection, machineId: string): NewSessionSelection {
+  if (selection.machineId === machineId) return selection;
+  return { ...selection, machineId, model: "", effort: "", speed: "" };
 }
 
 const RUNNER_LABELS: Record<string, string> = {
@@ -228,9 +155,12 @@ export function toChatRuntimes(
   const sourceName = harness?.label || runnerDisplayName(key);
   const icon = HARNESS_ICON_URLS[key] ?? "";
   const list = catalog?.models ?? [];
-  const fallbackEfforts = effortsForRunner(key, harness);
   const runtimes: ChatModelRuntime[] = list.map((m) => {
-    const efforts = m.efforts?.length ? [...m.efforts] : [...fallbackEfforts];
+    const efforts = m.efforts?.length
+      ? [...m.efforts]
+      : key === "codex"
+        ? (harness?.efforts?.length ? [...harness.efforts] : ["low", "medium", "high", "xhigh"])
+        : [];
     return {
       id: m.id,
       model: m.label || m.id,
@@ -246,7 +176,7 @@ export function toChatRuntimes(
     };
   });
   if (fallbackModelId && !runtimes.some((r) => r.id.toLowerCase() === fallbackModelId.toLowerCase())) {
-    const efforts = [...fallbackEfforts];
+    const efforts = key === "codex" ? (harness?.efforts?.length ? [...harness.efforts] : ["low", "medium", "high", "xhigh"]) : [];
     runtimes.unshift({
       id: fallbackModelId,
       model: fallbackLabel || fallbackModelId,
@@ -526,7 +456,96 @@ function PermissionModePill({
   );
 }
 
-/** 新建会话工具行：[📁 机器 · 项目 ⌄]  [运行器 ⌄]  [共享 Akashic ModelCapsulePicker]  [审批模式 ⌄] */
+const SPEED_LABELS = { "": "跟随配置", default: "标准", fast: "Fast", ultrafast: "UltraFast" };
+
+function availableSpeeds(catalog: ModelCatalog | null, model: string) {
+  if (catalog?.state !== "ready" || !model) return [];
+  return catalog.models.find((item) => item.id === model)?.speeds ?? [];
+}
+
+/** 显式关闭加速与沿用 Codex 配置是两个不同的选项。 */
+function SpeedPicker({
+  catalog, model, value, onSelect, restart, disabled,
+}: {
+  catalog: ModelCatalog | null;
+  model: string;
+  value: CodexSpeed | "";
+  restart?: boolean;
+  disabled?: boolean;
+  onSelect(speed: CodexSpeed | ""): void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [confirm, setConfirm] = useState<CodexSpeed | null>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const speeds = availableSpeeds(catalog, model);
+  const options: (CodexSpeed | "")[] = restart ? ["default", ...speeds] : ["", "default", ...speeds];
+  const hint = !model ? "选择模型后查看加速档" : speeds.length ? "加速会额外消耗额度" : "当前模型未提供加速档";
+  const label = `Codex 速度：${SPEED_LABELS[value]}`;
+  const close = () => {
+    setConfirm(null);
+    setOpen(false);
+  };
+  const finish = (speed: CodexSpeed | "") => {
+    if (speed !== value) onSelect(speed);
+    close();
+    trigger.current?.focus({ preventScroll: true });
+  };
+  if (restart && options.length === 1 && value === "default") return null;
+  return (
+    <>
+      <button
+        ref={trigger}
+        type="button"
+        className={`herdr-composer-pill herdr-speed${open ? " is-open" : ""}`}
+        aria-label={label}
+        title={disabled ? `${label}，等待会话空闲后可切换` : label}
+        disabled={disabled}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        onClick={() => open ? close() : setOpen(true)}
+      >
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.75" aria-hidden="true">
+          <path d="M13.5 2 4 14h7l-1 8 10-13h-7z" />
+        </svg>
+        <span>{value ? SPEED_LABELS[value] : "速度"}</span>
+      </button>
+      <AnchoredPopover open={open} anchorRef={trigger} onClose={close} label="Codex 速度" width={256}>
+        <div className="herdr-pop-section-head herdr-pop-perm-head">
+          <span>Codex 速度</span>
+          <span className="herdr-pop-perm-hint">{confirm === "default" ? "仅当前会话" : hint}</span>
+        </div>
+        <div className="herdr-pop-list herdr-speeds">
+          {confirm ? (
+            <>
+              <p className="herdr-speed-note">从 {SPEED_LABELS[value]} 切换到 {SPEED_LABELS[confirm]} 需要重启当前 Codex 进程，并续接原对话。</p>
+              <div className="herdr-speed-actions">
+                <button type="button" className="herdr-pop-row" autoFocus onClick={() => finish(value)}>取消</button>
+                <button type="button" className="herdr-pop-row is-selected" onClick={() => finish(confirm)}>重启并续接</button>
+              </div>
+            </>
+          ) : options.map((speed) => (
+            <button
+              key={speed}
+              type="button"
+              className={`herdr-pop-row${speed === value ? " is-selected" : ""}`}
+              aria-pressed={speed === value}
+              autoFocus={speed === value}
+              onClick={() => {
+                if (restart && speed && speed !== value) setConfirm(speed);
+                else finish(speed);
+              }}
+            >
+              {SPEED_LABELS[speed]}
+              {speed === value ? <CheckMark /> : null}
+            </button>
+          ))}
+        </div>
+      </AnchoredPopover>
+    </>
+  );
+}
+
+/** 新建会话的项目、审批、运行器与模型选择。 */
 export function HerdrTools({
   fleet,
   catalog,
@@ -560,10 +579,10 @@ export function HerdrTools({
 
   const scopeText = useMemo(() => {
     const mLabel = machine?.label || "本机";
-    const pLabel = project?.label || (selection.cwd ? selection.cwd.split(/[\\/]/).filter(Boolean).at(-1) : "默认目录");
-    const wt = selection.worktreeBranch.trim() || (selection.createWorktree ? "新 Worktree" : "");
+    const pLabel = project?.label || (selection.cwd ? selection.cwd.split("/").filter(Boolean).at(-1) : "默认目录");
+    const wt = selection.worktreeBranch.trim();
     return wt ? `${mLabel} · ${pLabel} (${wt})` : `${mLabel} · ${pLabel}`;
-  }, [machine, project, selection.cwd, selection.worktreeBranch, selection.createWorktree]);
+  }, [machine, project, selection.cwd, selection.worktreeBranch]);
 
   const runtimes = useMemo(
     () => toChatRuntimes(selection.agentKind, catalog, harness),
@@ -617,12 +636,10 @@ export function HerdrTools({
                   onClick={() => {
                     const firstProj = m.projects[0];
                     change({
-                      ...selection,
-                      machineId: m.id,
+                      ...selectMachine(selection, m.id),
                       workspaceId: firstProj?.workspace_id ?? "",
                       cwd: firstProj?.cwd ?? "",
                       worktreeBranch: "",
-                      createWorktree: false,
                     });
                   }}
                 >
@@ -661,7 +678,8 @@ export function HerdrTools({
                   aria-selected={active}
                   className={`herdr-pop-row${active ? " is-selected" : ""}`}
                   onClick={() => {
-                    change({ ...selection, workspaceId: p.workspace_id, cwd: p.cwd, worktreeBranch: "", createWorktree: false });
+                    change({ ...selection, workspaceId: p.workspace_id, cwd: p.cwd, worktreeBranch: "" });
+                    setScopeOpen(false);
                   }}
                 >
                   <span className="herdr-pop-row-copy">
@@ -681,7 +699,7 @@ export function HerdrTools({
               aria-selected={!selection.workspaceId}
               className={`herdr-pop-row${!selection.workspaceId ? " is-selected" : ""}`}
               onClick={() => {
-                change({ ...selection, workspaceId: "", cwd: "", worktreeBranch: "", createWorktree: false });
+                change({ ...selection, workspaceId: "", cwd: "", worktreeBranch: "" });
                 setScopeOpen(false);
               }}
             >
@@ -698,29 +716,9 @@ export function HerdrTools({
               <input
                 type="text"
                 value={selection.worktreeBranch}
-                placeholder="留空用原目录；填分支名或勾选下方自动创建"
-                onKeyDown={(ev) => {
-                  if (ev.key === "Enter") {
-                    ev.preventDefault();
-                    setScopeOpen(false);
-                  }
-                }}
+                placeholder="留空直接使用原目录"
                 onChange={(ev) => change({ ...selection, worktreeBranch: ev.target.value })}
               />
-            </label>
-            <label className="herdr-wt-toggle">
-              <input
-                type="checkbox"
-                checked={Boolean(selection.createWorktree || selection.worktreeBranch.trim())}
-                onChange={(ev) =>
-                  change({
-                    ...selection,
-                    createWorktree: ev.target.checked,
-                    worktreeBranch: ev.target.checked ? selection.worktreeBranch : "",
-                  })
-                }
-              />
-              <span>新建隔离 Worktree（留空自动命名）</span>
             </label>
           </div>
         ) : null}
@@ -746,6 +744,7 @@ export function HerdrTools({
           className={`herdr-composer-pill herdr-runner-pill${runnerOpen ? " is-open" : ""}`}
           aria-haspopup="listbox"
           aria-expanded={runnerOpen}
+          aria-label={`切换运行器，当前 ${harness?.label || runnerDisplayName(selection.agentKind)}`}
           title="切换运行器"
           onClick={() => {
             setScopeOpen(false);
@@ -773,7 +772,7 @@ export function HerdrTools({
                     const nextPermission = remembered
                       ? resolvePermissionForRunner(h.id, remembered, h)
                       : h.default_permission || permissionOptionsForRunner(h.id, h)[0]?.id || "default";
-                    change({ ...selection, agentKind: h.id, model: "", effort: "", permission: nextPermission });
+                    change({ ...selection, agentKind: h.id, model: "", effort: "", speed: "", permission: nextPermission });
                     setRunnerOpen(false);
                   }}
                 >
@@ -802,21 +801,25 @@ export function HerdrTools({
               detail: `不传 --model，由 ${harness?.label || runnerDisplayName(selection.agentKind)} 自行决定`,
             }}
             footerAction={{ label: "刷新可用模型目录", onClick: refresh }}
-            onChange={(runtimeId, effort) => change({ ...selection, model: runtimeId, effort })}
+            onChange={(model, effort) => {
+              const supported = availableSpeeds(catalog, model);
+              const speed = selection.speed;
+              change({ ...selection, model, effort, speed: !speed || speed === "default" || supported.includes(speed) ? speed : "" });
+            }}
           />
         ) : (
           <span className="herdr-composer-pill is-static" title={catalogProblem(catalog)}>
             <span className="herdr-pill-text">{catalog ? (catalog.state === "unsupported" ? "默认模型" : "模型未就绪") : "读取模型…"}</span>
           </span>
         )}
-        <EffortCapsulePill
-          efforts={
-            runtimes.find((r) => r.id === selection.model)?.supportedReasoningEfforts ??
-            effortsForRunner(selection.agentKind, harness)
-          }
-          value={selection.effort}
-          onSelect={(nextEffort) => change({ ...selection, effort: nextEffort })}
-        />
+        {selection.agentKind === "codex" && (
+          <SpeedPicker
+            catalog={catalog}
+            model={selection.model}
+            value={selection.speed}
+            onSelect={(speed) => change({ ...selection, speed })}
+          />
+        )}
       </div>
     </div>
   );
@@ -829,6 +832,7 @@ export function HerdrPaneModel({
   runner,
   model,
   effort,
+  speed,
   settings,
   permission,
   pendingModel,
@@ -836,16 +840,19 @@ export function HerdrPaneModel({
   running,
   online,
   switching,
-  switchingPermission,
   refresh,
   apply,
+  canRestart,
+  changeSpeed,
   onChangePermission,
+  onCompact,
 }: {
   catalog: ModelCatalog | null;
   harness?: HarnessDescriptor;
   runner: string;
   model: string;
   effort: string;
+  speed?: CodexSpeed;
   settings?: SessionSettings;
   permission?: string;
   pendingModel?: PendingModelSwitch | null;
@@ -853,10 +860,12 @@ export function HerdrPaneModel({
   running: boolean;
   online: boolean;
   switching: boolean;
-  switchingPermission?: boolean;
   refresh(): void;
   apply(model: string, effort: string): Promise<void>;
+  canRestart: boolean;
+  changeSpeed?: (speed: CodexSpeed) => Promise<void>;
   onChangePermission?: (mode: string) => Promise<void>;
+  onCompact?: () => Promise<void>;
 }) {
   const { ModelCapsulePicker } = useSpaceFactories();
   const normalizedRunner = runner.trim().toLowerCase();
@@ -864,6 +873,7 @@ export function HerdrPaneModel({
 
   const activeModelId = pendingModel?.model || model || settings?.model || "";
   const activeEffort = pendingModel?.effort || effort || settings?.effort || "";
+  const speedDisabled = !canRestart || !online || running || switching || Boolean(pendingModel || pendingPermission);
 
   const runtimes = useMemo(
     () => toChatRuntimes(normalizedRunner, catalog, harness, activeModelId, settings?.model_label),
@@ -889,10 +899,6 @@ export function HerdrPaneModel({
       ? "运行中切换将在本轮回复结束后自动生效"
       : undefined;
 
-  const availableEfforts = matchedRuntime?.supportedReasoningEfforts?.length
-    ? matchedRuntime.supportedReasoningEfforts
-    : effortsForRunner(normalizedRunner, harness);
-
   if (!canSwitch || !runtimes.length) {
     return (
       <div className="herdr-composer-tools">
@@ -904,7 +910,7 @@ export function HerdrPaneModel({
               value={permission || settings?.permission}
               pendingValue={pendingPermission}
               running={running}
-              disabled={!online || switchingPermission}
+              disabled={!online || switching}
               onSelect={(mode) => void onChangePermission(mode)}
             />
           ) : null}
@@ -914,14 +920,6 @@ export function HerdrPaneModel({
             <HarnessGlyph agent={normalizedRunner} className="herdr-pill-glyph" />
             <span className="herdr-pill-text">{settings?.model_label || runnerDisplayName(normalizedRunner)}</span>
           </span>
-          {canSwitch && availableEfforts.length > 0 ? (
-            <EffortCapsulePill
-              efforts={availableEfforts}
-              value={activeEffort}
-              disabled={switching || !online}
-              onSelect={(nextEffort) => void apply(activeModelId, nextEffort)}
-            />
-          ) : null}
         </div>
       </div>
     );
@@ -937,7 +935,7 @@ export function HerdrPaneModel({
             value={permission || settings?.permission}
             pendingValue={pendingPermission}
             running={running}
-            disabled={!online || switchingPermission}
+            disabled={!online || switching}
             onSelect={(mode) => void onChangePermission(mode)}
           />
         ) : null}
@@ -953,18 +951,27 @@ export function HerdrPaneModel({
           follow={null}
           triggerPrefix={<HarnessGlyph agent={normalizedRunner} className="herdr-pill-glyph" />}
           statusHint={statusHint}
-          footerAction={{ label: "刷新可用模型", onClick: refresh }}
+          footerAction={
+            onCompact
+              ? { label: "压缩上下文 (/compact)", hint: running ? "需等待空闲" : "释放窗口", onClick: () => void onCompact(), disabled: running || !online }
+              : { label: "刷新可用模型", onClick: refresh }
+          }
           onChange={(nextModel, nextEffort) => {
             const targetId = nextModel || matchedRuntime?.id || runtimes[0].id;
             void apply(targetId, nextEffort);
           }}
         />
-        <EffortCapsulePill
-          efforts={availableEfforts}
-          value={activeEffort}
-          disabled={switching || !online}
-          onSelect={(nextEffort) => void apply(activeModelId || matchedRuntime?.id || "", nextEffort)}
-        />
+        {normalizedRunner === "codex" && speed && changeSpeed && (
+          <SpeedPicker
+            key={`${activeModelId}/${speed}/${speedDisabled}`}
+            catalog={catalog}
+            model={activeModelId}
+            value={speed}
+            restart
+            disabled={speedDisabled}
+            onSelect={(next) => { if (next) void changeSpeed(next); }}
+          />
+        )}
       </div>
     </div>
   );

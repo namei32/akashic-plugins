@@ -1,6 +1,8 @@
 """Herdr Socket Protocol v19 常量、错误类型与多机快照标准化。"""
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 from dataclasses import dataclass
@@ -8,6 +10,16 @@ from pathlib import Path
 from typing import Any
 
 MAX_LINE_BYTES = 32 * 1024 * 1024
+PANE_MENTION = re.compile(r"(?<![a-zA-Z0-9_@])@herdr:[a-z0-9_-]+:[a-z0-9_-]+-[a-f0-9]{12}(?![a-zA-Z0-9_-])")
+
+
+def pane_mention(pane: dict[str, Any]) -> str:
+    """提及绑定当前终端和 Agent。改标题不改变收件人，复用窗格号不能接收旧提及。"""
+    if pane.get("exited") or not pane.get("terminal_id") or not pane.get("agent_name") or not pane.get("agent"):
+        return ""
+    identity = json.dumps([pane["pane_id"], pane["terminal_id"], pane["agent_name"]])
+    suffix = hashlib.sha256(identity.encode()).hexdigest()[:12]
+    return f"@herdr:{pane['machine_id']}:{pane['agent']}-{suffix}"
 
 
 def is_valid_image_bytes(data: bytes) -> bool:
@@ -199,7 +211,7 @@ class MachineConfig:
 
     id: str
     label: str
-    transport: str = "local"  # "local" | "ssh" | "windows_host"
+    transport: str = "local"  # "local" | "ssh"
     ssh_target: str = ""
     session: str = "default"
     socket_path: str = ""
@@ -272,7 +284,6 @@ def normalize_snapshot(machine: MachineConfig, raw: dict[str, Any]) -> dict[str,
                 pane_id = str(pane.get("pane_id") or "")
                 record = by_pane.get(pane_id, {})
                 seq = record.get("state_change_seq")
-                comp_seq = record.get("completion_seq")
                 agent = str(pane.get("agent") or record.get("agent") or pane.get("display_agent") or "")
                 agent_name = str(record.get("name") or "")
                 agent_session = pane.get("agent_session")
@@ -300,7 +311,6 @@ def normalize_snapshot(machine: MachineConfig, raw: dict[str, Any]) -> dict[str,
                     "agent_name": agent_name,
                     "agent_status": str(record.get("agent_status") or pane.get("agent_status") or "unknown"),
                     "state_change_seq": seq if isinstance(seq, int) and not isinstance(seq, bool) else None,
-                    "completion_seq": comp_seq if isinstance(comp_seq, int) and not isinstance(comp_seq, bool) else None,
                     "terminal_id": str(record.get("terminal_id") or pane.get("terminal_id") or ""),
                     "launch_pending": bool(record.get("launch_pending")),
                     "agent_session": agent_session,

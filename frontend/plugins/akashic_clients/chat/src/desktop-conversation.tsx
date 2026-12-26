@@ -1,3 +1,4 @@
+import { watchRowSpacing } from "./history-paging";
 import { focusMessagePart } from "./message-actions";
 import { HistoryRow, showHistoryMessage, useHistoryRows } from "./history-row";
 import { registerFindNavigation } from "./thread-find";
@@ -357,21 +358,23 @@ interface TimelineProps {
 /** 贴底状态随滚动变化。消息列表只依赖稳定的滚动容器和停止跟随动作。 */
 export function DesktopTimelineMessages(props: TimelineProps) {
   const { stopScroll, scrollRef } = useStickToBottomContext();
+  // Standalone surfaces have no HistoryBoundary to track row spacing.
+  useEffect(() => {
+    if (!props.standalone) return;
+    const content = scrollRef.current?.querySelector(".conversation-content");
+    return content ? watchRowSpacing(content).disconnect : undefined;
+  }, [props.standalone, scrollRef]);
   return <TimelineRows {...props} stopScroll={stopScroll} scrollRef={scrollRef} />;
 }
 
 /** 展示完整日志，引用只定位原消息，不给工具结果补造助手身份。 */
 const TimelineRows = React.memo(function TimelineRows({
-  messages, hasMore, findMessageId, activities, replySynced, refresh = 0, actionsEnabled, messageElementsRef, copiedMessageId,
+  messages, findMessageId, activities, replySynced, refresh = 0, actionsEnabled, messageElementsRef, copiedMessageId,
   onReply, onEditInput, onRetry, onAbandon, onCopied, onError, standalone = false, renderAttachment, stopScroll, scrollRef,
 }: TimelineProps & Pick<StickToBottomContext, "stopScroll" | "scrollRef">) {
   const byId = useMemo(() => new Map(messages.map((message) => [message.id, message])), [messages]);
   const lookupMessage = useCallback((id: string) => byId.get(id), [byId]);
-  const swipeReply = useCallback((id: string) => {
-    const message = byId.get(id);
-    if (message && actionsEnabled && (message.body.kind === "input" || message.body.kind === "output")) onReply(timelineReply(message));
-  }, [byId, onReply, actionsEnabled]);
-  useNarrowMessageGestures(scrollRef, swipeReply);
+  useNarrowMessageGestures(scrollRef);
   useMessageContextMenu(scrollRef, !standalone);
   const toolResults = useMemo(() => timelineToolResults(messages), [messages]);
   const groups = useMemo(() => timelineReplyGroups(messages, activities, replySynced), [messages, activities, replySynced]);
@@ -443,18 +446,19 @@ const TimelineRows = React.memo(function TimelineRows({
     registerFindNavigation(onNavigate);
     return () => registerFindNavigation(null);
   }, [onNavigate, standalone]);
-  // 短对话可以全部挂载。补到第一页时保留已读行的布局隔离，避免整屏重新排版。
+  // 补到第一页也保留分帧挂载和布局隔离，排版时由 HistoryPin 保持阅读位置。
   const watch = useHistoryRows();
-  const mountAll = standalone || (!hasMore && visibleMessages.length <= EAGER_MESSAGES);
   const settledFrom = visibleMessages.length - (standalone ? EAGER_MESSAGES : LIVE_TAIL_MESSAGES);
   const findIndex = findMessageId ? anchorIndexes.get(findMessageId) : undefined;
   return <>{visibleMessages.map((message, index) => {
     const partOnly = isPartOnlyMessage(message);
     // 给查找命中的上下文先排好版，避免居中后占位高度改变，命中跑出屏幕。
-    const isolated = index < settledFrom && (findIndex === undefined || Math.abs(index - findIndex) > FIND_CONTEXT_MESSAGES);
+    const nearFind = findIndex !== undefined && Math.abs(index - findIndex) <= FIND_CONTEXT_MESSAGES;
+    const isolated = index < settledFrom && !nearFind;
+    const eager = standalone || !isolated;
     return <React.Fragment key={message.id}>
       {dayBreaks.has(message.id) ? <DaySeparator label={dayBreaks.get(message.id)!} /> : null}
-      <HistoryRow watch={watch} message={message} partOnly={partOnly} isolated={isolated} eager={mountAll || !isolated}
+      <HistoryRow watch={watch} message={message} partOnly={partOnly} isolated={isolated} eager={eager}
         copied={copiedMessageId === message.id} messageElementsRef={messageElementsRef}>
         {() => <>
           <TimelineMessageView message={message} turnStartedAt={turnStarts.get(message.id)} hideBody={groups.hiddenBodies.has(message.id) || groups.moved.has(message.id)} processMessages={groups.completed.get(message.id)} turnOpen={groups.unsettled.has(message.id)}
@@ -489,7 +493,6 @@ const TimelineRows = React.memo(function TimelineRows({
 }, (previous, next) => {
   // 草稿正文只更新活动行；身份/活动阶段变化才让稳定输入槽位重新读取事实。
   return previous.messages === next.messages
-    && previous.hasMore === next.hasMore
     && previous.findMessageId === next.findMessageId
     && previous.stopScroll === next.stopScroll
     && previous.scrollRef === next.scrollRef
@@ -571,29 +574,26 @@ function FailureRetry({ inputId, earlier = [], disabled, onRetry }: {
   </>;
 }
 
-type TouchGesture = { x: number; y: number; anchor: HTMLElement | null; fromEdge: boolean; axis: "x" | "y" | null; dx: number };
+type TouchGesture = { x: number; y: number; axis: "x" | "y" | null; dx: number };
 
-// 窄屏触控：点消息显示它的时间与操作；在消息上左滑引用；离开屏幕边缘右滑打开会话抽屉。
-function useNarrowMessageGestures(scrollRef: React.RefObject<HTMLElement | null>, onSwipeReply: (id: string) => void) {
-  const replyRef = useRef(onSwipeReply);
-  useEffect(() => { replyRef.current = onSwipeReply; }, [onSwipeReply]);
-
+// 窄屏触控：点消息显示它的时间与操作；离开屏幕边缘右滑打开会话抽屉。
+function useNarrowMessageGestures(scrollRef: React.RefObject<HTMLElement | null>) {
   // 必要 effect：在滚动区上委托触摸与点击（DOM 手势只能在原生事件里读取几何）
   useEffect(() => {
     const scroller = scrollRef.current;
     if (!scroller) return;
     let gesture: TouchGesture | null = null;
-    // 1. 代码块和表格保留自己的横向滚动，不参与手势。
+    // 1. 代码块、表格与屏幕边缘保留各自手势，不触发抽屉右滑。
     const onStart = (event: TouchEvent) => {
       const target = event.target instanceof Element ? event.target : null;
       gesture = null;
-      // 选择模式里点按与把手归选择层，左滑引用、右滑开抽屉都停用。
+      // 选择模式里点按与把手归选择层，右滑开抽屉停用。
       if (!chatLayout().narrow || event.touches.length !== 1 || !target || target.closest("pre, table, .reading-table, input, textarea, [data-message-selecting]")) return;
       const touch = event.touches[0];
-      gesture = { x: touch.clientX, y: touch.clientY, anchor: target.closest<HTMLElement>(".web-message-anchor"),
-        fromEdge: touch.clientX < 24, axis: null, dx: 0 };
+      if (touch.clientX < 24) return;
+      gesture = { x: touch.clientX, y: touch.clientY, axis: null, dx: 0 };
     };
-    // 2. 先判定方向；横向时消息跟手左移，给出引用反馈。
+    // 2. 先判定方向，记录横向滑动距离。
     const onMove = (event: TouchEvent) => {
       if (!gesture) return;
       const dx = event.touches[0].clientX - gesture.x;
@@ -601,23 +601,13 @@ function useNarrowMessageGestures(scrollRef: React.RefObject<HTMLElement | null>
       if (!gesture.axis && Math.hypot(dx, dy) > 10) gesture.axis = Math.abs(dx) > Math.abs(dy) * 1.5 ? "x" : "y";
       if (gesture.axis !== "x") return;
       gesture.dx = dx;
-      if (gesture.anchor && dx < 0) {
-        gesture.anchor.style.transition = "none";
-        gesture.anchor.style.translate = `${Math.max(dx, -64)}px 0`;
-      }
     };
-    // 3. 松手时按距离决定引用或打开抽屉，消息回弹到原位。
+    // 3. 松手时向右滑过阈值打开抽屉。
     const onEnd = () => {
       if (!gesture) return;
-      const { anchor, axis, dx, fromEdge } = gesture;
+      const { axis, dx } = gesture;
       gesture = null;
-      if (axis !== "x") return;
-      if (anchor) {
-        anchor.style.transition = "";
-        anchor.style.translate = "";
-      }
-      if (dx < -56 && anchor?.dataset.messageId) replyRef.current(anchor.dataset.messageId);
-      else if (dx > 72 && !fromEdge) scroller.closest(".chat-main")?.querySelector<HTMLButtonElement>(".compact-navigation-trigger")?.click();
+      if (axis === "x" && dx > 72) scroller.closest(".chat-main")?.querySelector<HTMLButtonElement>(".compact-navigation-trigger")?.click();
     };
     // 4. 点在正文上切换该条的时间与操作；可交互元素和选中文字不受影响。
     const onClick = (event: MouseEvent) => {
