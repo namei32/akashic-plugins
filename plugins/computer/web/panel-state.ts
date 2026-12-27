@@ -113,8 +113,8 @@ function withoutScreen(f: PanelFacts): PanelView | null {
     { icon: "alert", text: "唤醒时出错了。可以重试；如果反复失败，请把详情发给维护者。",
       actions: [{ id: "wake", label: "重试", emphasis: "primary" }, { id: "copy-error", label: "复制详情", emphasis: "plain" }],
       details: f.runtimeError });
-  if (f.runtime === "sleeping") return blank("idle", "浏览器在休息", "空闲 10 分钟后自动休息，登录过的网站都会保留",
-    { icon: "moon", text: "空闲 10 分钟后自动休息。你登录过的网站都还在，需要时随时唤醒。",
+  if (f.runtime === "sleeping") return blank("idle", "浏览器尚未启动", "唤醒后使用原来的个人资料",
+    { icon: "moon", text: "唤醒后使用原来的浏览器资料。部分网站可能要求重新验证。",
       actions: [{ id: "wake", label: "唤醒浏览器", emphasis: "primary" }] });
   if (f.link === "failed") return blank("error", "画面连接失败", "浏览器本身仍在运行",
     { icon: "unplug", text: f.linkError || "没能连接到浏览器画面。", actions: [{ id: "reconnect", label: "重新连接", emphasis: "primary" }] });

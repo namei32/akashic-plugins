@@ -80,7 +80,9 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
   let agentBusy = false;
   // 当前键鼠是否送到浏览器：只有 Agent 正在执行一步时不送。
   let inputOn = false;
-  let active = view.active;
+  let panelOpen = view.active;
+  let pageAway = false;
+  let active = panelOpen && !document.hidden;
   let disposed = false;
   let lastNotice: number | null = null;
   let display: ComputerDisplay | null = null;
@@ -527,56 +529,47 @@ function renderComputer(ctx: WebHostContextV1, host: HTMLElement, rawView: unkno
     else if (runtime === "sleeping" && !runtimeError && !wakeError && !wakeRequested) void perform("wake");
   }
 
-  const HIDDEN_RELEASE_DELAY_MS = 30_000;
-  let hideTimer = 0;
-
-  function cancelHideRelease() {
-    if (hideTimer) {
-      window.clearTimeout(hideTimer);
-      hideTimer = 0;
-    }
-  }
-
-  function scheduleHideRelease() {
-    cancelHideRelease();
-    hideTimer = window.setTimeout(() => {
-      hideTimer = 0;
-      if (active || disposed) return;
-      disconnect();
-      link = SETTLED_LINKS.includes(link) ? link : "idle";
-      update();
-    }, HIDDEN_RELEASE_DELAY_MS);
-  }
-
-  let registered = false;
-  const stopActive = view.onActiveChange(value => {
-    const opened = registered && value && !active;
-    active = value;
+  // 面板收起、切换工作区、整页退到后台都立即释放画面；只读状态流和浏览器继续运行。
+  // 页面重新可见只恢复观看，不能冒充用户主动打开面板或抢回被顶替的连接。
+  function syncViewing() {
+    const visible = panelOpen && !pageAway && !document.hidden;
+    if (active === visible) return;
+    active = visible;
     if (!active) {
       wakeOnState = false;
+      window.clearTimeout(retry);
       releaseKeys();
       inputOn = false;
       display?.setInput(false);
-      // 仅对已连上的画面保留 30s 宽限期；尚未就绪的 connecting 连接立即取消，避免后台完成握手顶掉其他前台窗口。
-      if (display && link === "connected") scheduleHideRelease();
-      else {
-        cancelHideRelease();
-        disconnect();
-        link = SETTLED_LINKS.includes(link) ? link : "idle";
-      }
+      disconnect();
+      if (!SETTLED_LINKS.includes(link)) link = "idle";
     } else {
-      cancelHideRelease();
-      if (!display) connect();
-      else followAgent();
+      connect();
     }
     update();
-    if (opened) wakeIfSleeping();
+  }
+  function pageVisibility(event: PageTransitionEvent) {
+    pageAway = event.type === "pagehide";
+    syncViewing();
+  }
+  window.addEventListener("pagehide", pageVisibility);
+  window.addEventListener("pageshow", pageVisibility);
+  document.addEventListener("visibilitychange", syncViewing);
+  let registered = false;
+  const stopActive = view.onActiveChange(value => {
+    const opened = registered && value && !panelOpen;
+    panelOpen = value;
+    if (!panelOpen) wakeOnState = false;
+    syncViewing();
+    if (opened && active) wakeIfSleeping();
   });
   registered = true;
   update();
   return () => {
     disposed = true;
-    cancelHideRelease();
+    window.removeEventListener("pagehide", pageVisibility);
+    window.removeEventListener("pageshow", pageVisibility);
+    document.removeEventListener("visibilitychange", syncViewing);
     events.close();
     window.clearTimeout(retry);
     stopActive();
