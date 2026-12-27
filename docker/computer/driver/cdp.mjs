@@ -307,7 +307,7 @@ export class BrowserBackend extends EventEmitter {
     const tab = this.tabs.get(targetId);
     if (!tab) return false;
     const wantFrozen = state === "frozen";
-    if (tab.frozen === wantFrozen) return true;
+    if (!wantFrozen && !tab.frozen) return true;
     // 已有常驻页面 CDP 连接时直接复用，否则临时附着并立刻释放，不额外驻留 WebSocket。
     const existingConn = this.connections.get(tab.id);
     if (existingConn) {
@@ -334,14 +334,23 @@ export class BrowserBackend extends EventEmitter {
     }
   }
   async freezeTab(targetId) {
-    return this.setTabLifecycleState(targetId, "frozen");
+    const tab = this.tabs.get(targetId);
+    if (!tab || targetId === this.screen.front) return false;
+    if (tab.freezing) return tab.freezing;
+    tab.freezing = this.setTabLifecycleState(targetId, "frozen");
+    try { return await tab.freezing; }
+    finally { tab.freezing = null; }
   }
   async unfreezeTab(targetId) {
     const tab = this.tabs.get(targetId);
-    if (!tab || !tab.frozen) return true;
-    const ok = await this.setTabLifecycleState(targetId, "active");
-    if (!ok) tab.frozen = false;
-    return ok;
+    if (!tab) return true;
+    // 切页或操作恰好撞到定时冻结时，先等在途命令，再发 active，避免前台被迟到的冻结覆盖。
+    if (tab.freezing) await tab.freezing;
+    if (!tab.frozen) return true;
+    if (!await this.setTabLifecycleState(targetId, "active")) {
+      throw new Error("Computer could not resume the background tab");
+    }
+    return true;
   }
   async start() {
     const response = await fetch(`${this.url}/json/version`, {
@@ -629,7 +638,7 @@ export class BrowserBackend extends EventEmitter {
   async execute(params, context) {
     const { target, method, commandParams = {} } = params;
     const tab = this.tab(target.tabId);
-    if (tab.frozen) await this.unfreezeTab(tab.targetId);
+    if (tab.frozen || tab.freezing) await this.unfreezeTab(tab.targetId);
     tab.lastActiveAt = Date.now();
     const connection = await this.attach(target.tabId);
     const key = JSON.stringify([context?.session_id, target.tabId, target.sessionId ?? ""]);
@@ -864,7 +873,7 @@ export class BrowserBackend extends EventEmitter {
         const owner = tab.created ?? tab.claimed;
         if (owner && owner.session_id !== context.session_id)
           throw new Error("Tab belongs to another live Session");
-        if (tab.frozen) await this.unfreezeTab(tab.targetId);
+        if (tab.frozen || tab.freezing) await this.unfreezeTab(tab.targetId);
         tab.claimed = {
           session_id: context.session_id,
           turn_id: context.turn_id,
@@ -918,7 +927,8 @@ export class BrowserBackend extends EventEmitter {
           // 目标可能已被页面脚本或用户关闭。
         }
       } else if (keep) {
-        // deliverable / handoff 保留一段保护宽限期，之后仍纳入统一的冻结与空闲治理，不再成为永久孤儿。
+        // 交接完成后才成为个人页；宽限期结束后可冻结，不再按临时页回收。
+        tab.origin = "user";
         tab.lastActiveAt = now;
         tab.keptUntil = now + this.keptGraceMs;
         tab.ephemeral = false;
@@ -938,6 +948,8 @@ export class BrowserBackend extends EventEmitter {
         tab.created = null;
         tab.claimed = null;
         tab.status = null;
+        tab.origin = "user";
+        tab.ephemeral = false;
         tab.keptUntil = Date.now() + this.keptGraceMs;
         continue;
       }

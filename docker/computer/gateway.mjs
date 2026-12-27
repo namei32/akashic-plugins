@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
 import { ComputerDriver } from "./driver/runtime.mjs";
 import { SpaceInputError } from "./driver/spaces.mjs";
+import { PersonalSession } from "./driver/personal-session.mjs";
 import { ComputerLifecycle, duration } from "./lifecycle.mjs";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -41,10 +42,12 @@ function forgetDriver() {
 
 async function readyDriver() {
   await computer.wake();
-  return driverReady;
+  await driverReady;
+  return driver;
 }
+const personalSession = new PersonalSession();
 const computer = new ComputerLifecycle({
-  idleMs: duration("COMPUTER_IDLE_MS", 600000),
+  idleMs: duration("COMPUTER_IDLE_MS", 0),
   onChange: scheduleState,
   async start(exited) {
     // 1. 图形进程就绪后才创建 driver；控制服务健康检查不会走这里。
@@ -84,11 +87,23 @@ const computer = new ComputerLifecycle({
     owner.on("targets", () => { if (driver === owner) scheduleState(); });
     driverReady = owner.start();
     await driverReady;
+    await personalSession.restore(owner);
+    if (exited() || owner.closed) throw new Error("Computer closed during startup");
+    owner.personalSessionReady = true;
   },
   async stop() {
     // 2. 已确认正常输入释放后才允许关闭浏览器与重用 profile。
     const owner = driver;
-    if (owner) await owner.close();
+    if (owner) {
+      // 先取最后一次目录，再结束进程；异常断开保留最后一次已确认的快照。
+      if (owner.personalSessionReady && !owner.closed && owner.browser.browser) {
+        try {
+          await owner.browser.listTabs();
+          if (owner === driver && !owner.closed) await personalSession.save(owner.browser);
+        } catch { console.warn("Computer: keeping the last saved personal tabs"); }
+      }
+      await owner.close();
+    }
     // 重启超时后旧的 close 可能迟到完成，不能清掉新一代 driver。
     if (driver === owner) forgetDriver();
   },
@@ -161,7 +176,11 @@ async function publishState() {
   // 读取期间到达的变化只记为 dirty，读完后补发一次最新快照，不能丢。
   stateDirty = false;
   try {
+    const owner = computer.state === "ready" ? driver : null;
     const event = await stateEvent();
+    if (owner && owner === driver && !owner.closed && computer.state === "ready") {
+      void personalSession.save(owner.browser);
+    }
     for (const [client, sent] of eventClients) {
       if (sent === event) continue;
       eventClients.set(client, event);
@@ -846,7 +865,10 @@ const server = createServer(async (request, response) => {
         if (!payload.endTurn) computer.turns.add(turn);
         json(response, 200, result);
       } finally {
-        if (payload.endTurn) computer.turns.delete(turn);
+        if (payload.endTurn) {
+          computer.turns.delete(turn);
+          scheduleState();
+        }
       }
     } else if (request.method === "POST" && url.pathname === "/driver/cancel") {
       const payload = await body(request);
@@ -1010,95 +1032,135 @@ if (existsSync(HOST_EGRESS)) {
   }).listen(1080, "127.0.0.1");
 }
 let stopping = false;
+// 站点共用一个定时器。只把到期的站点交给 CLI，串行执行小批次，避免共享状态文件并写，
+// 也避免某个站点卡住让整轮成功站点都在 15 分钟后再次被强制访问。
+const RETRY_MS = 15 * 60_000;
+const REFRESH_MS = 12 * 60 * 60_000;
+const refreshSites = (process.env.OPENCLI_AUTH_REFRESH_SITES ?? "").split(",")
+  .map(site => site.trim()).filter(Boolean);
+const firstRefresh = Date.now() + RETRY_MS;
+const refreshDue = new Map(refreshSites.map(site => [site, firstRefresh]));
+const successful = new Set(["refreshed", "touched"]);
+const normal = new Set([...successful, "not_logged_in", "unsupported", "skipped"]);
 let refreshTimer;
-/** 一次刷新持有完整占用；失败回执与下一次计划均保留在控制服务。 */
-async function refreshIdentity() {
-  try {
-    const { stdout } = await computer.use(async () => {
-      await readyDriver();
-      // Keep existing pages, Agent pages and popups. Any human takeover during
-      // refresh makes ownership uncertain, so that refresh does not close pages.
-      const pages = async () => (await driver.browser.browser.send("Target.getTargets")).targetInfos
-        .filter(target => target.type === "page" && !driver.anonymous.contexts.has(target.browserContextId));
-      let before = null;
-      let controlVersion;
-      refreshingIdentity = true;
-      try {
-        try {
-          return await driver.agentOperation(async () => {
-            controlVersion = driver.controlVersion;
-            before = new Set((await pages()).map(page => page.targetId));
-            return await exec(
-              "opencli",
-              [
-                "auth",
-                "refresh",
-                "--all",
-                "--site",
-                process.env.OPENCLI_AUTH_REFRESH_SITES ?? "",
-                "--concurrency",
-                "2",
-                "--timeout",
-                "45",
-                "--format",
-                "json",
-              ],
-              { timeout: 120000 },
-            );
-          });
-        } finally {
-          if (before && driver.controlVersion === controlVersion && !driver.control) {
-            await driver.agentOperation(async () => {
-              await driver.browser.listTabs();
-              const agent = new Set([...driver.browser.tabs.values()]
-                .filter(tab => tab.created || tab.claimed).map(tab => tab.targetId));
-              const hidden = driver.browser.hiddenTargets;
-              const hiddenRoots = driver.browser.hiddenTargetRoots;
-              const opened = (await pages()).filter(page => !before.has(page.targetId)
-                && !agent.has(page.targetId) && !hidden.has(page.targetId) && !hiddenRoots.has(page.targetId) && !page.openerId);
-              let closed = 0;
-              let deferred = 0;
-              for (const { targetId } of opened) {
-                // 并行有活跃 Agent、后台 OpenCLI 或隐藏 Space 时不立即强关，而是标为 ephemeral 交由 TabLifecycleManager 随后收口。
-                if (driver.actives.size || driver.agentJobs.size > 1 || backgroundOpenCliCount > 0
-                  || driver.spaces.activeCount > 0 || driver.controlVersion !== controlVersion) {
-                  driver.tabManager.markEphemeral(targetId);
-                  deferred++;
-                  continue;
-                }
-                const result = await driver.browser.browser.send("Target.closeTarget", { targetId });
-                if (!result.success) throw new Error(`OpenCLI refresh could not close page ${targetId}`);
-                closed++;
-              }
-              console.log(`OpenCLI refresh closed ${closed} pages${deferred ? `, deferred ${deferred}` : ""}; kept ${before.size}`);
-            });
-          }
-        }
-      } finally {
-        refreshingIdentity = false;
-      }
-    });
-    const sites = JSON.parse(stdout);
-    if (!Array.isArray(sites) || sites.length === 0) throw new Error("OpenCLI returned no refresh results");
-    const needsLogin = sites.filter(site => site.status === "not_logged_in");
-    if (needsLogin.length) {
-      console.warn(`OpenCLI login required: ${needsLogin.map(site => site.site).join(", ")}`);
-    }
-    const failed = sites.filter(site => !["refreshed", "touched", "not_logged_in"].includes(site.status));
-    if (failed.length) throw new Error(`OpenCLI refresh incomplete: ${failed.map(site => `${site.site}:${site.status}`).join(", ")}`);
-    // 未登录需要人工处理；按正常周期再检查，但不能写成整批刷新成功。
-    if (!needsLogin.length) {
-      await writeFile("/data/state/auth-refresh.ok", new Date().toISOString(), {
-        mode: 0o600,
-      });
-    }
-    refreshTimer = setTimeout(refreshIdentity, 43200000);
-  } catch (error) {
-    console.error("OpenCLI login refresh failed:", error.message);
-    refreshTimer = setTimeout(refreshIdentity, 900000);
+
+function scheduleRefresh() {
+  if (!stopping && refreshDue.size) {
+    const delay = Math.max(0, Math.min(...refreshDue.values()) - Date.now());
+    refreshTimer = setTimeout(refreshIdentity, delay);
   }
 }
-refreshTimer = setTimeout(refreshIdentity, 900000);
+
+async function refreshIdentity() {
+  const now = Date.now();
+  const due = [...refreshDue.keys()].filter(site => refreshDue.get(site) <= now);
+  const delays = new Map();
+  let complete = due.length > 0 && due.length === refreshDue.size;
+  for (let i = 0; i < due.length && !stopping; i += 2) {
+    const batch = due.slice(i, i + 2);
+    let rows = [];
+    try {
+      const reply = JSON.parse(await refreshBatch(batch));
+      const data = Array.isArray(reply) ? reply : reply?.ok === true ? reply.data : null;
+      if (!Array.isArray(data)) throw new Error("Invalid OpenCLI response");
+      rows = data;
+    } catch {
+      // CLI 原始错误可能带网站回包、票据等，不写进网关日志。
+      console.error("OpenCLI refresh unavailable:", batch.join(", "));
+    }
+    for (const site of batch) {
+      const matches = rows.filter(row => row?.site === site);
+      const status = matches.length === 1 ? matches[0].status : null;
+      const retry = !normal.has(status);
+      delays.set(site, retry ? RETRY_MS : REFRESH_MS);
+      if (!successful.has(status)) complete = false;
+      if (retry) console.error("OpenCLI refresh failed, retry in 15 minutes:", site);
+      else if (status === "not_logged_in") console.warn("OpenCLI login required:", site);
+      else console.log("OpenCLI refresh:", site, status);
+    }
+  }
+  // 同一轮统一从结束时计时，避免各批的执行耗时把下一轮拆成多个零散唤醒。
+  const finished = Date.now();
+  for (const [site, delay] of delays) refreshDue.set(site, finished + delay);
+  if (complete && !stopping) {
+    // 单站补试不能冒充整轮成功。标记写入失败也不重复访问已成功的站点。
+    await writeFile("/data/state/auth-refresh.ok", new Date().toISOString(), { mode: 0o600 })
+      .catch(() => console.error("OpenCLI refresh marker write failed"));
+  }
+  scheduleRefresh();
+}
+scheduleRefresh();
+
+/** 一次刷新持有完整占用，保留人工接管、Turn、匿名窗口及 Space 的边界。 */
+async function refreshBatch(sites) {
+  const { stdout } = await computer.use(async () => {
+    const driver = await readyDriver();
+    // Keep existing pages, Agent pages and popups. Any human takeover during
+    // refresh makes ownership uncertain, so that refresh does not close pages.
+    const pages = async () => (await driver.browser.browser.send("Target.getTargets")).targetInfos
+      .filter(target => target.type === "page" && !driver.anonymous.contexts.has(target.browserContextId));
+    let before = null;
+    let controlVersion;
+    refreshingIdentity = true;
+    try {
+      try {
+        return await driver.agentOperation(async () => {
+          controlVersion = driver.controlVersion;
+          before = new Set((await pages()).map(page => page.targetId));
+          return await exec(
+            "opencli",
+            [
+              "auth",
+              "refresh",
+              "--all",
+              "--site",
+              sites.join(","),
+              "--concurrency",
+              "2",
+              "--timeout",
+              "45",
+              "--format",
+              "json",
+            ],
+            { timeout: 120000 },
+          );
+        });
+      } finally {
+        if (before && !driver.closed && driver.controlVersion === controlVersion && !driver.control) {
+          await driver.agentOperation(async () => {
+            await driver.browser.listTabs();
+            const agent = new Set([...driver.browser.tabs.values()]
+              .filter(tab => tab.created || tab.claimed).map(tab => tab.targetId));
+            const hidden = driver.browser.hiddenTargets;
+            const hiddenRoots = driver.browser.hiddenTargetRoots;
+            const opened = (await pages()).filter(page => !before.has(page.targetId)
+              && !agent.has(page.targetId) && driver.browser.tabs.get(page.targetId)?.origin !== "user"
+              && !hidden.has(page.targetId) && !hiddenRoots.has(page.targetId) && !page.openerId);
+            let closed = 0;
+            let deferred = 0;
+            for (const { targetId } of opened) {
+              // 并行有活跃 Agent、后台 OpenCLI 或隐藏 Space 时不立即强关，而是标为 ephemeral 交由 TabLifecycleManager 随后收口。
+              if (driver.actives.size || driver.agentJobs.size > 1 || backgroundOpenCliCount > 0
+                || driver.spaces.activeCount > 0 || driver.controlVersion !== controlVersion) {
+                driver.tabManager.markEphemeral(targetId);
+                deferred++;
+                continue;
+              }
+              const result = await driver.browser.browser.send("Target.closeTarget", { targetId });
+              if (!result.success) throw new Error(`OpenCLI refresh could not close page ${targetId}`);
+              closed++;
+            }
+            console.log(`OpenCLI refresh closed ${closed} pages${deferred ? `, deferred ${deferred}` : ""}; kept ${before.size}`);
+          });
+        }
+      }
+    } finally {
+      refreshingIdentity = false;
+    }
+  });
+  return stdout;
+}
+
 async function stop() {
   if (stopping) return;
   stopping = true;
