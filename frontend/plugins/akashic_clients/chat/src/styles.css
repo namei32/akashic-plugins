@@ -2647,6 +2647,13 @@ form.composer:focus-within [data-slot="input-group"] {
     }
   }
 
+  /* 抽屉在根下的独立 Portal。仅它存在时截断 body 的 pointer-events 继承，避免
+     Radix 锁定/恢复页面让整列富文本重算；遮罩退场也拦截点击，不改变其他模态。 */
+  &.akashic-chat:has(> .compact-navigation-overlay) .chat-main {
+    isolation: isolate;
+    pointer-events: auto;
+  }
+
   .compact-navigation-overlay {
     position: fixed;
     inset: 0;
@@ -2654,7 +2661,7 @@ form.composer:focus-within [data-slot="input-group"] {
     background-color: var(--chat-scrim);
     animation: none;
     opacity: 0;
-    pointer-events: none;
+    pointer-events: auto;
     transition: opacity 200ms var(--ak-sys-motion-emphasized, cubic-bezier(0.05, 0.7, 0.1, 1));
   }
 

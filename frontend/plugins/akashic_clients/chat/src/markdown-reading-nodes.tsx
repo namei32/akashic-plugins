@@ -5,6 +5,7 @@ import { loadMarkdownImage, MarkdownImageSource } from "./markdown-images";
 import { ImageNode, CodeBlockNode, FootnoteNode as FootnoteRenderer, InlineCodeNode, LinkNode as LinkRenderer, PreCodeNode, languageMap, normalizeLanguageIdentifier, resolveLanguageId, type CodeBlockOptions, type NodeComponentProps } from "markstream-react";
 import type { CodeBlockNode as CodeData, FootnoteAnchorNode as FootnoteAnchorData, FootnoteNode as FootnoteData, FootnoteReferenceNode as FootnoteReferenceData, LinkNode as LinkData, ParsedNode, TableNode as TableData } from "stream-markdown-parser";
 import { copiedCodeLineLabel, copyReadingCode, highlightCopiedBlock, isNumericColumn, isPlainTextLanguage, watchOverflowEdges, readOverflowEdges, applyOverflowEdges, scheduleOverflowJob, cancelOverflowJob, type OverflowJob, type OverflowEdges } from "./markdown-reading";
+import { useCompactChat } from "./chat-layout";
 import { renderStaticMarkdown } from "./static-markdown";
 import { loadKatex } from "./reading-math";
 import { DiffLines } from "./tool-result-view";
@@ -371,7 +372,7 @@ function localVariables(host: HTMLElement): [string, string][] {
 
 // Paint the complete source immediately. Prioritize nearby blocks and spread the
 // remaining editor mounts across frames so a long reply never starts them all at once.
-const nearbyHighlights = new WeakMap<Element, () => void>();
+const nearbyHighlights = new WeakMap<Element, (near: boolean) => void>();
 let highlightObserver: IntersectionObserver | undefined;
 const pendingHighlights = new Set<() => void>();
 let highlightFrame = 0;
@@ -386,34 +387,53 @@ function ClosedCode(props: NodeComponentProps<CodeData>) {
   const { node, ctx, isDark } = props;
   const streaming = Boolean(ctx?.renderCodeBlocksAsPre);
   const key = `${isDark ? "dark" : "light"}\u0000${node.language}\u0000${node.code.replace(/\n+$/, "")}`;
-  const [ready, setReady] = useState(() => codeSnapshots.has(key));
+  const compact = useCompactChat();
+  const [ready, setReady] = useState(() => !compact && codeSnapshots.has(key));
   const ref = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     if (ready) return;
     const host = ref.current!;
     const observer = highlightObserver ??= new IntersectionObserver(entries => {
       for (const entry of entries) {
-        if (entry.isIntersecting) nearbyHighlights.get(entry.target)?.();
+        nearbyHighlights.get(entry.target)?.(entry.isIntersecting);
       }
     }, { rootMargin: "400px" });
+    let timer = 0;
+    const pause = () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("selectionchange", show);
+    };
     const cancel = () => {
+      pause();
       observer.unobserve(host);
       nearbyHighlights.delete(host);
       pendingHighlights.delete(show);
     };
-    const show = () => {
+    function show() {
+      // 选中源码时不能替换承载选区的 DOM。
+      const selection = document.getSelection();
+      if (compact && selection && !selection.isCollapsed && selection.containsNode(host, true)) {
+        document.addEventListener("selectionchange", show, { once: true });
+        return;
+      }
       cancel();
       setReady(true);
-    };
-    nearbyHighlights.set(host, show);
+    }
+    nearbyHighlights.set(host, (near) => {
+      pause();
+      if (!near) return;
+      // 快速掠过的代码块不启动高亮，离开视口时也取消待处理的任务。
+      if (compact) timer = window.setTimeout(show, 90);
+      else show();
+    });
     observer.observe(host);
-    // Offscreen draft blocks may be replaced by the committed message before use.
-    if (!streaming) {
+    // 窄屏只保留近视口观察；离屏仍有完整源码，滚近后复用同一高亮池。
+    if (!streaming && !compact) {
       pendingHighlights.add(show);
       if (!highlightFrame) highlightFrame = requestAnimationFrame(flushHighlights);
     }
     return cancel;
-  }, [ready, streaming]);
+  }, [ready, streaming, compact]);
   return ready ? <HighlightedCode {...props} snapshotKey={key} />
     : <StreamingCode node={node} hostRef={ref} />;
 }

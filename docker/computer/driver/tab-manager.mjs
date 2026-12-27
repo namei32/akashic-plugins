@@ -1,9 +1,9 @@
 /**
  * 统一标签生命周期管理器：
  * - 保护前台标签、活跃 Turn 持有标签、正在操作标签与刚交接（deliverable/handoff）的标签；
- * - 自动回收冗余空白页、重复 URL 副本、OpenCLI 等外部遗留页以及超龄/超额后台标签（LRU）；
+ * - 自动回收冗余空白页、非个人重复页、OpenCLI 等外部遗留页以及超龄/超额临时标签（LRU）；
  * - 对保留但长时间未使用的后台标签调用 CDP Page.setWebLifecycleState("frozen") 省电冻结，
- *   保持 DOM/登录态不丢、切回或操作时透明唤醒，后台 CPU 归零。
+ *   尽量保留 DOM 和现有会话，切回或操作时唤醒；站点仍可能让登录过期。
  */
 
 export const DEFAULT_TAB_POLICY = Object.freeze({
@@ -137,12 +137,14 @@ export class TabLifecycleManager {
     const allTabs = [...this.browser.tabs.values()];
     if (allTabs.length === 0) return { closed: 0, frozen: 0, remaining: 0 };
 
+    // 个人标签即使同址也可能是不同草稿。只挡自动关闭，不挡冻结和用户主动清理。
+    const retained = tab => tab.origin === "user" && !tab.ephemeral && !isBlankUrl(tab.url);
     const toClose = new Map(); // targetId -> reason
     const scheduleClose = (tab, reason) => {
       if (toClose.has(tab.targetId)) return false;
       // 始终至少保留 1 个标签，避免把主浏览器清空后反复重建。
       if (allTabs.length - toClose.size <= 1) return false;
-      if (this.isProtected(tab, now, front)) return false;
+      if (retained(tab) || this.isProtected(tab, now, front)) return false;
       toClose.set(tab.targetId, reason);
       return true;
     };
@@ -214,7 +216,7 @@ export class TabLifecycleManager {
       if (this.stopped) break;
       // 关闭前再次确认没有刚变成前台或刚被接管。
       const latest = this.browser.tabs.get(targetId);
-      if (!latest || this.isProtected(latest, this.now(), this.browser.screen.front)) continue;
+      if (!latest || retained(latest) || this.isProtected(latest, this.now(), this.browser.screen.front)) continue;
       try {
         const res = await this.browser.browser.send("Target.closeTarget", { targetId }, undefined, 5000);
         if (res?.success !== false) {
@@ -226,16 +228,19 @@ export class TabLifecycleManager {
       }
     }
 
-    // 5. 对保留但空闲的后台标签执行省电冻结（0 CPU，保留 DOM/登录态）。
+    // 5. 冻结空闲的后台页面，减少脚本占用，不关闭窗口。
     let frozen = 0;
     for (const tab of [...this.browser.tabs.values()]) {
       if (this.stopped) break;
-      if (toClose.has(tab.targetId) || tab.frozen) continue;
+      if (toClose.has(tab.targetId)) continue;
       if (this.isProtected(tab, now, this.browser.screen.front)) continue;
       const idle = now - (tab.lastActiveAt ?? tab.createdAt ?? now);
       if (idle >= this.policy.freezeIdleMs) {
+        // XRandR 改变分辨率时 Chromium 可能主动解冻被盖住的全屏窗口。每轮重申后台状态，
+        // 只在首次冻结时发布变化，避免把本地标记当作真实的脚本暂停状态。
+        const wasFrozen = tab.frozen;
         const ok = await this.browser.freezeTab(tab.targetId);
-        if (ok) frozen++;
+        if (ok && !wasFrozen) frozen++;
       }
     }
 

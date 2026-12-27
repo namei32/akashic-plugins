@@ -60,11 +60,11 @@ export function useRovingTabStop(sidebarRef: RefObject<HTMLElement | null>) {
   }, [sidebarRef]);
 }
 
-// 大目录分批挂载最近会话：首批立即渲染，其余逐个宏任务补齐，启动不再一次同步挂载上千行（#1563）。
-// 补齐一次就不再回退：搜索（靠 hidden 收窄，要求全部行已挂载）与 End 键都会立即补齐。
+// 大目录分批挂载最近会话，接近尾部再补齐。桌面搜索依赖 hidden，全量挂载；
+// 抽屉先过滤再分批。两端按 End 时都要能直接到真正的最后一行。
 const FIRST_SESSION_ROWS = 120;
 const SESSION_ROW_BATCH = 200;
-export function useProgressiveRows(total: number, searching: boolean, initialRows?: number) {
+export function useProgressiveRows(total: number, searching: boolean, initialRows?: number, drawer = false) {
   const tail = useRef<HTMLDivElement>(null);
   const [mounted, setMounted] = useState(initialRows ?? FIRST_SESSION_ROWS);
   if (searching && Number.isFinite(mounted)) setMounted(Number.POSITIVE_INFINITY);
@@ -75,13 +75,13 @@ export function useProgressiveRows(total: number, searching: boolean, initialRow
     if (initialRows && marker && typeof IntersectionObserver !== "undefined") {
       const observer = new IntersectionObserver(([entry]) => {
         if (entry?.isIntersecting) setMounted((count) => count === mounted ? count + initialRows : count);
-      }, { root: marker.parentElement, rootMargin: "0px 0px 240px" });
+      }, { root: marker.parentElement, rootMargin: drawer ? "0px 0px 64px" : "0px 0px 240px" });
       observer.observe(marker);
       return () => observer.disconnect();
     }
     const timer = window.setTimeout(() => setMounted((count) => count + SESSION_ROW_BATCH), 30);
     return () => window.clearTimeout(timer);
-  }, [mounted, total, initialRows]);
+  }, [mounted, total, initialRows, drawer]);
   const completeNow = useCallback(() => setMounted(Number.POSITIVE_INFINITY), []);
   return { tail, count: searching ? total : Math.min(mounted, total), completeNow };
 }
