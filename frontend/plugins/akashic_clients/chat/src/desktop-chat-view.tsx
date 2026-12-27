@@ -63,11 +63,17 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
   const historyWindow = controller.historyWindow.window;
   const shownTimeline = historyWindow?.items ?? controller.timelineMessages;
   const shownActivities = historyWindow ? NO_ACTIVITIES : controller.replyActivities;
-  const replyGroups = useMemo(() => timelineReplyGroups(shownTimeline, shownActivities), [shownTimeline, shownActivities]);
-  const inputStarts = useMemo(() => timelineInputStarts(shownTimeline), [shownTimeline]);
-  const refreshTokens = useMemo(() => timelineSourceRefreshTokens(shownTimeline, shownActivities, controller.timelineRefresh),
-    [shownTimeline, shownActivities, controller.timelineRefresh]);
-  const toolResults = useMemo(() => timelineToolResults(shownTimeline), [shownTimeline]);
+  // 没有实时回复时只让时间线自身派生一次，避免上层为一个空列表重复分组。
+  const liveTimeline = shownActivities.length ? shownTimeline : null;
+  const liveIndex = useMemo(() => liveTimeline && ({
+    committed: new Set(liveTimeline.map((message) => message.id)),
+    inputStarts: timelineInputStarts(liveTimeline),
+    toolResults: timelineToolResults(liveTimeline),
+  }), [liveTimeline]);
+  const liveGroups = useMemo(() => liveTimeline && ({
+    active: timelineReplyGroups(liveTimeline, shownActivities).active,
+    refresh: timelineSourceRefreshTokens(liveTimeline, shownActivities, controller.timelineRefresh),
+  }), [liveTimeline, shownActivities, controller.timelineRefresh]);
   const {
     surface, sidebarSessions, activeSessionId, pendingSessionId, chatReady, messages, timelineMessages, replyActivities, replyAvailable, status,
     streamStore, messageElementsRef, copiedMessageId, shellState, stopPending, liveToolToken,
@@ -125,7 +131,6 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
   const find = useThreadFind();
   const findHost = useMemo(() => ({ sessionId: activeSessionId, reveal: controller.historyWindow.reveal }),
     [activeSessionId, controller.historyWindow.reveal]);
-  const committed = useMemo(() => new Set(timelineMessages.map((message) => message.id)), [timelineMessages]);
   const hasMessages = messages.length + timelineMessages.length + replyActivities.length > 0;
   // 读取已有会话期间就按会话版式摆放：输入区停在底部，消息到达时不从屏幕中央跳下来。
   // 刷新或通知入口带着会话打开时，会话要等聊天就绪才开始读取；外壳需要配置、启动中或不可用时让给引导页。
@@ -201,6 +206,7 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
               <MessageRendererErrorBoundary>
                 <HistoryBoundary key={historyWindow?.id ?? activeSessionId} direction="older"
                   preload={!historyWindow && !historyLoading && status === "idle" && !find.snapshot.open ? timelineMessages : undefined}
+                  recoverCall={!historyWindow && !historyLoading && !find.snapshot.open && pagedTimeline.length < shownTimeline.length}
                   edgeId={shownTimeline[0]?.id} hasMore={shownHasMore}
                   loading={historyWindow ? historyWindow.loadingOlder : historyLoadingOlder}
                   onLoad={historyWindow ? controller.historyWindow.loadOlder : loadOlderMessages} />
@@ -219,8 +225,9 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
                   messageElementsRef={messageElementsRef}
                   onCopied={handleCopiedMessage} onError={reportError}
                 />
-                {replyActivities.map((activity) => <ReplyActivityView key={activity.handle}
-                  activity={activity} committed={committed} inputStarts={inputStarts} refreshToken={refreshTokens.get(timelineSourceKey(activity))} processMessages={replyGroups.active.get(activity.handle)} toolResults={toolResults} onError={reportError} onStop={stopTurn} />)}</>}
+                {liveIndex && liveGroups && replyActivities.map((activity) => <ReplyActivityView key={activity.handle}
+                  activity={activity} {...liveIndex} refreshToken={liveGroups.refresh.get(timelineSourceKey(activity))}
+                  processMessages={liveGroups.active.get(activity.handle)} onError={reportError} onStop={stopTurn} />)}</>}
               </MessageRendererErrorBoundary>
             )}
             {!historyWindow && status === "submitted" && !replyActivities.some((activity) => activity.active) ? <ThinkingPlaceholder /> : null}
@@ -236,8 +243,10 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
             onReturn={() => { find.session.setOpen(false); controller.historyWindow.close(); }} />
           {hasMessages ? <SelectionQuote onQuote={editInput} /> : null}
           <SessionReadingMemory sessionId={activeSessionId} loading={historyLoading}
-            ready={!historyWindow && timelineMessages.at(-1)?.session_id === activeSessionId
-              ? `${timelineMessages.length}:${timelineMessages[0]?.id ?? ""}` : ""} />
+            firstSeq={shownTimeline[0]?.seq} reveal={shownHasMore ? controller.historyWindow.reveal : undefined}
+            onError={reportError} inWindow={!!historyWindow}
+            ready={(!historyWindow || historyWindow.reading) && shownTimeline.at(-1)?.session_id === activeSessionId
+              ? `${shownTimeline.length}:${shownTimeline[0]?.id ?? ""}` : ""} />
           <TurnRail timeline={shownTimeline} revision={`${activeSessionId}:${messages.length}`} />
           <PluginUiSlot key={`stage:${activeSessionId ?? "new"}`} name="conversation.stage" sessionId={activeSessionId ?? undefined} quiet />
         </Conversation>

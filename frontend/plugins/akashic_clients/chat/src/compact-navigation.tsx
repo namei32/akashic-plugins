@@ -12,7 +12,7 @@ import { chatLayout, subscribeChatLayout } from "./chat-layout";
 import { useSidebarPanelAlert } from "./sidebar-panels";
 
 // 窄屏抽屉首帧只同步挂载首屏可见范围及少量余量，其余会话接近尾部再追加（#2239）。
-const COMPACT_INITIAL_SESSION_ROWS = 20;
+const COMPACT_INITIAL_SESSION_ROWS = 16;
 
 /** Expose the desktop navigation contract as a modal drawer on narrow viewports. */
 export const CompactNavigation = memo(function CompactNavigation(props: DesktopSidebarProps) {
@@ -73,15 +73,13 @@ export const CompactNavigation = memo(function CompactNavigation(props: DesktopS
     setOpen(false);
   }, []);
   const overlayOpen = open || formRequest !== null || destinationForm !== null;
-  // Preload during dismissal. The controller shares the request with activation.
-  const { onPrefetchSession, onSelectSession } = props;
+  // 关闭抽屉是紧急更新，切换消息树走低优先级。立即复用预取或跟随缓存，
+  // 不等下一帧再启动；悬停和键盘聚焦的预取仍由会话行负责。
+  const { onSelectSession } = props;
   const selectSession = useCallback((sessionId: string) => {
     setOpen(false);
-    onPrefetchSession?.(sessionId);
-    window.requestAnimationFrame(() => {
-      if (triggerRef.current) startTransition(() => onSelectSession(sessionId));
-    });
-  }, [onPrefetchSession, onSelectSession]);
+    startTransition(() => onSelectSession(sessionId));
+  }, [onSelectSession]);
   // 必要 effect：平板旋转、分屏拖宽时视口离开紧凑断点，抽屉藏了但模态遮罩还压着整页，必须跟着关掉。
   useEffect(() => {
     if (!open) return;
@@ -131,6 +129,8 @@ export const CompactNavigation = memo(function CompactNavigation(props: DesktopS
         overlayClassName="compact-navigation-overlay"
         showCloseButton={false}
         inert={!open ? true : undefined}
+        // 退场已经由遮罩接管点击。与 inert 一起停用抽屉，避免 Radix 释放 body 锁后再给整棵目录重算一次指针样式。
+        style={open ? undefined : { pointerEvents: "none" }}
         onTransitionEnd={drawer.onTransitionEnd}
         onOpenAutoFocus={(event) => {
           event.preventDefault();

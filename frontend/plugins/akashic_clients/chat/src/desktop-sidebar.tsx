@@ -172,7 +172,7 @@ export const DesktopSidebar = memo(function DesktopSidebar({
     return [...rows.values()];
   }, [navigationPins.sessions, sessions, activeSessionId, destinationId]);
   const destinationRow = destinationId ? sessions.find((session) => session.id === destinationId) : undefined;
-  // 搜索收窄不卸载行：不匹配的行保留挂载、以 hidden 隐藏。大目录下逐键收窄会成批
+  // 桌面搜索收窄不卸载行：不匹配的行保留挂载、以 hidden 隐藏。大目录下逐键收窄会成批
   // 卸载上千行，React commitDeletion 的单行成本远高于属性翻转（2002 行实测 5.6s → 0.5s）。
   const sessionMatches = useCallback((session: DesktopSidebarSession) =>
     `${session.title} ${session.preview}`.toLowerCase().includes(needle), [needle]);
@@ -278,33 +278,35 @@ export const DesktopSidebar = memo(function DesktopSidebar({
     [sortedSessions, pinnedSessions, groupOf, sessionViews, groups?.ready]);
   // 保留桌面侧栏自身的表单、搜索和弹层状态，不在紧凑模式再挂一份隐藏的最近会话。
   const drawer = useSyncExternalStore(subscribeChatLayout, () => chatLayout().compact && !chatLayout().floatingRail);
-  const recentCount = rail && drawer ? 0 : recentSessions.length;
-  const { tail, count: mountedRecent, completeNow: completeRecentRows } = useProgressiveRows(recentCount, searching, initialSessionRows);
+  // 桌面保留已挂载行，抽屉先过滤再分批挂载，避免一次搜索把全部目录拉进 DOM。
+  const matches = useMemo(() => drawer && hiddenIds
+    ? recentSessions.filter((session) => !hiddenIds.has(session.id)) : recentSessions, [drawer, hiddenIds, recentSessions]);
+  const recentCount = rail && drawer ? 0 : matches.length;
+  const { tail, count: mountedRecent, completeNow: completeRecentRows } = useProgressiveRows(recentCount, searching && !drawer, initialSessionRows, drawer);
   const focusEndRef = useRef(false);
   const completeRowsForEnd = useCallback(() => {
-    if (mountedRecent >= recentSessions.length) return false;
+    if (mountedRecent >= recentCount) return false;
     focusEndRef.current = true;
     completeRecentRows();
     return true;
-  }, [mountedRecent, recentSessions.length, completeRecentRows]);
+  }, [mountedRecent, recentCount, completeRecentRows]);
   useLayoutEffect(() => {
-    if (!focusEndRef.current || mountedRecent < recentSessions.length) return;
+    if (!focusEndRef.current || mountedRecent < recentCount) return;
     focusEndRef.current = false;
     sessionRows(sidebarRef.current).at(-1)?.focus();
-  }, [mountedRecent, recentSessions.length]);
-  const mountedRecentSessions = useMemo(() => mountedRecent < recentSessions.length
-    ? recentSessions.slice(0, mountedRecent) : recentSessions, [recentSessions, mountedRecent]);
-  // 搜索时行不卸载，"匹配的会话"语义落在可见数上。
-  const visibleRecentCount = useMemo(() => hiddenIds
-    ? recentSessions.reduce((count, session) => count + (hiddenIds.has(session.id) ? 0 : 1), 0)
-    : recentSessions.length, [recentSessions, hiddenIds]);
+  }, [mountedRecent, recentCount]);
+  const mountedRecentSessions = useMemo(() => mountedRecent < matches.length
+    ? matches.slice(0, mountedRecent) : matches, [matches, mountedRecent]);
+  const visibleRecentCount = useMemo(() => hiddenIds && !drawer
+    ? matches.reduce((count, session) => count + (hiddenIds.has(session.id) ? 0 : 1), 0)
+    : matches.length, [matches, hiddenIds, drawer]);
   // 分组内置顶的会话排在所在文件夹最前面，其余保持当前排序。
-  // 分组内会话同样只隐藏不卸载：hidden 随逐键过滤翻转，行身份保持稳定。
+  // 桌面分组保留行身份，紧凑抽屉不创建未命中的子行。
   const sessionsByGroup = useMemo(() => {
     const byGroup = new Map<string, GroupSessionItem[]>();
     for (const session of sortedSessions) {
       const key = groupOf(session);
-      if (!key) continue;
+      if (!key || (drawer && hiddenIds?.has(session.id))) continue;
       let items = byGroup.get(key);
       if (!items) {
         items = [];
@@ -317,7 +319,7 @@ export const DesktopSidebar = memo(function DesktopSidebar({
     }
     for (const [key, items] of byGroup) byGroup.set(key, [...items.filter((item) => item.pinned), ...items.filter((item) => !item.pinned)]);
     return byGroup;
-  }, [sortedSessions, groupOf, surface, pinnedSessions, hiddenIds]);
+  }, [sortedSessions, groupOf, surface, pinnedSessions, hiddenIds, drawer]);
   const pinnedGroups = new Set(navigationPins.pins.filter((pin) => pin.kind !== "session").map((pin) => groupKey({ dimension: pin.kind, id: pin.id })));
   const visibleGroup = (key: string, label: string) => !needle || label.toLowerCase().includes(needle)
     || Boolean(sessionsByGroup.get(key)?.some((item) => !item.hidden));
@@ -455,8 +457,7 @@ export const DesktopSidebar = memo(function DesktopSidebar({
       </div> : null}
       {navigationPins.pins.length && (!searching || visiblePins.length) ? <section className="pinned-navigation" aria-label="置顶">
         <header className="navigation-section__header"><span>置顶</span></header>
-        {/* 行按全量置顶渲染、用 hidden 收窄；visiblePins 只决定搜索时整个分区是否保留。 */}
-        {navigationPins.pins.map((pin) => {
+        {(drawer && searching ? visiblePins : navigationPins.pins).map((pin) => {
           if (pin.kind !== "session") {
             const ref = { dimension: pin.kind, id: pin.id };
             const known = knownGroups.get(groupKey(ref));

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { mergeTimelineMessages, type TimelineMessage } from "./message-timeline";
 import { chatHistoryPage, chatNewerPage, fetchChatJson } from "./web-chat-data";
 
@@ -15,6 +15,8 @@ export interface HistoryWindow {
   /** 每次跨区查找建立独立窗口，同一窗口可以并发向两端补页。 */
   id: number;
   items: TimelineMessage[];
+  /** 恢复阅读时仍要记住后续翻动，临时查找则不覆盖原位置。 */
+  reading: boolean;
   /** 再往前读的游标；null 表示已到对话开头。 */
   olderSeq: number | null;
   loadingOlder: boolean;
@@ -33,7 +35,7 @@ export interface HistoryWindowDeps {
 export interface HistoryWindowApi {
   window: HistoryWindow | null;
   /** 确保这条消息已经渲染：在时间线里就不动，近处连续补齐，远处开窗口。 */
-  reveal: (seq: number) => Promise<void>;
+  reveal: (seq: number, signal?: AbortSignal) => Promise<void>;
   loadOlder: () => Promise<void>;
   loadNewer: () => Promise<void>;
   close: () => void;
@@ -45,25 +47,31 @@ export function useHistoryWindow({ sessionId, throughSeq, beforeSeq, timelineRef
   const windowRef = useRef<HistoryWindow | null>(null);
   const setWindow = useCallback((next: HistoryWindow | null) => { windowRef.current = next; setWindowState(next); }, []);
   const latest = useRef({ sessionId, throughSeq, beforeSeq, adopt });
-  latest.current = { sessionId, throughSeq, beforeSeq, adopt };
+  useLayoutEffect(() => {
+    latest.current = { sessionId, throughSeq, beforeSeq, adopt };
+  }, [sessionId, throughSeq, beforeSeq, adopt]);
   const endpoint = `/api/chat/sessions/${encodeURIComponent(sessionId)}/messages`;
 
   // 换会话、返回最新或跳到另一个结果时，迟到的页面不能重新打开或污染旧窗口。
   const close = useCallback(() => { navigation.current += 1; setWindow(null); }, [setWindow]);
   useEffect(() => close, [sessionId, close]);
 
-  const tail = useCallback(async (before: number, size: number) => {
+  const tail = useCallback(async (before: number, size: number, signal?: AbortSignal) => {
     const { throughSeq: through } = latest.current;
     const page = chatHistoryPage(await fetchChatJson<unknown>(
-      `${endpoint}?page_size=${size}&align_turns=true&before_seq=${before}${through === null ? "" : `&through_seq=${through}`}`), endpoint);
+      `${endpoint}?page_size=${size}&align_turns=true&before_seq=${before}${through === null ? "" : `&through_seq=${through}`}`,
+      { signal }), endpoint);
     if (latest.current.sessionId !== sessionId) throw new DOMException("会话已切换", "AbortError");
     return page;
   }, [endpoint, sessionId]);
 
-  const reveal = useCallback(async (seq: number) => {
+  const reveal = useCallback(async (seq: number, signal?: AbortSignal) => {
     const ticket = ++navigation.current;
     const current = windowRef.current;
-    if (current && current.items[0].seq <= seq && seq <= current.items.at(-1)!.seq) return;
+    if (current && current.items[0].seq <= seq && seq <= current.items.at(-1)!.seq) {
+      if (!signal && current.reading) setWindow({ ...current, reading: false });
+      return;
+    }
     const first = timelineRef.current[0]?.seq ?? Infinity;
     const { beforeSeq: older, throughSeq: through } = latest.current;
     // 1. 已在时间线里：离开窗口回到时间线
@@ -71,15 +79,15 @@ export function useHistoryWindow({ sessionId, throughSeq, beforeSeq, timelineRef
     // 2. 近处：一次读齐到这条之前几条，并进时间线
     if (first - seq <= CONTIGUOUS_GAP) {
       setWindow(null);
-      const page = await tail(older, Math.min(200, older - seq + WINDOW_BEFORE));
-      if (ticket === navigation.current) latest.current.adopt(page.items, page.hasMore ? page.beforeSeq : null);
+      const page = await tail(older, Math.min(200, older - seq + WINDOW_BEFORE), signal);
+      if (!signal?.aborted && ticket === navigation.current) latest.current.adopt(page.items, page.hasMore ? page.beforeSeq : null);
       return;
     }
     // 3. 远处：读命中前后一段作为窗口
     const before = Math.min(seq + WINDOW_SIZE - WINDOW_BEFORE, (through ?? seq) + 1);
-    const page = await tail(before, WINDOW_SIZE);
-    if (ticket !== navigation.current || !page.items.length) return;
-    setWindow({ id: ticket, items: page.items, olderSeq: page.hasMore ? page.beforeSeq : null, loadingOlder: false, loadingNewer: false });
+    const page = await tail(before, WINDOW_SIZE, signal);
+    if (signal?.aborted || ticket !== navigation.current || !page.items.length) return;
+    setWindow({ id: ticket, reading: !!signal, items: page.items, olderSeq: page.hasMore ? page.beforeSeq : null, loadingOlder: false, loadingNewer: false });
   }, [setWindow, tail, timelineRef]);
 
   const loadOlder = useCallback(async () => {
@@ -126,5 +134,5 @@ export function useHistoryWindow({ sessionId, throughSeq, beforeSeq, timelineRef
     }
   }, [endpoint, sessionId, setWindow, timelineRef]);
 
-  return { window: view, reveal, loadOlder, loadNewer, close };
+  return { window: view?.items[0]?.session_id === sessionId ? view : null, reveal, loadOlder, loadNewer, close };
 }
