@@ -322,8 +322,14 @@ export class ComputerDriver extends EventEmitter {
     const { sessionId } = await connection.send("Target.attachToTarget", { targetId, flatten: true });
     try {
       if (action === "go") {
+        // 地址栏可直接复用启动时的空白页；不能让它继续按外部临时页回收。
+        const page = backend.tabs.get(targetId);
         const result = await connection.send("Page.navigate", { url }, sessionId);
         if (result.errorText) throw new Error(`Navigation failed: ${result.errorText}`);
+        if (backend === this.browser && page && !page.created && !page.ephemeral) {
+          page.origin = "user";
+          this.emit("targets");
+        }
       }
       else if (action === "reload") await connection.send("Page.reload", {}, sessionId);
       else {
@@ -425,6 +431,7 @@ export class ComputerDriver extends EventEmitter {
             this.browser.creatingInternalTargets++;
             try {
               ({ targetId: next } = await connection.send("Target.createTarget", { url: "about:blank", newWindow: true }));
+              this.browser.noteTabMeta(next, { origin: "user" });
             } finally {
               this.browser.creatingInternalTargets--;
             }
@@ -546,9 +553,8 @@ export class ComputerDriver extends EventEmitter {
               createdAt: now,
               lastActiveAt: now,
             });
-          } else if (this.control || openerTab?.origin === "user") {
-            this.browser.noteTabMeta(targetId, { origin: "user", createdAt: now, lastActiveAt: now });
           } else {
+            // 包含 OAuth 在内的子弹窗不当作个人常驻窗口；用户明确在地址栏导航后才转为个人页。
             this.browser.noteTabMeta(targetId, { origin: "external", createdAt: now, lastActiveAt: now });
           }
           // 只有当前前台标签弹出的窗口（如 OAuth 弹窗）且非后台维护期才跟着切到前台；后台标签弹窗不抢用户画面。
@@ -562,7 +568,8 @@ export class ComputerDriver extends EventEmitter {
         } else if (!this.isCreatingInternalTarget()) {
           const allowNoOpener = Boolean(this.control) || Boolean(this.shouldAllowExternalFocus?.());
           this.browser.noteTabMeta(targetId, {
-            origin: this.control ? "user" : "external",
+            // 保活、后台 CLI 可能和人工接管交错；归属不明的窗口不进入个人恢复目录。
+            origin: this.control?.ready && !this.tabManager.isExternalBusy() ? "user" : "external",
             createdAt: now,
             lastActiveAt: now,
           });
@@ -581,7 +588,11 @@ export class ComputerDriver extends EventEmitter {
     await this.browser.browser.send("Target.setDiscoverTargets", { discover: true });
     // 2. 启动时屏幕上只有个人 profile 的首个窗口。
     const [first] = await this.browser.listTabs();
-    if (first) this.browser.screen.noteFront(this.browser.tab(first.id).targetId);
+    if (first) {
+      const tab = this.browser.tab(first.id);
+      if (tab.url === "about:blank") tab.origin = "user";
+      this.browser.screen.noteFront(tab.targetId);
+    }
     this.tabManager.start();
     this.startSessionReaper();
     this.browser.on("event", (event) => {

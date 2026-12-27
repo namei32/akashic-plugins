@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { performance } from "node:perf_hooks";
 
-/** 主 profile 只有这个 owner 能启动；请求与 Turn 阻止空闲回收。 */
+/** 主 profile 只有这个 owner 能启动。默认按需启动后常驻；显式配置空闲回收时仍尊重请求和 Turn。 */
 export class ComputerLifecycle {
   #state = "sleeping";
   error = "";
@@ -16,7 +16,7 @@ export class ComputerLifecycle {
     start,
     stop,
     abandon,
-    idleMs,
+    idleMs = 0,
     onChange = () => {},
     runtimeCommand = "/opt/computer/start.sh",
     runtimeArgs = ["--runtime"],
@@ -32,6 +32,7 @@ export class ComputerLifecycle {
     this.runtimeArgs = runtimeArgs;
     this.stopWaitMs = stopWaitMs;
     this.killWaitMs = killWaitMs;
+    if (idleMs === 0) return;
     this.timer = setInterval(
       () => {
         if (
@@ -302,6 +303,7 @@ async function killProcessGroup(pid, exited, killWaitMs) {
 
 export function duration(name, defaultMs) {
   const value = Number(process.env[name] ?? defaultMs);
+  if (value === 0 && defaultMs === 0) return 0;
   if (!Number.isSafeInteger(value) || value <= 0)
     throw new Error(`${name} must be positive milliseconds`);
   return value;
