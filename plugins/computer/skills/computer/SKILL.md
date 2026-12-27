@@ -17,10 +17,11 @@ There is no desktop: only one Chromium, whose tabs the user watches in the Brows
 If the tool is not visible, call `load_tools` with `{"plugin":"computer"}`. Its exact tool name is
 `computer`.
 
-Bindings persist within this Akashic Session while Computer is awake; a timeout, cancellation, reset,
-idle sleep, or workload restart invalidates them. First use wakes the saved personal profile.
-An active Turn prevents sleep. After the Turn and identity refresh finish, 10 minutes without
-actual input stops the browser. A panel left open does not keep it alive.
+First use wakes the saved personal profile. By default Chromium stays running while idle. Hiding
+the panel stops streaming, not the browser. Idle personal tabs may freeze until used again.
+JS bindings can expire separately after inactivity, timeout, cancellation, reset or restart.
+After restart, list tabs again: eligible personal pages reopen with new IDs, not live DOM or
+anonymous contexts. Site sessions can expire independently; verify login on the site.
 After a script error, bindings and pages remain if input release was confirmed. Read the error and
 API, inspect the current page, and reuse the existing browser. Acquire fresh bindings only when the
 receipt says they were reset or the browser was closed.
