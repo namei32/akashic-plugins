@@ -1,6 +1,6 @@
 import { useStickToBottomContext } from "use-stick-to-bottom";
 import { PureComponent, useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
-import { chatLayout } from "./chat-layout";
+import { useCompactChat } from "./chat-layout";
 import { type TimelineMessage, userInput } from "./message-timeline";
 import { holdTurnRoom, readingPosition } from "./desktop-auto-scroll";
 
@@ -86,9 +86,63 @@ class HistoryPin extends PureComponent<PinProps> {
   render() { return null; }
 }
 
-/** 两端共用预读规则。折叠步骤不一定撑高页面，每次边界前进后都重新判断是否仍在预读区。 */
-export function HistoryBoundary({ direction, edgeId, hasMore, loading, preload, onLoad }: {
+// 短页可能一开始就在观察区内，之后上翻不会再跨过阈值。两种事件都要检查，
+// 每次换页清掉意图，避免程序定位、补页后的滚动补偿或停在底部触发连读。
+function watchReadingEdge(root: HTMLElement, row: HTMLElement, older: boolean, load: () => void) {
+  let near = false;
+  let intentUntil = 0;
+  let disposed = false;
+  let touchY: number | null = null;
+  const check = () => {
+    if (disposed || !near || document.hidden || performance.now() >= intentUntil) return;
+    intentUntil = 0;
+    load();
+  };
+  const move = (delta: number) => {
+    if (!delta) return;
+    intentUntil = (older ? delta < 0 : delta > 0) ? performance.now() + 1200 : 0;
+    check();
+  };
+  const start = (e: TouchEvent) => {
+    intentUntil = 0;
+    touchY = e.touches.length === 1 ? e.touches[0].clientY : null;
+  };
+  const touch = (e: TouchEvent) => {
+    if (e.touches.length !== 1 || touchY === null) return;
+    const delta = touchY - e.touches[0].clientY;
+    if (Math.abs(delta) < 12) return;
+    touchY = e.touches[0].clientY;
+    move(delta);
+  };
+  const wheel = (e: WheelEvent) => { if (!e.ctrlKey) move(e.deltaY); };
+  const key = (e: KeyboardEvent) => {
+    if (e.defaultPrevented || (e.target instanceof Element && e.target.closest('input, textarea, [contenteditable]'))) return;
+    if (["PageUp", "ArrowUp", "Home"].includes(e.key)) move(-1);
+    if (["PageDown", "ArrowDown", "End"].includes(e.key)) move(1);
+  };
+  const margin = Math.max(240, root.clientHeight);
+  const observer = new IntersectionObserver(entries => {
+    near = entries.at(-1)?.isIntersecting ?? false;
+    check();
+  }, { root, rootMargin: older ? `${margin}px 0px 0px` : `0px 0px ${margin}px` });
+  observer.observe(row);
+  root.addEventListener("touchstart", start, { passive: true });
+  root.addEventListener("touchmove", touch, { passive: true });
+  root.addEventListener("wheel", wheel, { passive: true });
+  root.addEventListener("keydown", key);
+  return () => {
+    disposed = true;
+    observer.disconnect();
+    root.removeEventListener("touchstart", start);
+    root.removeEventListener("touchmove", touch);
+    root.removeEventListener("wheel", wheel);
+    root.removeEventListener("keydown", key);
+  };
+}
+
+export function HistoryBoundary({ direction, edgeId, hasMore, loading, preload, recoverCall = false, onLoad }: {
   preload?: TimelineMessage[];
+  recoverCall?: boolean;
   direction: "older" | "newer";
   edgeId: string | undefined;
   hasMore: boolean;
@@ -96,6 +150,9 @@ export function HistoryBoundary({ direction, edgeId, hasMore, loading, preload, 
   onLoad: (preloadSize?: number) => Promise<void>;
 }) {
   const older = direction === "older";
+  const compact = useCompactChat();
+  const filled = useRef(false);
+  const canPreload = Boolean(preload);
   const { scrollRef } = useStickToBottomContext();
   const rowRef = useRef<HTMLDivElement>(null);
   const latest = useRef({ onLoad, loading });
@@ -122,25 +179,35 @@ export function HistoryBoundary({ direction, edgeId, hasMore, loading, preload, 
     const row = rowRef.current;
     const root = scrollRef.current;
     if (failed || loading || !hasMore || !row || !root || typeof IntersectionObserver === "undefined") return;
-    // 快速连续上翻时提前接下一页。短会话不让预读区覆盖整列，查找窗口只在接近边界时补页。
-    const distance = older && preload ? Math.min(root.scrollHeight / 2, root.clientHeight * 16) : root.clientHeight * 0.8;
+    if (compact) {
+      // 重连时工具结果可能先于其调用进入尾页，等待回复时也要补回调用。
+      // 与空闲首屏填充共用一次机会，不能因为又碰到一个跨页调用就连读。
+      if (older && !filled.current && !document.hidden && root.clientHeight > 0
+        && (recoverCall || (canPreload && root.scrollHeight <= root.clientHeight + 1))) {
+        filled.current = true;
+        void load();
+        return;
+      }
+      return watchReadingEdge(root, row, older, load);
+    }
+    // 桌面快速连续上翻时提前接下一页。
+    const distance = older && canPreload ? Math.min(root.scrollHeight / 2, root.clientHeight * 16) : root.clientHeight * 0.8;
     const margin = Math.max(240, Math.round(distance));
     const observer = new IntersectionObserver((entries) => {
       if (entries.some((entry) => entry.isIntersecting)) void load();
     }, { root, rootMargin: older ? `${margin}px 0px 0px` : `0px 0px ${margin}px` });
     observer.observe(row);
     return () => observer.disconnect();
-  }, [failed, hasMore, load, loading, older, preload, scrollRef]);
+  }, [failed, hasMore, load, loading, older, canPreload, recoverCall, compact, scrollRef]);
 
   useEffect(() => {
     // 按近期每轮的行数估算还要读多少。最后一页照常对齐到提问。
     const scroller = scrollRef.current;
-    if (!scroller || !preload || loading || !hasMore || failed) return;
-    const compact = chatLayout().compact;
+    if (compact || !scroller || !preload || loading || !hasMore || failed) return;
     const turns = preload.filter(userInput).length;
     const connection = (navigator as { connection?: { saveData?: boolean } }).connection;
-    const remaining = (compact ? 64 : 128) - turns;
-    const room = (compact ? 1920 : 3072) - preload.length;
+    const remaining = 128 - turns;
+    const room = 3072 - preload.length;
     if (!turns || connection?.saveData) return;
     const size = Math.min(200, room, Math.ceil(remaining * preload.length / turns));
     // 一页已经接近目标时不再为最后几条单独发请求。
@@ -158,7 +225,7 @@ export function HistoryBoundary({ direction, edgeId, hasMore, loading, preload, 
       scroller.removeEventListener("scroll", schedule);
       document.removeEventListener("visibilitychange", schedule);
     };
-  }, [preload, loading, hasMore, failed, load, scrollRef]);
+  }, [preload, loading, hasMore, failed, load, scrollRef, compact]);
 
   const pin = older ? <HistoryPin edgeId={edgeId} scrollRef={scrollRef} /> : null;
   if (!hasMore) return <>{pin}<p className="desktop-history-start">对话开头</p></>;

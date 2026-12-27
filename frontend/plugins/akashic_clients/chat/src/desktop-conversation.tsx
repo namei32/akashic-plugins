@@ -17,7 +17,7 @@ import { ChatMessageView, TimelineMessageView } from "./message-view";
 import { Disclosure } from "./tool-result-view";
 import { StreamProjectionStore } from "./stream-projection";
 import type { ChatStatus } from "./web-chat-status";
-import { chatLayout } from "./chat-layout";
+import { chatLayout, useCompactChat } from "./chat-layout";
 import { webTurnTrace } from "./web-turn-trace";
 
 const EAGER_MESSAGES = 120;
@@ -380,8 +380,8 @@ const TimelineRows = React.memo(function TimelineRows({
   const groups = useMemo(() => timelineReplyGroups(messages, activities, replySynced), [messages, activities, replySynced]);
   const inputStarts = useMemo(() => timelineInputStarts(messages), [messages]);
   const refreshTokens = useMemo(() => timelineSourceRefreshTokens(messages, activities, refresh), [messages, activities, refresh]);
-  const visibleMessages = useMemo(() => timelineVisibleMessages(messages, groups), [messages, groups]);
   const failures = useMemo(() => timelineFailureRetries(messages), [messages]);
+  const visibleMessages = useMemo(() => timelineVisibleMessages(messages, groups, byId, failures), [messages, groups, byId, failures]);
   const dayBreaks = useMemo(() => {
     const breaks = new Map<string, string>();
     let previous = "";
@@ -393,7 +393,7 @@ const TimelineRows = React.memo(function TimelineRows({
     }
     return breaks;
   }, [visibleMessages]);
-  const anchorIndexes = useMemo(() => timelineAnchorIndexes(messages, groups), [messages, groups]);
+  const anchorIndexes = useMemo(() => timelineAnchorIndexes(messages, groups, visibleMessages), [messages, groups, visibleMessages]);
   // 每条输出所在轮次的开始时间：同来源最近一条用户输入。
   const turnStarts = useMemo(() => {
     const starts = new Map<string, string>();
@@ -448,7 +448,15 @@ const TimelineRows = React.memo(function TimelineRows({
   }, [onNavigate, standalone]);
   // 补到第一页也保留分帧挂载和布局隔离，排版时由 HistoryPin 保持阅读位置。
   const watch = useHistoryRows();
-  const settledFrom = visibleMessages.length - (standalone ? EAGER_MESSAGES : LIVE_TAIL_MESSAGES);
+  const compact = useCompactChat();
+  // 整页都是几句短文本时，一次排好比先估高再逐个补正文便宜。长回复、工具和代码仍按屏调度。
+  const lightPage = compact && messages.length <= LIVE_TAIL_MESSAGES && messages.every(({ body, attachments }) => {
+    if (attachments.length || body.kind === "control" || body.parts.length !== 1) return false;
+    const part = body.parts[0];
+    return !("display" in part) && part.kind === "text" && part.value.length <= 160 && !part.value.includes("\n");
+  });
+  const eagerCount = compact && !lightPage ? 4 : LIVE_TAIL_MESSAGES;
+  const settledFrom = visibleMessages.length - (standalone ? EAGER_MESSAGES : eagerCount);
   const findIndex = findMessageId ? anchorIndexes.get(findMessageId) : undefined;
   return <>{visibleMessages.map((message, index) => {
     const partOnly = isPartOnlyMessage(message);

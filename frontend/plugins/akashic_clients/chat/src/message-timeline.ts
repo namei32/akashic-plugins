@@ -160,8 +160,33 @@ export function readTimelineMessage(value: unknown): TimelineMessage {
   return message as unknown as TimelineMessage;
 }
 
+// 页和实时帧已经校验过顺序。连续追加/前插只查新行，索引随新数组转交，
+// 不改变已交给 React 的快照；旧分支再次合并时重建，不共享可变的集合。
+const timelineIds = new WeakMap<TimelineMessage[], Set<string>>();
+
 /** 保持 seq 顺序并发现跨页身份冲突；正常重叠只保留一份。 */
 export function mergeTimelineMessages(current: TimelineMessage[], incoming: TimelineMessage[]): TimelineMessage[] {
+  if (!incoming.length) return current;
+  const first = incoming[0];
+  const append = !current.length || first.seq > current[current.length - 1].seq;
+  const disjoint = append || incoming[incoming.length - 1].seq < current[0].seq;
+  if (disjoint && incoming.every((row, i) => !i || row.seq > incoming[i - 1].seq)) {
+    const ids = timelineIds.get(current) ?? new Set(current.map((row) => row.id));
+    const session = current[0]?.session_id ?? first.session_id;
+    const added = new Set<string>();
+    for (const row of incoming) {
+      if (row.session_id !== session || ids.has(row.id) || added.has(row.id)) throw new Error("历史消息分页身份冲突");
+      added.add(row.id);
+    }
+    const next = append ? current.concat(incoming) : incoming.concat(current);
+    timelineIds.delete(current);
+    for (const id of added) ids.add(id);
+    timelineIds.set(next, ids);
+    const index = sourceIndexes.get(current);
+    if (append && index) sourceIndexes.set(next, extendSourceIndex(incoming, index));
+    return next;
+  }
+  // 查找窗口与尾页可能重叠，仍逐条核对 ID、seq、正文和元数据。
   const byId = new Map(current.map((row) => [row.id, row]));
   const bySeq = new Map(current.map((row) => [row.seq, row.id]));
   const sessionId = current[0]?.session_id ?? incoming[0]?.session_id;
@@ -187,8 +212,7 @@ function messageFacts(message: Omit<TimelineMessage, "metadata">) {
   if (message.body.kind !== "tool_result") return message;
   return { ...message, body: { ...message.body, parts: message.body.parts.map((part) => {
     if (!("display" in part) || part.display !== "data") return part;
-    const { rendered: _rendered, ...facts } = part;
-    return facts;
+    return { ...part, rendered: undefined };
   }) } };
 }
 
@@ -416,8 +440,9 @@ export function isTimelineMessageVisible(message: TimelineMessage): boolean {
 }
 
 /** 隐藏行沿原始顺序定位后续可见行；末尾隐藏行使用前一可见行。 */
-export function timelineAnchorIndexes(messages: TimelineMessage[], groups = timelineReplyGroups(messages)): Map<string, number> {
-  const visibleIds = new Set(timelineVisibleMessages(messages, groups).map((message) => message.id));
+export function timelineAnchorIndexes(messages: TimelineMessage[], groups = timelineReplyGroups(messages),
+  visible = timelineVisibleMessages(messages, groups)): Map<string, number> {
+  const visibleIds = new Set(visible.map((message) => message.id));
   const indexes = new Map<string, number>();
   const pending: string[] = [];
   let index = -1;
@@ -446,20 +471,49 @@ export function timelineAnchorIndexes(messages: TimelineMessage[], groups = time
   return indexes;
 }
 
+// 活动回复和静态时间线复用同一快照。追加只读新行；没有工具结果时沿用原工具表，
+// 第一条新结果到达才复制。前插和重叠页可能改写起点或展示数据，走重新构建。
+interface SourceIndex {
+  tools: Map<string, TimelineMessage>;
+  starts: Map<string, number>;
+  heads: Map<string, number>;
+}
+const sourceIndexes = new WeakMap<TimelineMessage[], SourceIndex>();
+
+function extendSourceIndex(rows: TimelineMessage[], previous?: SourceIndex): SourceIndex {
+  let tools = previous?.tools ?? new Map<string, TimelineMessage>();
+  const starts = new Map(previous?.starts);
+  const heads = new Map(previous?.heads);
+  for (const row of rows) {
+    const key = timelineSourceKey(row);
+    heads.set(key, row.seq);
+    if (userInput(row) && !starts.has(key)) starts.set(key, row.seq);
+    if (row.body.kind === "tool_result") {
+      if (tools === previous?.tools) tools = new Map(tools);
+      const ref = row.body.call_ref;
+      tools.set(ref.message_id + ":" + ref.part_index, row);
+    }
+  }
+  return { tools, starts, heads };
+}
+
+function sourceIndex(messages: TimelineMessage[]) {
+  let index = sourceIndexes.get(messages);
+  if (!index) {
+    index = extendSourceIndex(messages);
+    sourceIndexes.set(messages, index);
+  }
+  return index;
+}
+
 /** 结果按原调用引用索引，展示层不推测工具是否完成。 */
 export function timelineToolResults(messages: TimelineMessage[]): Map<string, TimelineMessage> {
-  return new Map(messages.flatMap((message) => message.body.kind === "tool_result"
-    ? [[`${message.body.call_ref.message_id}:${message.body.call_ref.part_index}`, message] as const] : []));
+  return sourceIndex(messages).tools;
 }
 
 /** 实时召回槽位只由已接纳的用户 Input 持有。 */
 export function timelineInputStarts(messages: TimelineMessage[]): Map<string, number> {
-  const starts = new Map<string, number>();
-  for (const message of messages) {
-    const key = timelineSourceKey(message);
-    if (userInput(message) && !starts.has(key)) starts.set(key, message.seq);
-  }
-  return starts;
+  return sourceIndex(messages).starts;
 }
 
 export function timelineSourceKey(value: { session_id: string; source: string }): string {
@@ -473,8 +527,7 @@ export function needsBeforeReasoningFallback(message: TimelineMessage, inputStar
 
 /** 同来源提交进度与预览身份使事实失效；逐 token 正文不参与。 */
 export function timelineSourceRefreshTokens(messages: TimelineMessage[], activities: ReplyActivity[], refresh: number): Map<string, string> {
-  const heads = new Map<string, number>();
-  for (const message of messages) heads.set(timelineSourceKey(message), message.seq);
+  const { heads } = sourceIndex(messages);
   const previews = new Map<string, unknown[]>();
   for (const activity of activities) {
     const key = timelineSourceKey(activity);
@@ -726,9 +779,9 @@ function timelineInlineReplies(messages: TimelineMessage[]) {
 }
 
 /** 已加载的工具结果在原调用面板中展示；缺少调用的分页仍保留结果行。 */
-export function timelineVisibleMessages(messages: TimelineMessage[], groups = timelineReplyGroups(messages)): TimelineMessage[] {
-  const byId = new Map(messages.map((message) => [message.id, message]));
-  const { superseded } = timelineFailureRetries(messages);
+export function timelineVisibleMessages(messages: TimelineMessage[], groups = timelineReplyGroups(messages),
+  byId = new Map(messages.map((message) => [message.id, message])),
+  { superseded } = timelineFailureRetries(messages)): TimelineMessage[] {
   return messages.filter((message) => {
     if (superseded.has(message.id)) return false;
     if (groups.moved.has(message.id) && !message.attachments.length) return false;

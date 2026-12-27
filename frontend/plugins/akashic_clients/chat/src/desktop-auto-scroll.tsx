@@ -859,6 +859,7 @@ export function TurnRail({ revision, timeline }: { revision: string; timeline?: 
 
 interface ReadingPosition {
   id: string;
+  seq?: number;
   offset: number;
 }
 
@@ -884,7 +885,8 @@ export function readingPosition(scroller: HTMLElement): ReadingPosition | null {
   const top = box.top + readingTopInset(scroller);
   for (const dy of [2, 24, 48]) {
     const hit = document.elementFromPoint(x, top + dy)?.closest<HTMLElement>(".web-message-anchor[data-message-id]");
-    if (hit && scroller.contains(hit)) return { id: hit.dataset.messageId ?? "", offset: hit.getBoundingClientRect().top - box.top };
+    if (hit && scroller.contains(hit)) return { id: hit.dataset.messageId ?? "", seq: Number(hit.dataset.messageSeq),
+      offset: hit.getBoundingClientRect().top - box.top };
   }
   return null;
 }
@@ -894,7 +896,12 @@ type RestoreTarget =
   | { kind: "last-turn" };
 
 /** 切走再切回会话时：有明确上翻阅读位置则回到原位，否则与发完消息后一致，停留在用户最后一条消息顶部而非对话底部。 */
-export function SessionReadingMemory({ sessionId, ready, loading = false }: { sessionId: string; ready: string; loading?: boolean }) {
+export function SessionReadingMemory({ sessionId, ready, loading = false, firstSeq, reveal, onError, inWindow }: {
+  sessionId: string; ready: string; loading?: boolean; firstSeq?: number;
+  reveal?: (seq: number, signal: AbortSignal) => Promise<void>;
+  onError?: (error: unknown) => void;
+  inWindow?: boolean;
+}) {
   const { contentRef, scrollRef, stopScroll } = useStickToBottomContext();
   const restoringRef = useRef<RestoreTarget | null>(null);
   // 逐帧恢复进行中：压回位置产生的滚动不是用户在读，不能记成阅读位置。
@@ -910,10 +917,34 @@ export function SessionReadingMemory({ sessionId, ready, loading = false }: { se
     restoringRef.current = saved ? { kind: "saved", position: saved } : { kind: "last-turn" };
   }, [sessionId]);
 
+  // 热缓存可能已裁掉旧页，冷会话也只拿到尾页。复用查找的双向窗口，不能为了
+  // 找一条锚点从尾部连续翻页。尾部新增不应取消读取，用户接管或切换会话时则中止。
+  const hasRows = Boolean(ready);
+  useEffect(() => {
+    const target = restoringRef.current;
+    if (!hasRows || loading || inWindow || !reveal || firstSeq === undefined || target?.kind !== "saved") return;
+    const seq = target.position.seq;
+    if (seq === undefined || !Number.isSafeInteger(seq) || seq < 0 || seq >= firstSeq) return;
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    const inputs = ["wheel", "touchmove", "keydown", "pointerdown"] as const;
+    inputs.forEach((type) => window.addEventListener(type, cancel, { passive: true, capture: true, signal: controller.signal }));
+    void reveal(seq, controller.signal).catch((error: unknown) => {
+      if (!controller.signal.aborted && restoringRef.current === target) {
+        restoringRef.current = null;
+        applyingRef.current = false;
+        onError?.(error);
+      }
+    });
+    return cancel;
+  }, [firstSeq, hasRows, inWindow, loading, onError, reveal, sessionId]);
+
   // 必要 effect：消息就绪后恢复定位；虚拟占位与流式布局会让首次定位漂移，逐帧校正到稳定
   useLayoutEffect(() => {
     const target = restoringRef.current;
     if (!target || !ready) return;
+    const seq = target.kind === "saved" ? target.position.seq : undefined;
+    const waitingForPage = reveal && !inWindow && seq !== undefined && seq >= 0 && firstSeq !== undefined && seq < firstSeq;
     applyingRef.current = true;
     // 1. 会话之间切换时滚动区是同一个节点；从首页（还没有对话区）切回时它才挂载，ref 与目标消息都可能晚一帧出现。
     //    每帧重新取滚动区与锚点，找不到就等下一帧，不立即放弃。
@@ -967,9 +998,9 @@ export function SessionReadingMemory({ sessionId, ready, loading = false }: { se
     };
     // 首次打开在绘制前定位。恢复旧行可能需要同步挂载正文，等提交结束再做。
     if (target.kind === "last-turn") step();
-    else frame = window.requestAnimationFrame(step);
+    else if (!waitingForPage) frame = window.requestAnimationFrame(step);
     return () => finish(false);
-  }, [contentRef, loading, ready, scrollRef, stopScroll]);
+  }, [contentRef, firstSeq, inWindow, loading, ready, reveal, scrollRef, sessionId, stopScroll]);
 
   // 必要 effect：随滚动记录阅读位置（合并到每帧一次）；等待恢复与逐帧恢复期间都不覆盖。
   // 切换期间旧消息被清空时会话 id 可能还没变；只在消息确实属于当前会话（ready）时记录，免得清空引起的滚动抹掉旧位置。
@@ -981,12 +1012,13 @@ export function SessionReadingMemory({ sessionId, ready, loading = false }: { se
       frame = 0;
       if (restoringRef.current || applyingRef.current) return;
       const gap = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-      if (gap <= 80) {
+      // 双向阅读窗口的末尾并不是真正的会话尾部。
+      if (!inWindow && gap <= 80) {
         readingPositions.delete(sessionId);
         return;
       }
       // 停留在默认锚定的最后一轮用户消息顶部时不覆写手动阅读记录，免得后台来新一轮后仍锁在旧一轮。
-      if (scroller.dataset.turnAnchored === "true") {
+      if (!inWindow && scroller.dataset.turnAnchored === "true") {
         const start = latestTurnStart(scroller);
         if (start && Math.abs(offsetToReadingTop(scroller, start)) <= 16) {
           readingPositions.delete(sessionId);
@@ -1002,7 +1034,7 @@ export function SessionReadingMemory({ sessionId, ready, loading = false }: { se
       window.cancelAnimationFrame(frame);
       scroller.removeEventListener("scroll", onScroll);
     };
-  }, [ready, scrollRef, sessionId]);
+  }, [inWindow, ready, scrollRef, sessionId]);
 
   return null;
 }
