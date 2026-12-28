@@ -134,6 +134,32 @@ interface ActivePaneRef {
 
 const EMPTY_ITEMS: ChatItem[] = [];
 
+interface PendingInput {
+  target: string;
+  item: ChatItem;
+  knownIds: ReadonlySet<string>;
+}
+
+// 同一条日志可能由 HTTP 和 WS 各送一次。每个新 id 只能接替同窗格的一条同文输入。
+function reconcileInputs(queue: PendingInput[], target: string, incoming: readonly ChatItem[], older: boolean) {
+  let next = queue;
+  for (const row of incoming) {
+    if (!next.length) break;
+    if (row.kind !== "user") continue;
+    const text = (row.text ?? "").replace(/\r\n?/g, "\n").trim();
+    const matches = (entry: PendingInput) =>
+      entry.target === target && !entry.knownIds.has(row.id) && entry.item.text === text;
+    const first = next.find(matches);
+    if (!first) continue;
+    next = next.flatMap((entry) => {
+      if (!older && entry === first) return [];
+      if (!matches(entry)) return [entry];
+      return [{ ...entry, knownIds: new Set(entry.knownIds).add(row.id) }];
+    });
+  }
+  return next;
+}
+
 interface PaneCacheEntry {
   items: ChatItem[];
   startOffset: number;
@@ -197,10 +223,10 @@ function HerdrSpaceApp({
   const [catalogMap, setCatalogMap] = useState<Record<string, ModelCatalog>>({});
   const [catalogGeneration, setCatalogGeneration] = useState(0);
   const forceCatalogRefreshRef = useRef(false);
-  const [optimistic, setOptimistic] = useState<{ target: string; item: ChatItem; knownIds: Set<string> } | null>(null);
+  const [pendingInputs, setPendingInputs] = useState<PendingInput[]>([]);
   const [readState, setReadState] = useState<"loading" | "ready" | "unavailable">("loading");
   const [paneStatus, setPaneStatus] = useState("idle");
-  const [busySend, setBusySend] = useState(false);
+  const [sending, setSending] = useState(0);
   const [stopping, setStopping] = useState(false);
   const [busyAnswer, setBusyAnswer] = useState(false);
   const [machinesModalOpen, setMachinesModalOpen] = useState(false);
@@ -482,6 +508,9 @@ function HerdrSpaceApp({
       setReadState("ready");
 
       const incoming = res.items ?? [];
+      if (incoming.length) {
+        setPendingInputs((queue) => reconcileInputs(queue, "herdr:" + key, incoming, mode === "older"));
+      }
       const shouldReplace = mode === "tail" || Boolean(res.reset) || pathSwitched;
       if (shouldReplace || incoming.length > 0) {
         setTranscript((current) => {
@@ -919,7 +948,6 @@ function HerdrSpaceApp({
     setApproval(null);
     setPendingModel(null);
     setPendingPermission(null);
-    setOptimistic(null);
     setActionErr("");
     setPaneStatus("idle");
     setStopping(false);
@@ -936,7 +964,6 @@ function HerdrSpaceApp({
 
   const handleSelectSession = useCallback(
     (machine: HerdrMachineMeta, project: HerdrProjectMeta, session: HerdrSessionMeta) => {
-      setOptimistic(null);
       setFindOpen(false);
       setActive((prev) =>
         prev &&
@@ -973,6 +1000,7 @@ function HerdrSpaceApp({
     async (machineId: string, paneId: string) => {
       try {
         await api.closeSession(machineId, paneId);
+        setPendingInputs((queue) => queue.filter((entry) => entry.target !== "herdr:" + machineId + "/" + paneId));
         paneCacheRef.current.delete(`${machineId}/${paneId}`);
         if (activeRef.current?.machineId === machineId && activeRef.current?.paneId === paneId) {
           handleStartNew(machineId);
@@ -1063,13 +1091,16 @@ function HerdrSpaceApp({
       : "";
 
   const handleSend: ConversationSurfaceState["send"] = async (text, files) => {
-    setBusySend(true);
+    setSending((count) => count + 1);
     setActionErr("");
-    setOptimistic({
+    const localId = createLocalId();
+    const body = text.replace(/\r\n?/g, "\n").trim() || (files.length ? "请查看以下图片附件：" : "");
+    const pending: PendingInput = {
       target: surfaceId,
-      knownIds: new Set(items.map(({ id }) => id)),
-      item: { id: createLocalId(), kind: "user", text, time: new Date().toISOString() },
-    });
+      knownIds: new Set(items.filter((row) => row.kind === "user").map((row) => row.id)),
+      item: { id: localId, kind: "user", text: body, time: new Date().toISOString() },
+    };
+    setPendingInputs((queue) => [...queue, pending]);
     try {
       const machineId = active?.machineId ?? selection.machineId;
       if (!active && selection.model && !chosenModel) {
@@ -1082,6 +1113,13 @@ function HerdrSpaceApp({
         imagePaths.push(
           (await api.uploadImage(machineId, new File([blob], file.filename ?? "image.png", { type: file.mediaType }))).path,
         );
+      }
+      if (imagePaths.length) {
+        // 与服务端写入终端的文本对齐，带相同文字的不同图片各自确认。
+        const fullText = [body, "", ...imagePaths.map((path) => "附件图片路径: " + path)].join("\n");
+        setPendingInputs((queue) => queue.map((entry) => entry.item.id === localId
+          ? { ...entry, item: { ...entry.item, text: fullText, images: imagePaths } }
+          : entry));
       }
       if (!active) {
         const effectiveEffort = chosenModel ? selection.effort : "";
@@ -1103,8 +1141,8 @@ function HerdrSpaceApp({
         if (chosenModel) {
           setPaneSettings((previous) => ({ ...previous, [key]: { model: chosenModel, effort: effectiveEffort } }));
         }
+        setPendingInputs((queue) => queue.map((entry) => entry.item.id === localId ? { ...entry, target: id } : entry));
         if (!activeRef.current) {
-          setOptimistic((prev) => (prev?.target === surfaceId ? { ...prev, target: id } : prev));
           setActive({ machineId: res.machine_id, workspaceId: res.workspace_id, paneId: res.pane_id });
         }
         void loadFleet(true);
@@ -1114,27 +1152,12 @@ function HerdrSpaceApp({
       void pollChat(active, false);
       return undefined;
     } catch (issue) {
-      setOptimistic((prev) => (prev?.target === surfaceId ? null : prev));
+      setPendingInputs((queue) => queue.filter((entry) => entry.item.id !== localId));
       throw issue;
     } finally {
-      setBusySend(false);
+      setSending((count) => count - 1);
     }
   };
-
-  const handleSteer = useCallback(
-    async (text: string): Promise<boolean> => {
-      if (!active || !text.trim()) return false;
-      try {
-        await api.sendPrompt(active.machineId, active.paneId, text.trim(), []);
-        void pollChat(active, false);
-        return true;
-      } catch (e) {
-        setActionErr(e instanceof Error ? e.message : String(e));
-        return false;
-      }
-    },
-    [active, api, pollChat],
-  );
 
   const handleAnswer = async (body: {
     option?: number;
@@ -1158,15 +1181,11 @@ function HerdrSpaceApp({
     }
   };
 
-  const pendingVisible =
-    optimistic &&
-    optimistic.target === surfaceId &&
-    !items.some((item) => item.kind === "user" && !optimistic.knownIds.has(item.id));
-  const isRunning = busySend || paneStatus === "working";
-  const displayedItems = useMemo(
-    () => (pendingVisible && optimistic ? [...items, optimistic.item] : items),
-    [items, optimistic, pendingVisible],
-  );
+  const isRunning = sending > 0 || paneStatus === "working";
+  const displayedItems = useMemo(() => {
+    const pending = pendingInputs.filter((entry) => entry.target === surfaceId);
+    return pending.length ? [...items, ...pending.map((entry) => entry.item)] : items;
+  }, [items, pendingInputs, surfaceId]);
   const timeline = useMemo(
     () => toTimeline(displayedItems, surfaceId, isRunning),
     [displayedItems, surfaceId, isRunning],
@@ -1401,6 +1420,12 @@ function HerdrSpaceApp({
     [],
   );
 
+  // 插话与正常发送走同一条回显路径。失败直接抛给输入框恢复草稿，返回 false 会触发二次发送。
+  const handleSteer = useCallback(async (text: string) => {
+    await stableSend(text.trim(), []);
+    return true;
+  }, [stableSend]);
+
   const handleAnswerRef = useRef(handleAnswer);
   handleAnswerRef.current = handleAnswer;
   const stableAnswer = useCallback(
@@ -1632,7 +1657,7 @@ function HerdrSpaceApp({
       stopping,
       canSend: surfaceCanSend,
       send: stableSend,
-      onSteer: active && isRunning ? handleSteer : undefined,
+      onSteer: active && isRunning && surfaceCanSend ? handleSteer : undefined,
       stop: active && paneStatus === "working" ? handleStop : undefined,
       hasOlder: Boolean(active && hasOlder),
       loadingOlder,

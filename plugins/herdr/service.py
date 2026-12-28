@@ -40,6 +40,7 @@ from .blocked import (
     agy_write_in_ready,
     build_answer_steps,
     classify_visible_screen,
+    detect_codex_question,
     detect_missed_blocker,
     has_empty_composer,
     is_startup_waiting_screen,
@@ -677,9 +678,12 @@ class HerdrService:
                     re.match(r"^⚑\s*\d+\s+needs? you\b", str(sess.get("terminal_title") or ""))
                 )
                 blocked = sess.get("agent_status") == "blocked"
-                if not (w or needs_input or (blocked and sess.get("agent") == "agy")):
+                codex_waiting = sess.get("agent") == "codex" and not blocked and bool(
+                    re.match(r"^(?:\[\s*[!.]\s*\]\s*)?Action Required\b", str(sess.get("terminal_title") or ""))
+                )
+                if not (w or needs_input or codex_waiting or (blocked and sess.get("agent") == "agy")):
                     continue
-                if not blocked and sess.get("agent_status") not in ("idle", "unknown", "done"):
+                if not blocked and not codex_waiting and sess.get("agent_status") not in ("idle", "unknown", "done"):
                     continue
                 try:
                     vis = await client.call(
@@ -691,7 +695,9 @@ class HerdrService:
                 if not vis_text:
                     continue
                 allow_generic = needs_input or bool(w and not w.seen_working and not w.seen_seq_advance)
-                prompt = parse_blocked_screen(vis_text) if blocked else detect_missed_blocker(vis_text, allow_generic=allow_generic)
+                prompt = detect_codex_question(vis_text) if codex_waiting else None
+                if not prompt and (not codex_waiting or (w and sess.get("agent_status") != "working")):
+                    prompt = parse_blocked_screen(vis_text) if blocked else detect_missed_blocker(vis_text, allow_generic=allow_generic)
                 if prompt:
                     sess["agent_status"] = "blocked"
                     q = str(prompt.get("question") or "").strip()
@@ -1928,11 +1934,16 @@ class HerdrService:
             self._schedule_pending_drain(machine_id, pane_id)
 
         approval: dict[str, Any] | None = None
-        if status == "blocked" or (not transcript_path and status != "working"):
+        check_screen = status == "blocked" or (not transcript_path and status != "working")
+        # 已经有日志的 Codex 也可能仍报 working/done。只对当前聊天补查，不扫描历史页或其他窗格。
+        check_question = agent == "codex" and before < 0 and not pane.get("exited")
+        if check_screen or check_question:
             try:
                 vis = await client.call("pane.read", {"pane_id": pane_id, "source": "visible", "format": "text"}, timeout=4.0)
                 vis_text = str((vis.get("read") or {}).get("text") or "")
-                approval = parse_blocked_screen(vis_text)
+                approval = parse_blocked_screen(vis_text) if check_screen else detect_codex_question(vis_text)
+                if approval and check_question:
+                    status = "blocked"
                 if not approval and status == "blocked" and vis_text.strip():
                     # 防止 herdr 守护进程因 Codex 底部 warning/运行状态误报 blocked 而伪造无法解除的假确认卡
                     screen_state = classify_visible_screen(vis_text)

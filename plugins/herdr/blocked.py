@@ -33,6 +33,11 @@ _ALWAYS_ALLOW_RE = re.compile(r"(?:\balways\b|don'?t\s+ask|for\s+this\s+session|
 _CUSTOM_INPUT_RE = re.compile(
     r"^(?:(?:no,\s*)?type\s+something\b|write-in[.…]*$|输入自定义|其他[（(]请(?:输入|说明))", re.IGNORECASE,
 )
+_CODEX_QUESTION = re.compile(
+    r"^(Question \d+/\d+(?: \(\d+ unanswered\))?)(?:\s*·\s*auto-resolves in [\dmsh ]+)?$",
+    re.IGNORECASE,
+)
+_CODEX_ANSWER_HINT = re.compile(r"\benter to submit (?:answer|all)\b", re.IGNORECASE)
 _AGY_QUESTION = re.compile(r"^Question \d+/\d+\s*:")
 _AGY_NUMBER = re.compile(r"^[>❯›]?\s*\d+[.)](?:\s|$)")
 _STARTUP_WAITING_RE = re.compile(r"^\s*Waiting\s+for\s+startup(?:\s*[·•]\s*esc\s+cancel)?\s*$", re.IGNORECASE)
@@ -277,9 +282,38 @@ def _join_question_lines(lines: list[str]) -> list[str]:
     return result
 
 
+def _codex_question(menu: list[str]) -> list[str] | None:
+    """只认当前题头和底部操作栏。滚动历史和自动提交倒计时不属于题目身份。"""
+    lines = [line for line in menu if line.strip()]
+    footer = " ".join(" ".join(lines[-3:]).split()).lower()
+    if not _CODEX_ANSWER_HINT.search(footer) or not footer.endswith("esc to interrupt"):
+        return None
+    for i in range(len(lines) - 1, -1, -1):
+        header = _CODEX_QUESTION.fullmatch(lines[i].strip())
+        if header:
+            return [header[1], *lines[i + 1:]]
+    return None
+
+
+def detect_codex_question(visible_text: str) -> dict[str, Any] | None:
+    """终端状态可能迟于菜单。补判只放行带编号光标的 Codex 实时问题。"""
+    _, menu = _dialog_lines(visible_text)
+    question = _codex_question(menu)
+    if not question:
+        return None
+    prompt = _parse_menu([], question)
+    if prompt and prompt["kind"] == "choices" and prompt["cursor"] is not None and not prompt["multi_select"]:
+        return prompt
+    return None
+
+
 def parse_blocked_screen(visible_text: str) -> dict[str, Any] | None:
     """从 Herdr pane.read(source='visible') 识别等待用户确认的编号选项或 Y/N 审批。"""
     before_input, menu = _dialog_lines(visible_text)
+    return _parse_menu(before_input, _codex_question(menu) or menu)
+
+
+def _parse_menu(before_input: list[str], menu: list[str]) -> dict[str, Any] | None:
     tail = _join_question_lines(menu)
 
     best: dict[str, Any] | None = None
@@ -317,7 +351,10 @@ def parse_blocked_screen(visible_text: str) -> dict[str, Any] | None:
 
     if best:
         before = tail[: best["start"]]
-        question, context = _pick_question(before)
+        if len(before) > 1 and _CODEX_QUESTION.fullmatch(before[0]):
+            question, context = " ".join(line.strip() for line in before[1:]), before[0]
+        else:
+            question, context = _pick_question(before)
         hints = next((ln.strip() for ln in tail[best["end"] + 1 :] if _HINT_RE.search(ln)), "")
         has_cursor = any(o["selected"] for o in best["options"])
         # 防止把普通对话里的编号清单误判为交互审批卡：至少具备光标、按键提示或明确询问语境。
