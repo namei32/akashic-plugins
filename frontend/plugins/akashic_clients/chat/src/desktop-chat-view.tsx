@@ -9,6 +9,7 @@ import {
   timelineReplyGroups,
   timelineSourceKey,
   timelineSourceRefreshTokens,
+  collectInlineImageHandles,
   timelineToolResults,
   type ReplyActivity,
   type TimelineReply,
@@ -69,6 +70,7 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
     committed: new Set(liveTimeline.map((message) => message.id)),
     inputStarts: timelineInputStarts(liveTimeline),
     toolResults: timelineToolResults(liveTimeline),
+    inlineImages: collectInlineImageHandles(liveTimeline),
   }), [liveTimeline]);
   const liveGroups = useMemo(() => liveTimeline && ({
     active: timelineReplyGroups(liveTimeline, shownActivities).active,

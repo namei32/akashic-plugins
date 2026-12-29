@@ -1626,10 +1626,10 @@ class MessageReader:
             # 逐个跳到下一个来源名：每个来源一次索引查找；DISTINCT 会扫遍整个 Session 的索引项。
             rows = self._log._connection.execute(
                 "WITH RECURSIVE names(source) AS ("
-                "SELECT (SELECT source FROM messages WHERE session_key=?1 ORDER BY source LIMIT 1) "
-                "UNION ALL SELECT (SELECT source FROM messages WHERE session_key=?1 AND source>names.source "
+                "SELECT (SELECT source FROM messages WHERE session_key=? ORDER BY source LIMIT 1) "
+                "UNION ALL SELECT (SELECT source FROM messages WHERE session_key=? AND source>names.source "
                 "ORDER BY source LIMIT 1) FROM names WHERE names.source IS NOT NULL) "
-                "SELECT source FROM names WHERE source IS NOT NULL", (self._session_id,),
+                "SELECT source FROM names WHERE source IS NOT NULL", (self._session_id, self._session_id),
             ).fetchall()
         return frozenset(row[0] for row in rows)
 
@@ -1648,13 +1648,13 @@ class MessageReader:
         with self._log._read(snapshot=False):
             rows = self._log._connection.execute(
                 "WITH RECURSIVE names(source) AS ("
-                "SELECT (SELECT source FROM messages WHERE session_key=?1 ORDER BY source LIMIT 1) "
-                "UNION ALL SELECT (SELECT source FROM messages WHERE session_key=?1 AND source>names.source "
+                "SELECT (SELECT source FROM messages WHERE session_key=? ORDER BY source LIMIT 1) "
+                "UNION ALL SELECT (SELECT source FROM messages WHERE session_key=? AND source>names.source "
                 "ORDER BY source LIMIT 1) FROM names WHERE names.source IS NOT NULL) "
-                "SELECT m.* FROM names CROSS JOIN messages m ON m.session_key=?1 AND m.source=names.source "
-                "AND json_extract(m.body,'$.kind')='input' AND m.seq<=?2 "
+                "SELECT m.* FROM names CROSS JOIN messages m ON m.session_key=? AND m.source=names.source "
+                "AND json_extract(m.body,'$.kind')='input' AND m.seq<=? "
                 "WHERE names.source IS NOT NULL ORDER BY m.seq",
-                (self._session_id, through_seq),
+                (self._session_id, self._session_id, self._session_id, through_seq),
             ).fetchall()
             return tuple(self._log._decode(row) for row in rows)
 
@@ -2024,10 +2024,10 @@ class MessageReader:
         # 两个覆盖索引在同一条语句中确认来源 head 和类型，不读取消息正文。
         rows = log._try_read_one(
             "SELECT seq FROM messages INDEXED BY message_source_kind_seq "
-            "WHERE session_key=?1 AND source=?2 AND json_extract(body,'$.kind')='input' "
+            "WHERE session_key=? AND source=? AND json_extract(body,'$.kind')='input' "
             "AND seq=(SELECT MAX(seq) FROM messages INDEXED BY message_source_seq "
-            "WHERE session_key=?1 AND source=?2)",
-            (self._session_id, source),
+            "WHERE session_key=? AND source=?)",
+            (self._session_id, source, self._session_id, source),
         )
         return rows[0][0] if rows else None
 

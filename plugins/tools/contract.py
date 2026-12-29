@@ -201,6 +201,7 @@ class ToolCatalog(Protocol):
         ],
         capture: Callable[[Mapping[str, object]], Mapping[str, object] | Awaitable[Mapping[str, object]]] | None = None,
         public: bool = True,
+        audit_readonly: bool = False,
         idempotent: bool = False,
         parallel: bool = False,
         exclusive_batch: bool = False,

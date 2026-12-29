@@ -78,7 +78,8 @@
     "tool:goal/CREATE_GOAL_TOOL": {"reason": "模型按用户要求为当前会话建目标，依赖调用所在会话；用户侧由 goal.set 镜像"},
     "tool:goal/GET_GOAL_TOOL": {"reason": "模型读当前会话目标，依赖调用所在会话；用户侧由 goal.show 镜像"},
     "tool:goal/UPDATE_GOAL_TOOL": {"reason": "模型按验证结果更新目标状态，依赖调用所在会话；用户侧由 goal.pause/resume/clear 镜像"},
-    "tool:herdr/name": {"reason": "herdr_list/herdr_spawn/herdr_send/herdr_follow/herdr_read/herdr_answer 依赖调用所在会话挂载 JOB_NOTICES 持久化被动监听与防漏回调；界面动作已由 herdr.* operation 镜像"},
+    "tool:herdr/name": {"reason": "herdr_list/herdr_spawn/herdr_send/herdr_follow/herdr_read/herdr_answer 依赖调用所在会话的 JOB_NOTICES 回调，herdr_send 运行中插话或入队时复用该会话原监听和 done_file。界面动作由 herdr.* operation 镜像"},
+    "tool:inline_media/import_image": {"reason": "模型将本地或远程原图按原字节导入为会话图片附件供正文内联展示，依赖调用所在会话与工作目录；用户在界面直接上传图片"},
     "tool:message_push/agent_restart": {"reason": "在本轮最终回复送达后重启，依赖调用所在轮次的回复时序"},
     "tool:message_push/message_push": {"reason": "模型向渠道主动发消息或文件，走工具授权；用户发消息走各渠道本身"},
     "tool:phone_use/device_subscribe": {"reason": "手机端侧事件订阅规则的增删改，走工具授权；用户在手机上没有对应的网页入口"},
@@ -103,6 +104,8 @@
     "tool:visuals/render_visual": {"reason": "在对话里生成可交互附件，产物是本轮回复的一部分；用户在消息里直接打开附件"},
     "tool:watch/watch_concern": {"reason": "跨回合持续关注事项的只读查重、登记与基于送达引文的结清工具，依赖调用所在会话与主对话投递回执"},
     "tool:watch/watch_loop": {"reason": "按名称直接列出、查询状态或后台触发指定值班 Loop，并依赖调用所在会话拦截后台值班回合内的递归自触发；界面侧由 watch 面板的 loops/run RPC 与逐 Loop 按钮触发"},
+    "tool:watch/watch_related": {"reason": "按需关联真实对话和历史观察供主 Agent 或后台查证，界面可查看会话和事件原文，无独立写操作"},
+    "tool:watch/watch_verify_rules": {"reason": "供后台改规时只读回放真实值班模型，不提交操作、不触发派送，无对应用户动作"},
     "tool:watch/watch_sessions": {"reason": "供值班与主 Agent 按需只读列出近期 Akashic 其他可学习会话标题目录，并按需读单个会话的去噪人话骨架（硬过滤无记忆与内部会话）；界面侧用户直接切会话列表查看"}
   }
 }

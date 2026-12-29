@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
+import re
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
-import hashlib
-import re
-import time
+from functools import cached_property
 from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -16,17 +17,44 @@ from zoneinfo import ZoneInfo
 from agent.plugin_composition import Context
 from core.common.file_io import run_file_io
 from infra.persistence.json_store import atomic_save_json, load_json
+
 from plugins.ledger.contract import MESSAGE_CATALOG
-from plugins.models.contract import CHAT_MODELS, MODEL_CATALOG, ChatModelSelection, ModelError, ModelRequest
+from plugins.models.contract import (
+    CHAT_MODELS,
+    MODEL_CATALOG,
+    ChatModelSelection,
+    ModelError,
+    ModelRequest,
+)
 from plugins.programmatic.contract import PROGRAMMATIC
 
 from . import loops as watch_loops
 from . import orders as watch_orders
 from . import panel, questions, recent, scripts, timeline, trail, wake
 from . import patterns as watch_patterns
-from .events import Event, EventLog, clip, load_places, name_places, normalize, parse_line, read_day, read_sources
+from .events import (
+    Event,
+    EventLog,
+    clip,
+    load_places,
+    name_places,
+    normalize,
+    parse_line,
+    read_day,
+    read_sources,
+)
+from .related import Evidence
 from .settings import WAKE_MODEL, Config
-from .watcher import Call, Files, ModelFailure, ModelStats, Outcome, Reply, Verdict, judge
+from .watcher import (
+    Call,
+    Files,
+    ModelFailure,
+    ModelStats,
+    Outcome,
+    Reply,
+    Verdict,
+    judge,
+)
 from .watcher import standing as watch_standing
 
 logger = logging.getLogger(__name__)
@@ -76,6 +104,7 @@ class Runtime:
         self.files = Files(ctx.runtime.workspace, ("memory", "watch"))
         self._state_path = ctx.data_root / "state.json"
         self._lock = asyncio.Lock()
+        self._incoming = asyncio.Event()
         self._save_lock = asyncio.Lock()
         saved = load_json(self._state_path, {}, domain="watch")
         self.state = State(**{key: value for key, value in saved.items() if key in State.__slots__})
@@ -111,6 +140,10 @@ class Runtime:
         self._session_edits: dict[str, tuple[set[str], set[str], list[str]]] = {}
         self._retired_once_fallback: dict[str, str] = {}
         self._last_judge_failed = False
+
+    @cached_property
+    def evidence(self) -> Evidence:
+        return Evidence(self.ctx.require(MESSAGE_CATALOG), self.config.target, self.root)
 
     def _sync_keys(self, log_keys: dict[tuple[str, str], str], live_ids: set[str]) -> None:
         cleaned_aliases: dict[str, dict[str, str]] = {}
@@ -181,15 +214,28 @@ class Runtime:
         return max(5.0, min(default_s, delta))
 
     async def follow(self) -> None:
+        # 只有这个协程消费新事件。流量再持续也不推迟原定的脚本巡检和 Loop。
+        deadline = 0.0
         while True:
+            full = time.monotonic() >= deadline
+            self._incoming.clear()
             try:
                 async with self.ctx.runtime_scope():
-                    await self.tick(datetime.now(self.zone))
+                    if full:
+                        await self.tick(datetime.now(self.zone))
+                    else:
+                        _ = await self._judge_pending(datetime.now(self.zone))
             except Exception as error:
                 # 一次轻唤醒失败不终止值班；事件留在原处，下一次再判。
                 logger.exception("值班轻唤醒失败")
                 _ = self.ctx.report_incident("watch_tick_failed", f"{type(error).__name__}: {error}"[:500])
-            await asyncio.sleep(await self._next_sleep_seconds(datetime.now(self.zone)))
+            delay = await self._next_sleep_seconds(datetime.now(self.zone))
+            due = time.monotonic() + delay
+            deadline = due if full else min(deadline, due)
+            try:
+                _ = await asyncio.wait_for(self._incoming.wait(), timeout=deadline - time.monotonic())
+            except TimeoutError:
+                pass
 
     # 事件入口：其他插件经 WATCH_EVENTS 交事件，和文件来源落在同一处。
     async def emit(self, source: str, *, title: str = "", text: str = "", url: str = "", at: datetime | None = None,
@@ -199,6 +245,8 @@ class Runtime:
         raw = {"title": title, "text": text, "url": url, "at": at.isoformat() if at else "", "key": key}
         now = datetime.now(self.zone)
         added = await self._append([(source.strip(), raw, state)], now)
+        if added:
+            self._incoming.set()
         # 交过的 key、和当前状态一模一样的重复上报都不产生新事件，返回原来那条的编号
         name = source.strip()[:80]
         return added[0].id if added else self._keys.get((name, key[:300])) or self.state.current[name]
@@ -229,6 +277,8 @@ class Runtime:
             meta.append((source[:80], key[:300], state))
         now = datetime.now(self.zone)
         added = await self._append(rows, now)
+        if added:
+            self._incoming.set()
         by_key = {(event.source, event.key): event.id for event in added if event.key}
         unkeyed = iter(event.id for event in added if not event.key)
         receipts: list[str] = []
@@ -307,15 +357,7 @@ class Runtime:
         except Exception:
             # 时间线是给后台回合查的旁路，记不上不该让这一次值班停下；游标没动，下一次接着补。
             logger.exception("[skipped] 时间线这一次没有记上，下一次轻唤醒重试")
-        orders = await run_file_io(lambda: watch_orders.maintain(self.root, now.date()))
-        after = datetime.fromisoformat(self.state.orders_checked) if self.state.orders_checked else now
-        timed = [order for order in orders if watch_orders.due(order, after, now)]
-        pending = await run_file_io(lambda: self.log.since(self.state.judged, now))
-        # 2. 有新事件或到点的嘱托才动用模型
-        if pending or timed:
-            await self._judge(now, orders, timed, pending[: CHUNK * MAX_CHUNKS])
-        else:
-            self.state.orders_checked = now.isoformat()
+        orders = await self._judge_pending(now)
         # 3. 待看列表定时过一眼、声明式后台 Loop 调度与清理
         # 后台 Loop 各要数分钟：放到旁边跑，这段时间照常判事件、照常叫醒，只是不再另起待看过目
         if not self._busy():
@@ -332,6 +374,21 @@ class Runtime:
             log_keys, live_ids = await run_file_io(lambda: self._clean(now))
             self._sync_keys(log_keys, live_ids)
         await self._save()
+
+    async def _judge_pending(self, now: datetime) -> list[watch_orders.Order]:
+        orders = await run_file_io(lambda: watch_orders.maintain(self.root, now.date()))
+        after = datetime.fromisoformat(self.state.orders_checked) if self.state.orders_checked else now
+        timed = [order for order in orders if watch_orders.due(order, after, now)]
+        pending = await run_file_io(lambda: self.log.since(self.state.judged, now))
+        # 2. 有新事件或到点的嘱托才动用模型
+        if pending or timed:
+            limit = CHUNK * MAX_CHUNKS
+            await self._judge(now, orders, timed, pending[:limit])
+            if len(pending) > limit and not self._last_judge_failed:
+                self._incoming.set()
+        else:
+            self.state.orders_checked = now.isoformat()
+        return orders
 
     # 把上次以来他说的话和状态变化追加进时间线。第一次往回补到账本和事件文件够得着的地方。
     async def _timeline(self, now: datetime) -> None:
@@ -376,18 +433,22 @@ class Runtime:
     async def _judge(self, now: datetime, orders: list[watch_orders.Order], timed: list[watch_orders.Order], pending: list[Event]) -> None:
         text, wake_orders = watch_orders.render(orders)
         standing, live = await self._context(now, text)
-        checks = [Event(f"t{index}", "到点查看", now.isoformat(timespec="seconds"), order.text, "", "") for index, order in enumerate(timed, 1)]
+        checks = [Event(f"t{now:%Y%m%d%H%M}_{index}", "到点查看", now.isoformat(timespec="seconds"), order.text, "", "") for index, order in enumerate(timed, 1)]
         by_check = {event.id: order for event, order in zip(checks, timed, strict=False)}
         batch = checks + pending
-        chain: tuple[str | None, ...] = self.config.watch_models or (None,)
-        fired: set[str] = set()
+        fired: dict[str, str] = {}
         wakes: list[Verdict] = []
         self._last_judge_failed = False
         for start in range(0, len(batch), CHUNK):
             chunk = batch[start:start + CHUNK]
-            lookup = {event.id: event for event in chunk}
-            outcome = await judge(self._complete, chain, standing, live, chunk, self.files,
-                                  lambda event_id: lookup.get(event_id) or self.log.get(event_id, now))
+            outcome = await self.route(now, standing, live, chunk)
+            # 一次性定点只有一次机会。若此刻条件不合适，留给主 Agent 决定续约或撤销。
+            for index, verdict in enumerate(outcome.verdicts):
+                check = by_check.get(verdict.event.id)
+                if check and not (check.standing or check.recurring) and verdict.to == "log":
+                    outcome.verdicts[index] = Verdict(
+                        verdict.event, "inbox", "一次性关注尚未核实，请续约或撤销：" + verdict.why, verdict.order,
+                    )
             await self._record(now, outcome)
             if outcome.model is None:
                 # 整条模型链都失败：这批留到下一次轻唤醒再判，并恢复默认间隔避免 5s 重试风暴
@@ -398,22 +459,52 @@ class Runtime:
             for verdict in outcome.verdicts:
                 if verdict.to == "wake":
                     wakes.append(verdict)
-                    if verdict.order is not None and 1 <= verdict.order <= len(wake_orders):
-                        fired.add(wake_orders[verdict.order - 1].raw)
-                if verdict.event.id in by_check:
-                    # 到点查看过的嘱托算触发过一次；一次性的随后归档，周期的保留
-                    fired.add(by_check[verdict.event.id].raw)
+                    if verdict.event.id in by_check:
+                        fired[verdict.event.id] = by_check[verdict.event.id].raw
+                    elif verdict.order is not None and 1 <= verdict.order <= len(wake_orders):
+                        fired[verdict.event.id] = wake_orders[verdict.order - 1].raw
             numbers = [event.number for event in chunk if event.id[0] == "e"]
             self.state.judged = max([self.state.judged, *numbers])
-            self.state.orders_checked = now.isoformat()
+            # 所有到点项均已落盘才推进时间，后一个分片失败时仍有机会补判。
+            if start + len(chunk) >= len(checks):
+                self.state.orders_checked = now.isoformat()
             await self._save()
-        if fired:
-            _ = await run_file_io(lambda: watch_orders.maintain(self.root, now.date(), frozenset(fired)))
         if wakes:
-            await self._wake(now, wakes)
+            delivered = await self._wake(now, wakes)
+            completed = frozenset(fired[eid] for eid in delivered if eid in fired)
+            if completed:
+                _ = await run_file_io(lambda: watch_orders.maintain(self.root, now.date(), completed))
 
     # 值班员每次看到的现场，分成两段各占一条消息：前一段是很少变的（长期记忆、嘱托、判例），后一段每次都变（最近对话、用户状态、时间）。
     # 有的模型只在"最后一条消息之前的内容和上次完全一样"时才命中缓存，会变的东西混进前一段，整段就白算了。
+    async def route(self, now: datetime, standing: str, live: str, batch: list[Event]) -> Outcome:
+        """真实判定与影子验收共用此入口。所有交接、记账、状态更新都在调用方。"""
+        lookup = {event.id: event for event in batch}
+        async def search(query: str, days: int) -> str:
+            try:
+                rows = await run_file_io(lambda: self.evidence.related_talks(query, now, days=days))
+            except Exception:
+                logger.warning("查询原话失败", exc_info=True)
+                return "原话暂不可用，不据此推断。"
+            return "\n".join(row.line for row in rows) or "没有找到相关原话"
+
+        return await judge(self._complete, self.config.watch_models or (None,), standing, live,
+                           batch, self.files, lambda key: lookup.get(key) or self.log.get(key, now), 6, search)
+
+    async def verify_rules(self, now: datetime, batch: list[Event], *, candidate: str = "") -> list[Verdict]:
+        raw = await run_file_io(lambda: self.files.read_bounded("watch/WATCH.md", max_bytes=256_001))
+        if raw is None or len(raw.encode()) > 256_000:
+            raise ValueError("无法完整读取 WATCH.md")
+        text, _ = watch_orders.render(watch_orders.parse(raw))
+        if candidate:
+            # 只在本次模型输入追加建议，不替换嘱托、不改判例，不进入事件和交接路径。
+            text += "\n影子候选（仅供本次分流参考；不得覆盖本人明令、既有委托、渠道或数据权限）：\n" + candidate
+        standing, live = await self._context(now, text)
+        result = await self.route(now, standing, live, batch)
+        if not result.model:
+            raise ValueError("未取得有效判决：" + "；".join(result.failures)[:400])
+        return result.verdicts
+
     async def _context(self, now: datetime, order_text: str) -> tuple[str, str]:
         turns = await self._turns(now)
         memory = self.files.text(self.config.memory_file) or ""
@@ -498,7 +589,7 @@ class Runtime:
                           count_items(self.root / "questions.md"), guidance=guidance)
 
     # 额度管的是值班员替外部事件做的叫醒。主 Agent 自己约的到点查看、标了紧急的事不受限，前者也不占额度。
-    async def _wake(self, now: datetime, verdicts: list[Verdict]) -> None:
+    async def _wake(self, now: datetime, verdicts: list[Verdict]) -> set[str]:
         recent_wakes = [stamp for stamp in self.state.wakes if datetime.fromisoformat(stamp) > now - timedelta(hours=24)]
         if len(recent_wakes) >= self.config.daily_wakes:
             held = [verdict for verdict in verdicts if not (verdict.urgent or _timed(verdict))]
@@ -509,7 +600,7 @@ class Runtime:
                 await run_file_io(lambda: (_inbox(self.root, now, held, "今日叫醒额度已用完；值班员认为该叫醒"), _note(
                     self.root, now, "没有叫醒：今日叫醒额度已用完，" + "、".join("#" + verdict.event.id for verdict in held) + " 改放进待看")))
             if not verdicts:
-                return
+                return set()
         shown, rest = verdicts[:WAKE_EVENTS], verdicts[WAKE_EVENTS:]
         # 叫醒的事件也记进待看：主 Agent 处理完自己删掉；它这一轮没跑成或中途断了，事情还留在待看里
         await run_file_io(lambda: (_inbox(self.root, now, shown, "已为这件事叫醒你，处理完请删掉这一行"), _inbox(self.root, now, rest, "同批叫醒")))
@@ -528,6 +619,8 @@ class Runtime:
         if status == "complete" and owed:
             self.state.last_recap_until = now.isoformat()
             await self._save()
+
+        return {v.event.id for v in shown} if status == "complete" else set()
 
     # 上次完成对话收尾之后他说过话、现在已经停了半小时：那段对话还没人收尾。
     async def _owed(self, now: datetime) -> bool:
@@ -1286,7 +1379,8 @@ class Runtime:
         model_selection: ChatModelSelection | None = None,
     ) -> tuple[str, bool, str]:
         selection = model_selection or await self.ctx.require(CHAT_MODELS).resolve(WAKE_MODEL, self.config.model)
-        session_id = f"programmatic:watch-{datetime.now(self.zone):%Y%m%d-%H%M%S}-{kind}"
+        prefix = "watch-audit:" if kind == "loop-meta" else "watch-"
+        session_id = f"programmatic:{prefix}{datetime.now(self.zone):%Y%m%d-%H%M%S}-{kind}"
         previous = datetime.fromisoformat(self.state.last_agent) if self.state.last_agent else None
         free = free_rules or any(turn.kind == "user" and (previous is None or turn.at > previous) for turn in await self._turns(now))
         if touches_inbox:
@@ -1960,8 +2054,10 @@ def _inbox(root: Path, now: datetime, verdicts: Sequence[Verdict], note: str = "
         for verdict in verdicts:
             event = verdict.event
             reason = "；".join(part for part in (note, verdict.why) if part)
+            # 到点项不在原始事件日志里，交接失败时需让待看回合读到完整条件。
+            summary = " ".join(event.title.split()) if _timed(verdict) else clip(event.title or event.text, 120)
             rendered = (
-                f"- [{now:%Y-%m-%d %H:%M}] #{event.id} [{event.source}] {clip(event.title or event.text, 120)}"
+                f"- [{now:%Y-%m-%d %H:%M}] #{event.id} [{event.source}] {summary}"
                 + (f" {event.url}" if event.url else "")
                 + (f"｜{reason}" if reason else "")
                 + (f"｜{questions.OPAQUE}" if not event.url and questions.opaque(event.text or event.title) else "")

@@ -4,9 +4,15 @@ import asyncio
 from collections.abc import Mapping
 from datetime import datetime
 
-from agent.plugin_composition import RUNTIME_STARTED, RUNTIME_STOPPING, Context, stop_spawned
+from agent.plugin_composition import (
+    RUNTIME_STARTED,
+    RUNTIME_STOPPING,
+    Context,
+    stop_spawned,
+)
 from agent.plugin_composition.plugin_config import PLUGIN_CONFIG
 from core.common.file_io import run_file_io
+
 from plugins.assets.contract import INSTALLED_ASSETS
 from plugins.context.contract import MATERIALS_V4
 from plugins.host_execution.contract import PROCESSES
@@ -15,6 +21,7 @@ from plugins.models.contract import CHAT_MODELS, MODEL_CALL_STATS, MODEL_CATALOG
 from plugins.onboarding.contract import ONBOARDING
 from plugins.plugin_settings.contract import SETTINGS_FORMS
 from plugins.programmatic.contract import PROGRAMMATIC
+from plugins.reply.contract import AUDIT_VIEWS
 from plugins.tools.contract import TOOL_DISPLAY, TOOLS
 from plugins.ui.contract import UI_SLOTS, PluginUiDefinition, PluginUiRpcInvalidRequest
 from plugins.userinformation.contract import USER_INFORMATION
@@ -42,9 +49,9 @@ POINTER = (
 
 api_version = 3
 name = "watch"
-version = "1.26.0"
+version = "1.28.0"
 desc = "值班（默认关闭）：便宜的模型看着事件流，只在该叫的时候叫醒主 Agent；找不到低价或免费 token 时不建议开启"
-inject = (PLUGIN_CONFIG, CHAT_MODELS, MODEL_CATALOG, MESSAGE_CATALOG, OWNER_STATE, PROGRAMMATIC, PROCESSES)
+inject = (AUDIT_VIEWS, PLUGIN_CONFIG, CHAT_MODELS, MODEL_CATALOG, MESSAGE_CATALOG, OWNER_STATE, PROGRAMMATIC, PROCESSES)
 workspace_roots = ("watch",)
 
 
@@ -117,7 +124,7 @@ async def apply(ctx: Context) -> None:
         if not active or not snapshot or snapshot[-1].session_id != config.target:
             return {}
         notes, inbox = count_notes(runtime.root / "notes.md"), count_items(runtime.root / "inbox.md")
-        text = POINTER.format(notes=notes, inbox=inbox)
+        text = POINTER.format(notes=notes, inbox=inbox) + " 需要核对跨会话原话或历史观察时，按需加载 watch 的 watch_related。"
         if concerns is not None:
             brief = await concerns.brief(datetime.now(runtime.zone), dialogue=True)
             if brief:
