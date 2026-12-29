@@ -18,6 +18,7 @@ from plugins.tools.contract import TOOLS, CallSource, Result
 
 from .adapters import normalize_permission_mode
 from .blocked import strip_ansi
+from .delivery import BusyMode
 from .protocol import HerdrError, pane_mention
 from .service import HerdrService
 from .watches import AgentWatch, ChatCursor
@@ -76,9 +77,10 @@ class Spawn(Action):
 
 
 class Send(Action):
-    notify: bool = Field(True, description="完成或等待输入时唤醒本会话。本会话同一窗格只保留最新监听。")
+    notify: bool = Field(True, description="完成或等待输入时唤醒本会话。运行中沿用原监听，false 不取消已有监听。")
     pane_id: str
     text: str
+    when_busy: BusyMode = Field("reject", description="工作中默认拒绝。steer 补充当前任务，queue 排入下一轮。空闲时直接发送。")
 
 
 class Follow(Action):
@@ -294,6 +296,8 @@ class HerdrTool:
             data: dict[str, Any] = await self._run(a, session)
         except HerdrError as exc:
             data = {"ok": False, "error": str(exc), "code": exc.code}
+            if exc.code == "startup_timeout":
+                data.update(queued_prompt_sent=False, watching=False)
         except Exception as exc:  # noqa: BLE001 - map provider failures to a tool result
             data = {"ok": False, "error": str(exc) or type(exc).__name__}
         text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
@@ -520,6 +524,7 @@ class HerdrTool:
         svc = self.service
         machine = a.machine_id
         watch: AgentWatch | None = None
+        reused = False
         receipt: dict[str, Any] = {
             "ok": True,
             "machine_id": machine,
@@ -538,15 +543,49 @@ class HerdrTool:
                     receipt["notice"] = "缺少调用会话，无法通知"
                     notify = False
 
-        async def prepare_watch(pane: dict[str, Any], *, answering: bool) -> Callable[[], None] | None:
+        async def prepare_watch(pane: dict[str, Any], *, answering: bool = False) -> Callable[[], None] | None:
             """提前采样可能跨 SSH 的游标和文件时间。验证问题后只需同步注册。"""
-            if not notify:
+            working = isinstance(a, Send) and pane["agent_status"] == "working" and bool(session)
+            previous = svc.watches.continuing(session, pane, a.done_file) if working else None
+            if not notify and not previous:
                 return None
-            mtime = await svc.file_mtime(machine, a.done_file) if a.done_file else None
-            cursor = ChatCursor("", 0, "") if isinstance(a, Spawn) else await svc.chat_cursor(pane)
-            return lambda: start_watch(pane, answering, mtime, cursor)
+            mtime = None
+            cursor = None
+            queued_prompt = ""
+            if not previous:
+                mtime = await svc.file_mtime(machine, a.done_file) if a.done_file else None
+                queued = svc._queued_prompts.get(f"{machine}/{pane['pane_id']}") if answering and not isinstance(a, Spawn) else None
+                cursor = ChatCursor("", 0, "") if isinstance(a, Spawn) else await svc.chat_cursor(pane)
+                if cursor is None and queued:
+                    cursor = ChatCursor("", 0, "")
+                    queued_prompt = queued[0]
 
-        def start_watch(pane: dict[str, Any], answering: bool, mtime: int | None, cursor: ChatCursor | None) -> None:
+            def register_prepared() -> None:
+                nonlocal watch, reused
+                # 读屏期间原监听可能已经结算，或同会话通过 follow 新增了监听。
+                if working:
+                    current = svc.watches.continuing(session, pane, a.done_file)
+                    if previous and current is not previous:
+                        raise ValueError("原监听已变化，未发送。请先核对本轮结果")
+                    if current:
+                        watch = current
+                        reused = True
+                        receipt.update(
+                            watching=True, watch_id=watch.watch_id, job_id=watch.job_id,
+                            note="已沿用本会话的监听和原完成条件，无需重新挂载。",
+                        )
+                        return
+                start_watch(pane, answering, mtime, cursor, queued_prompt)
+
+            return register_prepared
+
+        def start_watch(
+            pane: dict[str, Any],
+            answering: bool,
+            mtime: int | None,
+            cursor: ChatCursor | None,
+            queued_prompt: str = "",
+        ) -> None:
             nonlocal watch
             with self.ctx.borrow(JOB_NOTICES) as jobs:
                 if jobs is not None:
@@ -556,7 +595,7 @@ class HerdrTool:
                         done_file=a.done_file,
                         mtime=mtime,
                         cursor=cursor,
-                        prompt=a.text if isinstance(a, Send) else "",
+                        prompt=a.text if isinstance(a, Send) else queued_prompt,
                         settle_seconds=a.settle_seconds,
                         answering=answering,
                     )
@@ -599,19 +638,23 @@ class HerdrTool:
             else:
                 receipt.update(pane_id=a.pane_id)
                 if isinstance(a, Send):
-                    p = await svc.delegate_prompt(p, a.text, register)
+                    p = await svc.delegate_prompt(p, a.text, prepare_watch, when_busy=a.when_busy)
                     receipt.update(
                         agent=p["agent"],
                         agent_name=p["agent_name"],
+                        delivery=p["delivery"],
+                        watch_reused=reused,
                         baseline_seq=p.get("state_change_seq"),
                         chat_offset=watch.chat_offset if watch else None,
                     )
+                    if p.get("notice"):
+                        receipt["notice"] = p["notice"]
                 else:
                     if a.keys:
                         await register(p, answering=True)
                         await svc.send_keys(machine, a.pane_id, a.keys)
                     else:
-                        await svc.answer_blocked(
+                        answer = await svc.answer_blocked(
                             machine,
                             a.pane_id,
                             option=a.option,
@@ -621,8 +664,12 @@ class HerdrTool:
                             expected_fingerprint=a.expected_fingerprint,
                             before_answer=await prepare_watch(p, answering=True),
                         )
+                        receipt.update(answer)
+                        if answer.get("queued_prompt_sent") is False and watch:
+                            svc.watches.cancel(watch)
+                            receipt.update(watching=False, watch_id=None, job_id=None)
         except (Exception, asyncio.CancelledError):
-            if watch:
+            if watch and not reused:
                 svc.watches.cancel(watch)
             raise
         pid = receipt["pane_id"]
@@ -636,7 +683,10 @@ class HerdrTool:
 async def register_tools(ctx: Context, service: HerdrService) -> None:
     tools = ctx.require(TOOLS)
     await tools.declare_group(
-        ctx, always_on=False, description="查看 Herdr 里的 Codex、Agy、Claude Code 正在做什么，接着聊、委托任务、异步等回复或处理审批。", icon="terminal"
+        ctx,
+        always_on=False,
+        description="与外部编码 Agent（Codex/Astra、Agy、Claude Code、OpenCode）讨论、评审、委托任务、查看进展或处理审批的默认入口。提到找 Astra/Codex 等交流时直接加载使用；启动前先调 herdr_models 查目标机最新可用模型，不猜旧版本号。",
+        icon="terminal",
     )
 
     async def add(name: str, schema: type[Args], description: str) -> None:
@@ -659,10 +709,10 @@ async def register_tools(ctx: Context, service: HerdrService) -> None:
         )
 
     await add("herdr_list", ListArgs, "查看谁在做什么。query 查项目或名字，preview=true 看任务进展，watching_only 看自己在等谁。现场状态用 refresh=true。")
-    await add("herdr_spawn", Spawn, "指定 cwd 或 workspace_id 启动编码 Agent。默认被动通知，启动审批见 approval。")
-    await add("herdr_send", Send, "向空闲 Agent 发送下一轮任务。工作中用 herdr_follow，等待输入用 herdr_answer。")
+    await add("herdr_spawn", Spawn, "指定 cwd 或 workspace_id 启动外部编码 Agent（Codex/Astra、Agy、Claude Code、OpenCode）开展讨论或任务。启动前先调 herdr_models 查目标机实时可用模型并优先选对应系列最新版本，不猜旧版本号。默认被动通知，启动审批见 approval。")
+    await add("herdr_send", Send, "向空闲 Agent 发任务。工作中须明确用 when_busy=steer 插话或 queue 入队，仅旁听用 herdr_follow，审批用 herdr_answer。")
     await add("herdr_follow", Follow, "旁听已有 Agent 的本轮或下一轮，无需发消息。传 stop_watch_id 只取消本会话的监听。")
     await add("herdr_read", Read, "传 watch_id 收取本次委托结果。省略时可看当前模型、思考强度、速度、权限和对话或屏幕，审批时核对 approval 和 fingerprint。")
     await add("herdr_answer", Answer, "按指纹回答审批、取消或发送原始按键。回答后默认继续监听。")
-    await add("herdr_models", Models, "查询目标机模型 ID、推理强度 efforts 和加速档 speeds。派发前据此确认支持的组合。")
+    await add("herdr_models", Models, "查询目标机实时可用模型 ID、推理强度 efforts 和加速档 speeds。讨论或派发前先查此工具确认最新可用型号，不依赖记忆里的旧版本号。")
     await add("herdr_configure", Configure, "调整空闲 Codex 的模型、推理强度或速度，或续接 Agy 更换型号。只作用于指定会话，忙时不排队。")

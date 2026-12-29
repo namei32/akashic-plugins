@@ -19,6 +19,11 @@ SPAN = 90 * 60_000
 
 
 def install(db: sqlite3.Connection) -> None:
+    # 旧库没有已确认直通的逐行凭据。只保存一次迁移高水位，不扫表也不回填原文。
+    db.execute('CREATE TABLE IF NOT EXISTS watch_cutover (legacy_tail INTEGER NOT NULL)')
+    db.execute('INSERT INTO watch_cutover SELECT COALESCE((SELECT MAX(id) FROM events),0) '
+               'WHERE NOT EXISTS (SELECT 1 FROM watch_cutover)')
+    db.execute('CREATE TABLE IF NOT EXISTS watch_reserved (row_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE)')
     db.execute('CREATE TABLE IF NOT EXISTS missing_clock (row_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE)')
     db.execute('''CREATE TABLE IF NOT EXISTS watch_pending (
         row_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,

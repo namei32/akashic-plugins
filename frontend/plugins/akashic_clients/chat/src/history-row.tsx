@@ -1,7 +1,7 @@
-import { startTransition, useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { startTransition, useCallback, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
 import { flushSync } from "react-dom";
 import { userInput, type TimelineMessage } from "./message-timeline";
-import { useCompactChat } from "./chat-layout";
+import { chatLayout, compactReading, subscribeChatLayout } from "./chat-layout";
 import { useMessageSelectionActive } from "./message-selection";
 
 const reveal = new WeakMap<Element, () => void>();
@@ -15,13 +15,18 @@ export function showHistoryMessage(anchor: HTMLElement) {
 // 远处用初始估高占位，退出阅读区后用实测高度。
 const ESTIMATED_HEIGHT = 160;
 
-/** 一列共用两个观察器。滚动时优先附近的消息，停下来后再逐帧排版缓冲区。 */
-export function useHistoryRows() {
-  const compact = useCompactChat();
-  return useMemo(() => createHistoryObserver(compact), [compact]);
+// 窄列只预读两屏；恢复到中等宽度时，即使外壳仍是紧凑模式也要扩大缓冲区。
+function historyBufferRows() {
+  return !compactReading() ? 160 : chatLayout().narrow ? 0 : 96;
 }
 
-function createHistoryObserver(compact: boolean) {
+/** 一列共用两个观察器。滚动时优先附近的消息，停下来后再逐帧排版缓冲区。 */
+export function useHistoryRows() {
+  const bufferRows = useSyncExternalStore(subscribeChatLayout, historyBufferRows);
+  return useMemo(() => createHistoryObserver(bufferRows), [bufferRows]);
+}
+
+function createHistoryObserver(bufferRows: number) {
   const rows = new Map<Element, (height: number | null) => void>();
   const waiting = new Set<Element>();
   let near: IntersectionObserver;
@@ -78,8 +83,8 @@ function createHistoryObserver(compact: boolean) {
     if (!root) return;
     if (!rows.size) {
       const screen = Math.max(320, root.clientHeight);
-      const distance = compact ? screen * 2 : 160 * ESTIMATED_HEIGHT;
-      near = new IntersectionObserver(approach, { root, rootMargin: compact ? `${screen}px 0px` : "3000px 0px" });
+      const distance = bufferRows ? bufferRows * ESTIMATED_HEIGHT : screen * 2;
+      near = new IntersectionObserver(approach, { root, rootMargin: bufferRows ? "3000px 0px" : `${screen}px 0px` });
       buffer = new IntersectionObserver(bufferChanged, { root, rootMargin: `${distance}px 0px` });
       root.addEventListener("scroll", onScroll, { passive: true });
     }

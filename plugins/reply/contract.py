@@ -70,6 +70,7 @@ class ReplyStatus(Protocol):
 
 
 REPLY_COMPLETION = ServiceKey[Completion]("reply.completion.v1")
+AUDIT_VIEWS = ServiceKey[bool]("reply.audit-views.v1")
 REPLY_STATUS = ServiceKey[ReplyStatus]("reply.status.v2")
 
 

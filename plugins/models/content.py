@@ -20,16 +20,20 @@ from plugins.models.contract import (
     SUPPORTED_AUDIO_MIME_TYPES,
     encode_audio_bytes,
     encode_image_bytes,
+    rejected_segments,
 )
 from plugins.channels.contract import (
     AttachmentKind,
     AttachmentRef,
 )
+from plugins.content.contract import display_artifact_ids
 from plugins.ledger.contract import (
     ContentPart,
     Control,
     Message,
+    Output,
     ToolCall,
+    ToolResult,
     json_value,
 )
 from core.common.frozen_json import freeze_json, frozen_memo
@@ -181,6 +185,36 @@ async def _load_media_block(
     budget.exhausted = True
     label[budget.status_key] = budget.exhausted_status
     return None
+
+
+def filter_replay_attachments(
+    messages: Sequence[Message],
+    refs: Sequence[AttachmentRef],
+) -> tuple[AttachmentRef, ...]:
+    """在图片预算计算前排除 Output 中仅用于正文展示的 artifact_ref，避免重复占用预算。"""
+    if not refs or not messages:
+        return tuple(refs)
+    by_id: dict[str, AttachmentRef] = {}
+    for ref in refs:
+        by_id.setdefault(ref.artifact_id, ref)
+    rejected = rejected_segments(messages)
+    kept: list[AttachmentRef] = []
+    for message in messages:
+        body = message.body
+        if isinstance(body, Control) or message.message_id in rejected:
+            continue
+        if isinstance(body, ToolResult) and body.call_ref.message_id in rejected:
+            continue
+        skip = display_artifact_ids(message.metadata) if isinstance(body, Output) else frozenset()
+        for part in body.parts:
+            if isinstance(part, ContentPart) and part.kind == "artifact_ref":
+                art_id = str(part.value)
+                if art_id in skip:
+                    continue
+                ref = by_id.get(art_id)
+                if ref is not None:
+                    kept.append(ref)
+    return tuple(kept)
 
 
 async def load_artifacts(
@@ -362,5 +396,6 @@ def render_content(
 class ContentOwner:
     """模型正文与附件解释使用原函数，权限由传入的只读端口限定。"""
 
+    filter_replay_attachments = staticmethod(filter_replay_attachments)
     load_artifacts = staticmethod(load_artifacts)
     render = staticmethod(render_content)

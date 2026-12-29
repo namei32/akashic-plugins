@@ -43,11 +43,11 @@ from plugins.sources.contract import (
     SourcesV5,
 )
 from core.common.diagnostic_log import log_event
-from plugins.tools.contract import ALL_TOOLS
+from plugins.tools.contract import ALL_TOOLS, ToolView
 from plugins.tools.contract import TOOL_LOADING_PRESENTATION
 
 from .contract import REPLY_PROGRAM_V3 as REPLY_PROGRAM
-from .contract import REPLY_COMPLETION
+from .contract import REPLY_COMPLETION, AUDIT_VIEWS
 from .follow import follow
 from .status import REPLY_STATUS, ReplyState
 
@@ -154,6 +154,8 @@ async def apply(ctx: Context) -> None:
     status = ReplyState()
     _ = await ctx.effect(lambda: status.close, label="reply-status")
     _ = await ctx.provide(REPLY_STATUS, status.read)
+    # 支持审计视图的版本标记；发起方必须依赖它，避免混装时在旧版全权限菜单运行。
+    _ = await ctx.provide(AUDIT_VIEWS, True)
 
     def release(reader: MessageReader, source: str) -> None:
         hold = pending.pop((reader.session_id, source), None)
@@ -208,17 +210,24 @@ async def apply(ctx: Context) -> None:
                       check_admission: SourceGuard,
                       steer: SteerBinding | None = None) -> Message:
         reader = reader.incremental()
-        command = None if reminders else await ctx.require(CONVERSATION_COMMANDS)(task, reader, source)
+        # 保留程序会话的审计命名空间。重启后由同一不可变 ID 恢复，缺少提供者不给任何工具。
+        namespace, sep, _ = reader.session_id.removeprefix("programmatic:").partition(":")
+        audit = source == "programmatic" and bool(sep) and namespace.endswith("-audit")
+        command = None if reminders or audit else await ctx.require(CONVERSATION_COMMANDS)(task, reader, source)
         if command is not None:
             return command
         view = ctx.require(ALL_TOOLS)()
+        if audit:
+            owner = namespace.removesuffix("-audit")
+            view = ToolView(tuple(ref for ref in view.refs if ref.description.get("owner") in (owner, owner + "@release")
+                                  and ref.description.get("audit_readonly") is True))
 
         async def authorize(binding_id: str, arguments: Mapping[str, object]) -> Mapping[str, object]:
             return {"source": source, "session_id": reader.session_id}
 
         with ctx.borrow(TOOL_LOADING_PRESENTATION) as present:
             presentation = None
-            if present is not None:
+            if present is not None and not audit:
                 view, presentation = present(view)
             return await ctx.require(REPLY_EXECUTE)(
                 ctx, task, reader, source,

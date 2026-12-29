@@ -51,6 +51,7 @@ from .blocked import (
 )
 from .client import LocalHerdrClient
 from .codex_model import _EFFORT, switch_model
+from .delivery import BusyMode, WorkingDelivery
 from .machines import MachineRegistry, default_local_machine
 from .mcp_bridge import (
     MANAGED_SKILL_MARKER,
@@ -71,6 +72,8 @@ ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 _VISUAL_ID_RE = re.compile(r"^[0-9a-f]{16}$")
 _MAX_DESIGN_RESULT_CHARS = 48 * 1024
+_STARTUP_TIMEOUT = 15.0
+_STARTUP_POLL = 0.25
 
 
 def _make_agent_name(kind: str) -> str:
@@ -560,6 +563,8 @@ class HerdrService:
             raise HerdrError("not_found", f"未知机器: {machine_id}")
         client = self._client_for(machine_id)
         targets = self.watches.targets(machine_id)
+        # 发送前采样到的 idle/done 不能结算首条指令，哪怕期间另一个协程已经发出。
+        queued = {key for key in self._queued_prompts if key.startswith(f"{machine_id}/")}
         sampled_at = now_ms()
         try:
             raw = await client.snapshot()
@@ -600,12 +605,14 @@ class HerdrService:
                     name=f"herdr-mcp-sync-{machine_id}",
                 )
             blockers = await self._probe_watch_screens(client, machine_id, snap, targets)
+            missing = queued.copy()
             for proj in snap.get("projects") or []:
                 for sess in proj.get("sessions") or []:
                     pid = str(sess.get("pane_id") or "")
                     if not pid:
                         continue
                     q_key = f"{machine_id}/{pid}"
+                    missing.discard(q_key)
                     cached_cfg = self._pane_settings.get(q_key)
                     if cached_cfg:
                         if cached_cfg.get("model") and not sess.get("model"):
@@ -617,10 +624,13 @@ class HerdrService:
                         if cached_cfg.get("permission") and not sess.get("permission"):
                             sess["permission"] = cached_cfg["permission"]
                     st = str(sess.get("agent_status") or "")
-                    if st in ("idle", "done") and not sess.get("launch_pending") and (
-                        q_key in self._pending_model_switches or q_key in self._pending_permission_switches
-                    ):
+                    ready = st in ("idle", "done") and not sess.get("launch_pending")
+                    if q_key in queued and (ready or sess["exited"] or not sess["agent"]):
                         self._schedule_pending_drain(machine_id, pid)
+                    elif ready and (q_key in self._pending_model_switches or q_key in self._pending_permission_switches):
+                        self._schedule_pending_drain(machine_id, pid)
+            for key in missing:
+                self._schedule_pending_drain(machine_id, key.removeprefix(f"{machine_id}/"))
         if snap["online"] and targets:
             # Only protocol/file RPCs run under the refresh lock. Watch transitions
             # are synchronous and wake jobs through events after persisting.
@@ -641,12 +651,15 @@ class HerdrService:
                 pane = panes.get(watch.pane_id)
                 if pane and (pane["agent_status"] == "blocked" or (
                     pane["agent_status"] in ("idle", "done") and (not watch.settle_seconds or watch.pending_since_ms is not None)
+                    and pane["id"] not in queued
                 )):
                     due[watch.pane_id] = pane
             samples = await asyncio.gather(*(self.chat_cursor(p) for p in due.values()))
             cursors = dict(zip(due, samples, strict=True))
             try:
-                self.watches.on_snapshot(machine_id, snap, mtimes, sampled_at=sampled_at, blockers=blockers, cursors=cursors)
+                self.watches.on_snapshot(
+                    machine_id, snap, mtimes, sampled_at=sampled_at, blockers=blockers, cursors=cursors, queued=queued,
+                )
             except OSError:
                 logger.exception("Herdr watch persistence failed on %s, will retry", machine_id)
         was_active = self._has_active_work(machine_id)
@@ -681,23 +694,26 @@ class HerdrService:
                 codex_waiting = sess.get("agent") == "codex" and not blocked and bool(
                     re.match(r"^(?:\[\s*[!.]\s*\]\s*)?Action Required\b", str(sess.get("terminal_title") or ""))
                 )
-                if not (w or needs_input or codex_waiting or (blocked and sess.get("agent") == "agy")):
+                queued = sess["id"] in self._queued_prompts
+                if not (queued or w or needs_input or codex_waiting or (blocked and sess.get("agent") == "agy")):
                     continue
-                if not blocked and not codex_waiting and sess.get("agent_status") not in ("idle", "unknown", "done"):
+                if not queued and not blocked and not codex_waiting and sess.get("agent_status") not in ("idle", "unknown", "done"):
                     continue
                 try:
                     vis = await client.call(
                         "pane.read", {"pane_id": pid, "source": "visible", "format": "text"}, timeout=2.5
                     )
                 except (HerdrError, OSError, ValueError, TimeoutError):
-                    continue
+                    vis = {}
                 vis_text = str(((vis.get("read") if isinstance(vis, dict) else None) or {}).get("text") or "")
-                if not vis_text:
+                if not vis_text.strip():
+                    if queued:
+                        sess["launch_pending"] = True
                     continue
                 allow_generic = needs_input or bool(w and not w.seen_working and not w.seen_seq_advance)
                 prompt = detect_codex_question(vis_text) if codex_waiting else None
-                if not prompt and (not codex_waiting or (w and sess.get("agent_status") != "working")):
-                    prompt = parse_blocked_screen(vis_text) if blocked else detect_missed_blocker(vis_text, allow_generic=allow_generic)
+                if not prompt and (queued or not codex_waiting or (w and sess.get("agent_status") != "working")):
+                    prompt = parse_blocked_screen(vis_text) if blocked or queued else detect_missed_blocker(vis_text, allow_generic=allow_generic)
                 if prompt:
                     sess["agent_status"] = "blocked"
                     q = str(prompt.get("question") or "").strip()
@@ -706,10 +722,17 @@ class HerdrService:
                         # 换题时序号未必变化。移动光标和勾选都还在同一题。
                         labels = [{"number": o["number"], "label": o["label"]} for o in prompt["options"]]
                         sess["question_id"] = (
-                            prompt["fingerprint"] if prompt["kind"] == "agy_approval" else prompt_fingerprint(q, labels)
+                            prompt["fingerprint"] if queued or prompt["kind"] == "agy_approval" else prompt_fingerprint(q, labels)
                         )
                 elif is_startup_waiting_screen(vis_text):
                     sess["launch_pending"] = True
+                elif queued:
+                    visible = classify_visible_screen(vis_text)
+                    if visible == "working":
+                        sess["launch_pending"] = True
+                    elif blocked and visible == "idle":
+                        # 与 get_chat 一致，纠正由 Codex 底部警告引起的假阻塞。
+                        sess["agent_status"] = "idle"
         return blockers
 
     @staticmethod
@@ -1408,21 +1431,27 @@ class HerdrService:
         return base
 
     def _schedule_pending_drain(self, machine_id: str, pane_id: str) -> None:
-        """为指定窗格调度单实例非破坏性排队切换排空（读路径不直接 pop，避免并发吞掉请求）。"""
+        """每个窗格只调度一次，等取得窗格锁后再检查首条指令及设置。"""
         if self._closed:
             return
         q_key = f"{machine_id}/{pane_id}"
         existing = self._pending_drain_tasks.get(q_key)
         if existing and not existing.done():
             return
-        task = asyncio.create_task(self._drain_pending_switches(machine_id, pane_id), name=f"herdr-drain-{q_key}")
+        task = asyncio.create_task(self._drain_pending(machine_id, pane_id), name=f"herdr-drain-{q_key}")
         self._pending_drain_tasks[q_key] = task
 
-    async def _drain_pending_switches(self, machine_id: str, pane_id: str) -> None:
+    async def _drain_pending(self, machine_id: str, pane_id: str) -> None:
         q_key = f"{machine_id}/{pane_id}"
         try:
             lock = self._pane_locks.setdefault(q_key, asyncio.Lock())
             async with lock:
+                if q_key in self._queued_prompts:
+                    try:
+                        await self._deliver_queued_prompt(machine_id, pane_id)
+                    except Exception:
+                        logger.warning("Herdr startup prompt failed for %s", q_key, exc_info=True)
+                    return
                 pending_model = self._pending_model_switches.get(q_key)
                 pending_perm = self._pending_permission_switches.get(q_key)
                 if pending_model is None and pending_perm is None:
@@ -1591,9 +1620,10 @@ class HerdrService:
             raise HerdrError("model_switch_unavailable", f"运行器 {runner or '未知'} 暂不支持在线切换模型")
 
     async def delegate_prompt(
-        self, pane: dict[str, Any], text: str, before_send: Callable[[dict[str, Any]], Awaitable[None]],
+        self, pane: dict[str, Any], text: str, prepare: Callable[[dict[str, Any]], Awaitable[Callable[[], None] | None]],
+        *, when_busy: BusyMode = "reject",
     ) -> dict[str, Any]:
-        """模型派发新任务时先检查现场，禁止给工作中的 Agent 排队或向普通 shell 粘贴。"""
+        """在同一窗格锁内核对收件人、挂载监听并投递，运行中必须显式指定模式。"""
         machine, pid = pane["machine_id"], pane["pane_id"]
         async with self._pane_locks.setdefault(f"{machine}/{pid}", asyncio.Lock()):
             # 等锁期间现场可能已经变化。新监听只能在这次确认之后替换旧监听。
@@ -1605,16 +1635,31 @@ class HerdrService:
                 raise HerdrError("no_agent", "目标窗格没有运行中的 Agent，未发送")
             if any(current[k] != pane[k] for k in ("terminal_id", "agent", "agent_name")):
                 raise HerdrError("pane_changed", "窗格已变化，未发送。请用 herdr_list 重新确认")
-            if current["agent_status"] == "working":
-                raise HerdrError("agent_busy", "Agent 正在工作，未发送。用 herdr_follow 等待这轮结束")
-            if current["agent_status"] not in ("idle", "done") or current["launch_pending"]:
-                raise HerdrError("not_ready", "Agent 尚未就绪，未发送。请用 herdr_read 查看现场")
+            if current["agent_status"] == "blocked":
+                raise HerdrError("agent_blocked", "请先用 herdr_answer 处理审批，未发送")
+            if current["launch_pending"] or current["id"] in self._queued_prompts:
+                raise HerdrError("not_ready", "Agent 仍在启动或等待首条指令，未发送")
             client = self._client_for(machine)
+            if current["agent_status"] == "working":
+                if when_busy == "reject":
+                    raise HerdrError("agent_busy", "Agent 正在工作，未发送。用 herdr_follow 等待，或明确指定 when_busy")
+                sender = WorkingDelivery(client, current)
+                result = await sender.send(text, when_busy, await prepare(current))
+                await self.refresh_machine(machine)
+                return {**current, **result}
+            if pane["agent_status"] == "working":
+                raise HerdrError("turn_changed", "等待发送时当前任务已结束，未派发新任务，请先核对结果")
+            if current["agent_status"] not in ("idle", "done"):
+                raise HerdrError("not_ready", "Agent 尚未就绪，未发送。请用 herdr_read 查看现场")
+            register = await prepare(current)
             visible = await client.call("pane.read", {"pane_id": pid, "source": "visible", "format": "ansi"}, timeout=4.0)
             screen = str(visible["read"]["text"])
+            if is_startup_waiting_screen(screen):
+                raise HerdrError("not_ready", "Agent 仍在启动，未发送")
             if not has_empty_composer(current["agent"], screen):
                 raise HerdrError("input_in_use", "无法确认输入框为空，已保留草稿。请用 herdr_read(mode='screen') 查看")
-            await before_send(current)
+            if register:
+                register()
             # 由 Herdr 自己确认提交后的第一次状态变化。超时也不能盲目重发或回退到终端按键。
             params: dict[str, Any] = {
                 "target": pid, "text": text,
@@ -1627,7 +1672,7 @@ class HerdrService:
                     raise
                 raise HerdrError(exc.code, "提交后未确认开始，请先用 herdr_read 检查，避免重复派发") from exc
             _ = await self.refresh_machine(machine)
-            return current
+            return {**current, "delivery": "direct"}
 
     async def send_prompt(
         self,
@@ -1953,12 +1998,8 @@ class HerdrService:
                     elif screen_state == "idle":
                         status = "idle"
                         self._patch_snapshot_pane_status(machine_id, pane_id, "idle")
-                        queued = self._queued_prompts.pop(q_key, None)
-                        if queued:
-                            q_text, q_imgs, q_agent = queued
-                            asyncio.create_task(
-                                self.send_prompt(machine_id, pane_id, q_text, image_paths=q_imgs, agent_name=q_agent)
-                            )
+                        if q_key in self._queued_prompts:
+                            self._schedule_pending_drain(machine_id, pane_id)
                     else:
                         approval = raw_fallback_prompt(vis_text)
             except HerdrError:
@@ -2003,6 +2044,77 @@ class HerdrService:
                 raise HerdrError("stale_prompt", "无法确认勾选结果，未发送提交键，请刷新核对")
             await asyncio.sleep(0.08)
 
+    async def _deliver_queued_prompt(
+        self, machine_id: str, pane_id: str, *, answered: str | None = None, new_watch: bool = False,
+    ) -> dict[str, Any]:
+        """调用方持有窗格锁。审批后短轮询，事件和读屏触发的补发只复核一次。"""
+        try:
+            return await self._wait_and_send_queued(machine_id, pane_id, answered)
+        except Exception as exc:
+            # 工具会撤销本次新挂的监听。若通过其他入口审批，则需要唤醒原委托。
+            if not new_watch and f"{machine_id}/{pane_id}" not in self._queued_prompts:
+                self.watches.fail_startup(machine_id, pane_id, str(exc))
+            raise
+
+    async def _wait_and_send_queued(
+        self, machine_id: str, pane_id: str, answered: str | None,
+    ) -> dict[str, Any]:
+        key = f"{machine_id}/{pane_id}"
+        queued = self._queued_prompts[key]
+        text, images, name = queued
+        client = self._client_for(machine_id)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _STARTUP_TIMEOUT
+        while True:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await self.refresh_machine(machine_id, broadcast=False)
+            except TimeoutError:
+                break
+            if self._queued_prompts.get(key) is not queued:
+                raise HerdrError("pane_changed", "窗格已变化，已停止补发首条指令")
+            pane = self._find_pane_meta(machine_id, pane_id)
+            online = self._snapshots.get(machine_id, {}).get("online")
+            if online and (
+                not pane or pane.get("exited") or not pane.get("agent")
+                or pane.get("agent_status") == "exited" or pane.get("agent_name") not in ("", None, name)
+            ):
+                self._queued_prompts.pop(key)
+                raise HerdrError("no_agent", "目标 Agent 已退出、退回 shell 或被替换，已取消排队指令，未发送")
+            if online and pane:
+                status = pane.get("agent_status")
+                # 旧题可能还没从屏幕消失。换题则保留首条指令，等下一次审批。
+                if status == "blocked" and (
+                    answered is None or (pane.get("question_id") and pane["question_id"] != answered)
+                    or loop.time() + _STARTUP_POLL >= deadline
+                ):
+                    return {"ok": True, "queued_prompt_sent": False, "note": "仍需审批，首条指令已保留，请核对新问题后继续回答。"}
+                if status in ("idle", "done") and not pane.get("launch_pending") and pane.get("agent_name") == name:
+                    # 只发给创建时命名的 Agent。禁止回退到 pane.send_text，避免在检查后退出时输入 shell。
+                    params = {"target": name, "text": self._compose_prompt_with_images(text, images)}
+                    retry = False
+                    try:
+                        await client.call("agent.prompt", params, timeout=15.0)
+                    except HerdrError as exc:
+                        if exc.code != "agent_not_ready":
+                            raise
+                        retry = True
+                    finally:
+                        # 仅在明确拒收时重试。超时、断线或取消时 RPC 可能已经送达。
+                        if not retry and self._queued_prompts.get(key) is queued:
+                            self._queued_prompts.pop(key)
+                    if not retry:
+                        await self.refresh_machine(machine_id)
+                        return {"ok": True, "queued_prompt_sent": True}
+            if answered is None:
+                return {"ok": True, "queued_prompt_sent": False}
+            if loop.time() >= deadline:
+                break
+            await asyncio.sleep(_STARTUP_POLL)
+        if self._queued_prompts.get(key) is queued:
+            self._queued_prompts.pop(key)
+        raise HerdrError("startup_timeout", "等待 Agent 就绪超时。首条指令未发送，已撤销排队，请核对现场后用 herdr_send 派发。")
+
     async def answer_blocked(
         self,
         machine_id: str,
@@ -2035,6 +2147,14 @@ class HerdrService:
                 screen_state = classify_visible_screen(vis_text)
                 if screen_state in ("working", "idle"):
                     self._patch_snapshot_pane_status(machine_id, pane_id, screen_state)
+                    if cancel:
+                        self._queued_prompts.pop(q_key, None)
+                    elif q_key in self._queued_prompts:
+                        if before_answer:
+                            before_answer()
+                        return await self._deliver_queued_prompt(
+                            machine_id, pane_id, answered=expected_fingerprint, new_watch=before_answer is not None,
+                        )
                     await self.refresh_machine(machine_id)
                     return {"ok": True, "resolved": screen_state}
                 if expected_fingerprint:
@@ -2086,17 +2206,10 @@ class HerdrService:
             if cancel:
                 self._queued_prompts.pop(q_key, None)
             elif q_key in self._queued_prompts:
-                await asyncio.sleep(1.8)
-                try:
-                    vis2 = await client.call("pane.read", {"pane_id": pane_id, "source": "visible", "format": "text"}, timeout=4.0)
-                    still_blocked = bool(parse_blocked_screen(str((vis2.get("read") or {}).get("text") or "")))
-                except HerdrError:
-                    still_blocked = True
-                if not still_blocked:
-                    queued = self._queued_prompts.pop(q_key, None)
-                    if queued:
-                        q_prompt, q_imgs, q_agent_name = queued
-                        await self._send_prompt(machine_id, pane_id, q_prompt, q_imgs, q_agent_name)
+                fingerprint = prompt["fingerprint"] if prompt else expected_fingerprint
+                return await self._deliver_queued_prompt(
+                    machine_id, pane_id, answered=fingerprint, new_watch=before_answer is not None,
+                )
             await self.refresh_machine(machine_id)
             return {"ok": True}
 
