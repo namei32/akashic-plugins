@@ -3,6 +3,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { ComputerDriver } from "./driver/runtime.mjs";
 import { SpaceInputError } from "./driver/spaces.mjs";
 import { PersonalSession } from "./driver/personal-session.mjs";
+import { hasBrowserProbe, visitIdentity } from "./driver/identity.mjs";
 import { ComputerLifecycle, duration } from "./lifecycle.mjs";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -967,7 +968,12 @@ const server = createServer(async (request, response) => {
         await holdLease().catch(error => console.error("Computer viewer lease:", error.message));
       json(response, 200, { touched: computer.state === "ready" });
     } else if (request.method === "GET" && url.pathname === "/activity") {
-      json(response, 200, { ...activity, browser: computer.status(), control: driver?.control ? { active: true } : { active: false } });
+      json(response, 200, {
+        ...activity, browser: computer.status(), control: { active: Boolean(driver?.control) },
+        identityChecks: [...refreshDue].map(([site, nextAt]) => ({
+          site, status: "pending", ...checks.get(site), nextAt: new Date(nextAt).toISOString(),
+        })),
+      });
     } else if (request.method === "POST" && url.pathname === "/restart") {
       await computer.restart();
       json(response, 200, computer.status());
@@ -1032,16 +1038,18 @@ if (existsSync(HOST_EGRESS)) {
   }).listen(1080, "127.0.0.1");
 }
 let stopping = false;
-// 站点共用一个定时器。只把到期的站点交给 CLI，串行执行小批次，避免共享状态文件并写，
-// 也避免某个站点卡住让整轮成功站点都在 15 分钟后再次被强制访问。
+// 只用一个时钟，每个站点独立结算。默认站点用同一浏览器的后台页访问，
+// 其他显式配置的 OpenCLI 站点仍走原有适配器。状态只记录站点、枚举和时间。
 const RETRY_MS = 15 * 60_000;
 const REFRESH_MS = 12 * 60 * 60_000;
 const refreshSites = (process.env.OPENCLI_AUTH_REFRESH_SITES ?? "").split(",")
-  .map(site => site.trim()).filter(Boolean);
+  .map(site => site.trim()).filter(site => /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(site));
 const firstRefresh = Date.now() + RETRY_MS;
 const refreshDue = new Map(refreshSites.map(site => [site, firstRefresh]));
-const successful = new Set(["refreshed", "touched"]);
-const normal = new Set([...successful, "not_logged_in", "unsupported", "skipped"]);
+const checks = new Map();
+const stopChecks = new AbortController();
+const successful = new Set(["refreshed", "signed_in"]);
+const cliStatuses = new Set(["refreshed", "touched", "not_logged_in", "unsupported", "skipped"]);
 let refreshTimer;
 
 function scheduleRefresh() {
@@ -1051,41 +1059,45 @@ function scheduleRefresh() {
   }
 }
 
+async function checkIdentity(site) {
+  try {
+    if (hasBrowserProbe(site)) {
+      return await computer.use(async () => visitIdentity(await readyDriver(), site, stopChecks.signal));
+    }
+    const reply = JSON.parse(await refreshBatch([site]));
+    const data = Array.isArray(reply) ? reply : reply?.ok === true ? reply.data : null;
+    const rows = Array.isArray(data) ? data.filter(row => row?.site === site) : [];
+    if (rows.length === 1 && cliStatuses.has(rows[0].status)) return rows[0].status;
+  } catch {
+    // 原始异常可能包含网页、回调地址或票据；只保留受控状态。
+  }
+  return "unavailable";
+}
+
 async function refreshIdentity() {
   const now = Date.now();
   const due = [...refreshDue.keys()].filter(site => refreshDue.get(site) <= now);
-  const delays = new Map();
   let complete = due.length > 0 && due.length === refreshDue.size;
-  for (let i = 0; i < due.length && !stopping; i += 2) {
-    const batch = due.slice(i, i + 2);
-    let rows = [];
-    try {
-      const reply = JSON.parse(await refreshBatch(batch));
-      const data = Array.isArray(reply) ? reply : reply?.ok === true ? reply.data : null;
-      if (!Array.isArray(data)) throw new Error("Invalid OpenCLI response");
-      rows = data;
-    } catch {
-      // CLI 原始错误可能带网站回包、票据等，不写进网关日志。
-      console.error("OpenCLI refresh unavailable:", batch.join(", "));
-    }
-    for (const site of batch) {
-      const matches = rows.filter(row => row?.site === site);
-      const status = matches.length === 1 ? matches[0].status : null;
-      const retry = !normal.has(status);
-      delays.set(site, retry ? RETRY_MS : REFRESH_MS);
-      if (!successful.has(status)) complete = false;
-      if (retry) console.error("OpenCLI refresh failed, retry in 15 minutes:", site);
-      else if (status === "not_logged_in") console.warn("OpenCLI login required:", site);
-      else console.log("OpenCLI refresh:", site, status);
-    }
+  // 串行，避免同一个共享登录被多个产品同时操作。任何单站失败都不影响后续站点。
+  for (const site of due) {
+    if (stopping) return;
+    const status = await checkIdentity(site);
+    const checkedAt = new Date().toISOString();
+    const lastSignedInAt = status === "signed_in" ? checkedAt : checks.get(site)?.lastSignedInAt;
+    checks.set(site, { status, checkedAt, lastSignedInAt });
+    if (!successful.has(status)) complete = false;
+    console.log("Computer identity:", site, status);
   }
-  // 同一轮统一从结束时计时，避免各批的执行耗时把下一轮拆成多个零散唤醒。
   const finished = Date.now();
-  for (const [site, delay] of delays) refreshDue.set(site, finished + delay);
+  for (const site of due) {
+    const { status } = checks.get(site);
+    const retry = status === "unavailable" || status === "deferred";
+    refreshDue.set(site, finished + (retry ? RETRY_MS : REFRESH_MS));
+  }
   if (complete && !stopping) {
-    // 单站补试不能冒充整轮成功。标记写入失败也不重复访问已成功的站点。
+    // 单站补试、仅触达或未登录，不能冒充整轮成功。
     await writeFile("/data/state/auth-refresh.ok", new Date().toISOString(), { mode: 0o600 })
-      .catch(() => console.error("OpenCLI refresh marker write failed"));
+      .catch(() => console.error("Computer identity marker write failed"));
   }
   scheduleRefresh();
 }
@@ -1164,6 +1176,7 @@ async function refreshBatch(sites) {
 async function stop() {
   if (stopping) return;
   stopping = true;
+  stopChecks.abort();
   clearTimeout(refreshTimer);
   server.close();
   for (const client of eventClients.keys()) client.end();
