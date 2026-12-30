@@ -1089,6 +1089,33 @@ class HerdrService:
         if effort and effort not in selected.get("efforts", ()):
             raise HerdrError("bad_request", f"{model} 不支持 {effort} 推理强度")
 
+    async def fork_codex(self, machine_id: str, pane_id: str, expected_path: str) -> dict[str, Any]:
+        """只从已显示且仍属于源窗格的转写分叉。不给源终端发按键，也不沿用免审批模式。"""
+        async with self._pane_locks.setdefault(f"{machine_id}/{pane_id}", asyncio.Lock()):
+            pane = await self._fetch_live_pane(machine_id, pane_id)
+            if not pane or pane.get("agent") != "codex" or not pane.get("workspace_id") or not pane.get("cwd"):
+                raise HerdrError("conflict", "请打开正在运行的 Codex 会话后再分叉")
+            if pane.get("agent_status") not in ("idle", "done") or pane.get("launch_pending"):
+                raise HerdrError("agent_busy", "请等 Codex 空闲后再分叉")
+            _ = self._pane_transcript_cache.pop((machine_id, "codex", pane_id), None)
+            # 允许精确 ID 和窗格进程持有的日志，禁用同名或同目录历史回退。
+            _, path = await self._chat_source(machine_id, {**pane, "cwd": "", "terminal_title": ""})
+            if not path or path != expected_path:
+                raise HerdrError("pane_changed", "无法核对当前对话，请刷新后再分叉")
+            # 路径只用于比对，实际命令只使用从服务端日志核对过的 UUID。
+            source_id = self._extract_session_id_from_path("codex", path)
+            header = await self._client_for(machine_id).read_file_slice(path, limit=1)
+            meta = self._codex_header(header["data"])
+            if not source_id or meta.get("id") != source_id or meta.get("cwd") != pane["cwd"]:
+                raise HerdrError("conflict", "当前会话 ID 或目录不一致，已取消分叉")
+            created = await self.create_session(
+                machine_id=machine_id, workspace_id=pane["workspace_id"], cwd=pane["cwd"],
+                agent_kind="codex", permission="plan", fork_from=source_id,
+            )
+            title = (self._find_pane_meta(machine_id, pane_id) or {}).get("title") or pane_id
+            _ = self.rename_session(machine_id, created["pane_id"], f"分叉 · {created['pane_id']} · {title}")
+            return created
+
     async def create_session(
         self,
         *,
@@ -1096,6 +1123,7 @@ class HerdrService:
         cwd: str = "",
         workspace_id: str = "",
         worktree_branch: str = "",
+        fork_from: str = "",
         agent_kind: str = "codex",
         model: str = "",
         effort: str = "",
@@ -1168,6 +1196,9 @@ class HerdrService:
             speed=speed,
             mcp_script_path=mcp_script,
         )
+        if fork_from:
+            # 让分支独占其 rollout，避免多个同目录 TUI 共享 daemon 后无法区分。
+            launch_args = ["--no-daemon", "fork", fork_from, *launch_args]
         start_params: dict[str, Any] = {
             "name": agent_name,
             "kind": agent_kind,
@@ -1807,6 +1838,82 @@ class HerdrService:
 
         return agent, transcript_path
 
+    @staticmethod
+    def _codex_header(data: bytes) -> dict[str, Any]:
+        line = data.partition(b"\n")[0]
+        if b'"session_meta"' not in line:
+            return {}
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            return {}
+        if not isinstance(row, dict):
+            return {}
+        record = cast(dict[str, Any], row)
+        meta = record.get("payload")
+        if record.get("type") != "session_meta" or not isinstance(meta, dict):
+            return {}
+        return cast(dict[str, Any], meta)
+
+    async def _codex_fork_context(
+        self, client: LocalHerdrClient | RemoteHerdrClient, path: str, data: bytes,
+    ) -> list[dict[str, Any]]:
+        """新版 Codex 只记父线程和截点。仅补聊天展示，不改变子线程的字节游标、设置或工具状态。"""
+        if b'"history_base"' not in data:
+            return []
+        meta = self._codex_header(data)
+        rows: list[dict[str, Any]] = []
+        current = self._extract_session_id_from_path("codex", path)
+        if not current or current != meta.get("id"):
+            return []
+        seen = {current}
+        for _ in range(4):
+            raw_base = meta.get("history_base")
+            if not isinstance(raw_base, dict) or meta.get("history_mode") != "paginated":
+                break
+            base = cast(dict[str, Any], raw_base)
+            parent, end = base.get("thread_id"), base.get("end_byte_offset")
+            if (
+                not isinstance(parent, str) or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", parent)
+                or parent in seen or parent != meta.get("forked_from_id") or type(end) is not int or end <= 0
+            ):
+                break
+            seen.add(parent)
+            if not rows:
+                rows.append({
+                    "id": f"fork:{current}", "kind": "notice", "time": meta.get("timestamp"),
+                    "text": "已分叉 · 暂无可显示的原会话历史",
+                })
+            try:
+                # 仅按同一机器的精确 UUID 定位，绝不用标题、最近记录或消息中提供的路径。
+                if isinstance(client, RemoteHerdrClient):
+                    source = await client.locate_transcript("codex", "id", parent, "")
+                else:
+                    local = await asyncio.to_thread(locate_local_transcript, "codex", "id", parent)
+                    source = str(local) if local else None
+                if not source or self._extract_session_id_from_path("codex", source) != parent:
+                    break
+                page = await client.read_file_tail(source, before_offset=end, max_bytes=512 * 1024)
+                if not page["exists"] or page["end_offset"] != end:
+                    break
+                head = page["data"] if not page["has_older"] else (await client.read_file_slice(source, limit=1))["data"]
+                origin = self._codex_header(head)
+                if origin.get("id") != parent or not meta.get("cwd") or origin.get("cwd") != meta["cwd"]:
+                    break
+            except (OSError, HerdrError, TimeoutError, OverflowError):
+                logger.debug("未能读取 Codex 分叉来源", exc_info=True)
+                break
+            previous = parse_transcript_chunk("codex", page["data"], {})
+            history = [item for item in previous if item["kind"] in ("user", "assistant")]
+            # 多代分支只标记当前截点，总共保留至多 24 条对话。
+            rows[:0] = history[-(25 - len(rows)):]
+            if len(rows) > 1:
+                rows[-1]["text"] = "从这里分叉 · 以上是原会话的最近对话，文件仍共享"
+            if page["has_older"] or len(rows) >= 25:
+                break
+            meta = origin
+        return rows
+
     async def get_chat(
         self,
         machine_id: str,
@@ -1939,6 +2046,8 @@ class HerdrService:
                         else:
                             raise HerdrError("result_unavailable", "无法定位本轮首条指令，请检查现场")
                     return {"items": items, "offset": next_offset, "has_older": has_older}
+                if mode == "tail" and agent.lower() == "codex" and start_offset == 0:
+                    items[:0] = await self._codex_fork_context(client, transcript_path, chosen_sl.get("data") or b"")
                 if before < 0:
                     # 首次尾读完成后把 pending_tools 对齐到文件末尾供后续增量 WS 使用
                     self._pending_tools[key] = temp_pending
@@ -1960,6 +2069,9 @@ class HerdrService:
                 next_offset = int(sl.get("offset") or 0)
                 has_older = False
                 items = await _parse_data(sl.get("data") or b"", pending)
+                # 从新终端的选择器 fork 时，WS 早于日志存在，首次非空读取走 since 而非 tail。
+                if agent.lower() == "codex" and start_offset == 0:
+                    items[:0] = await self._codex_fork_context(client, transcript_path, sl.get("data") or b"")
                 if (stream := pending.get("__agy_last_step__")) is not None:
                     if stream.pop("rewound", False) and stream.get("offset") == from_offset:
                         # 旧分支可能比新分支长。整页替换让下游移除已经撤回的回答。

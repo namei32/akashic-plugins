@@ -194,6 +194,7 @@ export interface HerdrVisualDocument {
 
 export interface ChatToolPayload {
   readonly id: string;
+  readonly agent_id?: string;
   readonly name: string;
   readonly summary: string;
   readonly input?: Record<string, unknown>;
@@ -209,6 +210,11 @@ export interface ChatToolPayload {
 
 export interface ChatItem {
   readonly id: string;
+  readonly agent_report?: {
+    readonly id: string;
+    readonly state: NonNullable<ToolTaskSummaryPayload["state"]>;
+    readonly preview: string;
+  };
   readonly kind: "user" | "assistant" | "thinking" | "tool" | "notice";
   readonly text?: string;
   readonly images?: readonly string[];
