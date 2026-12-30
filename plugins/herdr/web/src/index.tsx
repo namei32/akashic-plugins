@@ -1306,8 +1306,8 @@ function HerdrSpaceApp({
   const activePaneKeyForAttachment = active ? `${active.machineId}/${active.paneId}` : "";
   const imageMachine = active?.machineId;
   const imageSession = activeMeta && transcript?.key === selectedKey ? `${activePaneKeyForAttachment}/${transcript.path ?? ""}` : "";
-  const imageCwd = activeMeta?.session.cwd.replace(/\/+$/u, "") ?? "";
-  const imageProject = activeMeta?.project.cwd.replace(/\/+$/u, "") ?? "";
+  const imageCwd = (activeMeta?.session.cwd ?? "").replace(/\/+$/u, "");
+  const imageProject = (activeMeta?.project.cwd ?? "").replace(/\/+$/u, "");
   // 同一份转写内复用缩略图和放大预览；切窗格、分叉或恢复会话时取消旧请求并释放图片。
   const markdownImages = useMemo(() => {
     if (!imageMachine || !imageSession) return undefined;
