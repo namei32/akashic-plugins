@@ -387,6 +387,7 @@ def _scan_proc(agent, pane_id, _cwd=""):
     if not want or not proc_root.is_dir():
         return None, False
     pane_seen = False
+    rollouts: set[str] = set()
     best_val = None
     best_mtime = -1.0
     try:
@@ -409,6 +410,9 @@ def _scan_proc(agent, pane_id, _cwd=""):
         if not _pane_matches_env(want, env_raw):
             continue
         pane_seen = True
+        # 共享 app-server 继承首个窗格的环境，但可能持有多个无关 TUI 的日志。
+        if agent == "codex" and cmdline.split("\x00", 2)[1:2] == ["app-server"]:
+            continue
         try:
             for fd in (pdir / "fd").iterdir():
                 try:
@@ -417,13 +421,8 @@ def _scan_proc(agent, pane_id, _cwd=""):
                     continue
                 if agent == "codex" and "/sessions/" in target and target.endswith(".jsonl") and "rollout-" in target:
                     tp = Path(target)
-                    if tp.is_file():
-                        try:
-                            mt = tp.stat().st_mtime
-                        except OSError:
-                            mt = 0.0
-                        if best_val is None or mt > best_mtime:
-                            best_val, best_mtime = target, mt
+                    if tp.is_file() and not codex_subagent_rollout(tp):
+                        rollouts.add(target)
                 elif agent == "agy" and "/presence/" in target and target.endswith(".lock"):
                     cid = Path(target).stem.lower()
                     if _SESS_ID_RE.match(cid):
@@ -435,6 +434,8 @@ def _scan_proc(agent, pane_id, _cwd=""):
                             best_val, best_mtime = cid, mt
         except OSError:
             continue
+    if rollouts:
+        return codex_active_rollout(rollouts), True
     return best_val, pane_seen
 
 def _agy_roots():
@@ -556,7 +557,7 @@ def _locate_codex_by_title(cleaned_title, cwd="", excluded_ids=None):
     matched_id = id_by_name.get(key)
     if matched_id and matched_id.lower() not in excl:
         hit = locate_transcript("codex", "id", matched_id, cwd)
-        if hit:
+        if hit and not codex_subagent_rollout(Path(hit)):
             return hit
     codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
     resolved_cwd = str(Path(cwd).expanduser().resolve()) if cwd else ""
@@ -586,7 +587,7 @@ def _locate_codex_by_title(cleaned_title, cwd="", excluded_ids=None):
                 cand = rpath
             else:
                 cand = locate_transcript("codex", "id", tid, cwd)
-            if not cand:
+            if not cand or codex_subagent_rollout(Path(cand)):
                 continue
             if resolved_cwd and isinstance(rcwd, str) and rcwd:
                 try:
@@ -661,7 +662,8 @@ def locate_transcript(agent, kind, value, cwd, pane_id="", terminal_title="", si
                                 obj = json.loads(fh.readline(32768).decode("utf-8", errors="replace"))
                             mc = (obj.get("payload") or {}).get("cwd") if isinstance(obj, dict) else None
                             if isinstance(mc, str) and str(Path(mc).expanduser().resolve()) == resolved_cwd:
-                                return str(p)
+                                if not codex_subagent_rollout(p):
+                                    return str(p)
                         except Exception:
                             continue
             return None

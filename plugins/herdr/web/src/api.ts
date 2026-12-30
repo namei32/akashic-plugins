@@ -20,9 +20,8 @@ import type {
   WorkspaceTreeResponse,
 } from "./types";
 
-/** 仅识别机器上的图片路径。网站根路径、网络地址和内嵌图片仍按原来的 Markdown 语义处理。 */
-export function machineImagePath(source: string): string | null {
-  if (!/^(?:~|\/(?:tmp|home|Users|root))\//u.test(source)) return null;
+/** 把当前窗格的相对路径与项目内绝对路径统一为机器路径，不把网址当成本地文件。 */
+export function machineImagePath(source: string, cwd: string, project: string): string | null {
   let path: string;
   try {
     path = decodeURIComponent(source.split(/[?#]/u, 1)[0]);
@@ -30,7 +29,23 @@ export function machineImagePath(source: string): string | null {
     if (error instanceof URIError) return null;
     throw error;
   }
-  return /\.(?:png|jpe?g|webp|gif|bmp)$/iu.test(path) ? path : null;
+  if (!/\.(?:png|jpe?g|webp|gif|bmp)$/iu.test(path)) return null;
+  if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/iu.test(path) || path.includes("\\") || path.includes("\0")) return null;
+  if (path.split("/").includes("..")) return null;
+  if (path.startsWith("/") || path.startsWith("~")) {
+    if (workspaceRoot(path, cwd, project)) return path;
+    // 保留原有上传目录、个人目录及临时目录的读图方式；不扩大 /file 的权限。
+    return /^(?:~|\/(?:tmp|home|Users|root))\//u.test(path) ? path : null;
+  }
+  const root = cwd || project;
+  if (!root) return null;
+  const relative = path.split("/").filter((part) => part && part !== ".").join("/");
+  return root + "/" + relative;
+}
+
+/** 只认快照中的完整目录边界，不能从消息里推导 cwd。 */
+export function workspaceRoot(path: string, cwd: string, project: string): string | undefined {
+  return [cwd, project].find((root) => root && path.startsWith(root + "/"));
 }
 
 const BASE = "/api/dashboard/herdr";
@@ -178,6 +193,12 @@ export class HerdrApi {
 
   createSession(payload: CreateSessionPayload): Promise<CreateSessionResult> {
     return this.json("/sessions", { method: "POST", body: payload });
+  }
+
+  forkCodex(machineId: string, paneId: string, expectedPath: string): Promise<CreateSessionResult> {
+    return this.json("/fork", {
+      method: "POST", body: { machine_id: machineId, pane_id: paneId, expected_path: expectedPath },
+    });
   }
 
   closeSession(machineId: string, paneId: string): Promise<unknown> {

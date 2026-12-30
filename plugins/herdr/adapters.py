@@ -9,10 +9,11 @@ import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, TypeGuard
+from typing import Any, TypeGuard, cast
 from urllib.parse import unquote, urlparse
 
 from .codex_settings import codex_settings
+from .foreground import codex_active_rollout, codex_subagent_rollout
 from .protocol import clean_terminal_title
 from .claude_meta import CLAUDE_PERMISSIONS, claude_record, claude_settings, read_claude_meta
 
@@ -538,13 +539,14 @@ def _scan_proc_for_pane(agent: str, pane_id: str, herdr_session: str = "") -> tu
 
     返回 `(matched_value, pane_seen)`：
     - `pane_seen=True` 表示已确认该 pane 的 agent 进程存在；若尚未打开 lock/rollout，调用方必须等待而不得落入 cwd 启发式回退。
-    - 同一进程持有多个 presence/*.lock 或 rollout-*.jsonl 时取 mtime 最新的一个。
+    - 多个 presence/*.lock 取 mtime 最新的一个，Codex 仅接受唯一主线程。
     """
     proc_root = Path("/proc")
     want_pane = pane_id.strip()
     if not want_pane or not proc_root.is_dir():
         return None, False
     pane_seen = False
+    rollouts: set[str] = set()
     best_val: str | None = None
     best_mtime = -1.0
     try:
@@ -567,6 +569,9 @@ def _scan_proc_for_pane(agent: str, pane_id: str, herdr_session: str = "") -> tu
         if not _pane_id_matches_env(want_pane, env_raw, herdr_session):
             continue
         pane_seen = True
+        # 共享 app-server 继承首个窗格的环境，但可能持有多个无关 TUI 的日志。
+        if agent == "codex" and cmdline.split("\x00", 2)[1:2] == ["app-server"]:
+            continue
         fd_dir = pdir / "fd"
         try:
             for fd in fd_dir.iterdir():
@@ -576,13 +581,8 @@ def _scan_proc_for_pane(agent: str, pane_id: str, herdr_session: str = "") -> tu
                     continue
                 if agent == "codex" and "/sessions/" in target and target.endswith(".jsonl") and "rollout-" in target:
                     tp = Path(target)
-                    if tp.is_file():
-                        try:
-                            mt = tp.stat().st_mtime
-                        except OSError:
-                            mt = 0.0
-                        if best_val is None or mt > best_mtime:
-                            best_val, best_mtime = target, mt
+                    if tp.is_file() and not codex_subagent_rollout(tp):
+                        rollouts.add(target)
                 elif agent == "agy" and "/presence/" in target and target.endswith(".lock"):
                     cid = Path(target).stem.lower()
                     if _SESSION_ID_RE.match(cid):
@@ -594,6 +594,8 @@ def _scan_proc_for_pane(agent: str, pane_id: str, herdr_session: str = "") -> tu
                             best_val, best_mtime = cid, mt
         except OSError:
             continue
+    if rollouts:
+        return codex_active_rollout(rollouts), True
     return best_val, pane_seen
 
 
@@ -717,7 +719,7 @@ def _locate_codex_by_cwd(
                     if ts_s < cutoff_s:
                         continue
                 hit = locate_local_transcript("codex", "id", tid, cwd)
-                if hit:
+                if hit and not codex_subagent_rollout(hit):
                     if cutoff_s > 0.0:
                         try:
                             if hit.stat().st_mtime < cutoff_s:
@@ -751,7 +753,8 @@ def _locate_codex_by_cwd(
             obj = json.loads(first.decode("utf-8", errors="replace"))
             meta_cwd = (obj.get("payload") or {}).get("cwd") if isinstance(obj, dict) else None
             if isinstance(meta_cwd, str) and str(Path(meta_cwd).expanduser().resolve()) == resolved_cwd:
-                return p
+                if not codex_subagent_rollout(p):
+                    return p
         except (OSError, ValueError):
             continue
     return None
@@ -863,7 +866,7 @@ def locate_local_transcript(
                 matched_id = id_by_name.get(cleaned_tt.lower())
                 if matched_id and matched_id not in (excluded_ids or ()):
                     hit = locate_local_transcript("codex", "id", matched_id, cwd)
-                    if hit:
+                    if hit and not codex_subagent_rollout(hit):
                         return hit
             if pane_seen:
                 return None
@@ -1299,6 +1302,39 @@ def _running_cell(output: Any) -> str:
     return ""
 
 
+def _codex_agent_notice(payload: dict[str, Any], body: str) -> dict[str, Any] | None:
+    # Codex 把子任务回执记为 user。只认工具来源元数据，用户粘贴同文仍是用户消息。
+    meta = payload.get("internal_chat_message_metadata_passthrough")
+    if not _is_json_object(meta) or meta.get("content_item_kinds") != ["multi_agent.subagent_notification"]:
+        return None
+    entries = meta.get("content_item_metadata")
+    metadata = cast(list[object], entries) if isinstance(entries, list) else []
+    if len(metadata) != 1 or not _is_json_object(metadata[0]):
+        return None
+    origin = metadata[0].get("provenance")
+    if not _is_json_object(origin) or origin.get("type") != "tool" or origin.get("namespace") != "multi_agent_v1":
+        return None
+    fallback = {"text": "子 Agent 回执 · " + clip_text(body, 4000)}
+    try:
+        event = json.loads(body.removeprefix("<subagent_notification>").removesuffix("</subagent_notification>"))
+    except (ValueError, RecursionError):
+        return fallback
+    if not _is_json_object(event):
+        return fallback
+    status = event.get("status")
+    if not _is_json_object(status) or len(status) != 1:
+        return fallback
+    state, detail = next(iter(status.items()))
+    agent = str(event.get("agent_path") or "")
+    label = {"completed": "已回报", "errored": "出错", "failed": "失败", "shutdown": "已关闭"}.get(state, state)
+    tone = "done" if state == "completed" else ("error" if state in ("errored", "failed") else "idle")
+    text = clip_text(str(detail or ""), 4000)
+    return {
+        "text": f"子 Agent {agent[-8:]} · {label} · {text}",
+        "agent_report": {"id": agent, "state": {"label": label, "tone": tone}, "preview": text[:160]},
+    }
+
+
 def parse_codex_chunk(
     raw: bytes,
     pending_tools: dict[str, dict[str, Any]],
@@ -1385,6 +1421,9 @@ def parse_codex_chunk(
             ]
             body = "\n".join(texts).strip()
             if role == "user":
+                if notice := _codex_agent_notice(payload, body):
+                    items.append({"id": item_id, "kind": "notice", "time": ts, **notice})
+                    continue
                 stripped = body.lstrip()
                 if stripped.startswith(_CODEX_SYS_PREFIXES) or (
                     stripped.startswith("Host notice:") and ">>> RETAINED USER INSTRUCTIONS START" in stripped
@@ -2519,12 +2558,17 @@ def discover_commands(agent: str, cwd: str = "", kind: str = "slash") -> list[di
     if ag == "codex":
         for name, desc in (
             ("compact", "压缩当前上下文并保留核心摘要"),
+            ("fork", "在当前窗格分叉对话，保留原会话，文件仍共享"),
+            ("resume", "在终端选择要恢复的 Codex 会话"),
+            ("agents", "打开 Codex 指挥中心，查看和切换会话与子 Agent"),
             ("review", "审阅当前工作区变更或 PR Diff"),
             ("model", "切换当前会话模型与推理强度"),
             ("diff", "查看当前未提交的 Git 改动"),
             ("status", "显示当前会话状态、上下文用量与配置"),
         ):
             add_cmd(name, desc, "builtin")
+            if name == "fork":
+                add_cmd("fork-new", "分叉到新窗格，共享文件，新分支默认只读", "Herdr")
         prompts_dir = codex_home / "prompts"
         if prompts_dir.is_dir():
             for md in sorted(prompts_dir.glob("*.md"), key=lambda p: p.name.lower()):
@@ -2655,11 +2699,12 @@ def enrich_items_for_ui(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """为解析出的 ChatItem 补充 changed_files 统计、Subagent 任务卡与 Akashic Visuals/Design 渲染元信息。"""
     for item in items:
         tool = item.get("tool")
-        if not isinstance(tool, dict):
+        if not _is_json_object(tool):
             continue
         tname = str(tool.get("name") or "")
         low = tname.lower()
-        inp = tool.get("input") if isinstance(tool.get("input"), dict) else {}
+        raw_input = tool.get("input")
+        inp: dict[str, Any] = raw_input if _is_json_object(raw_input) else {}
         diff = str(tool.get("diff") or "")
         if diff and not tool.get("diff_stats"):
             a, r = compute_diff_stats(diff)
@@ -2672,7 +2717,27 @@ def enrich_items_for_ui(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if tool.get("done") and not tool.get("is_error") and result_text:
             _attach_visual_design_markers(tool, result_text)
         # 识别 Subagent / 委派任务调用，供 Akashic 原生 ToolTaskSummary 渲染
-        if low in {"agent", "task", "invoke_subagent", "subagent", "spawn_agent"} and not tool.get("task_summary"):
+        if low == "spawn_agent" and (not tool.get("task_summary") or tool.get("done")):
+            # 这里只是派工成功，真正的完成/失败另由 subagent_notification 报告。
+            try:
+                ack: object = json.loads(result_text) if result_text else None
+            except (ValueError, RecursionError):
+                ack = None
+            agent_id = str(ack.get("agent_id") or "") if _is_json_object(ack) else ""
+            name = str(ack.get("nickname") or "子 Agent") if _is_json_object(ack) else "子 Agent"
+            failed = bool(tool.get("is_error") or (tool.get("done") and not agent_id))
+            if agent_id and not failed:
+                tool["agent_id"] = agent_id
+            tool["task_summary"] = {
+                "kind": "task", "title": f"{name} · {agent_id[-8:]}" if agent_id else name,
+                "preview": str(inp.get("message") or tool.get("summary") or "委派子任务")[:160],
+                "tags": ["继承上下文"] if inp.get("fork_context") else [],
+                "state": {
+                    "label": "派工未确认" if failed else ("已派出" if agent_id else "派工中"),
+                    "tone": "error" if failed else ("idle" if agent_id else "live"),
+                },
+            }
+        elif low in {"agent", "task", "invoke_subagent", "subagent"} and not tool.get("task_summary"):
             role = str(inp.get("Role") or inp.get("subagent_type") or inp.get("role") or inp.get("description") or tname).strip()
             prompt = str(inp.get("Prompt") or inp.get("prompt") or inp.get("description") or "").strip()
             model = str(inp.get("Model") or inp.get("model") or "").strip()

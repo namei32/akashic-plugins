@@ -30,6 +30,9 @@ function toolPresentation(name: string): { label?: string; icon?: { kind: "lucid
   if (/^(task|agent|subagent|invoke_subagent|spawn_agent)$/.test(low)) {
     return { label: "委派任务", icon: { kind: "lucide", name: "git-branch" } };
   }
+  if (low === "wait_agent") {
+    return { label: "等待子 Agent", icon: { kind: "lucide", name: "clock" } };
+  }
   if (/^(ask_user_question|ask_question)$/.test(low)) {
     return { label: "向用户确认", icon: { kind: "lucide", name: "help-circle" } };
   }
@@ -56,6 +59,7 @@ interface CachedTimelineRows {
   sessionId: string;
   seq: number;
   settled: boolean;
+  report?: ChatItem["agent_report"];
   rows: TimelineMessage[];
 }
 
@@ -67,8 +71,12 @@ export function toTimeline(items: readonly ChatItem[], sessionId: string, runnin
   const rows: TimelineMessage[] = [];
   const text = (value: string) => ({ kind: "text" as const, value });
   const settleAt = new Set<number>();
+  // 按当前对话内的完整子线程 ID 关联首次回执。增量更新不改原工具结果，也不靠昵称猜测。
+  const reports = new Map<string, NonNullable<ChatItem["agent_report"]>>();
   let lastReply = -1;
   items.forEach((item, index) => {
+    const report = item.agent_report;
+    if (report?.id && !reports.has(report.id)) reports.set(report.id, report);
     if (item.kind === "user" && lastReply !== -1) {
       settleAt.add(lastReply);
       lastReply = -1;
@@ -80,8 +88,9 @@ export function toTimeline(items: readonly ChatItem[], sessionId: string, runnin
   items.forEach((item, index) => {
     const startSeq = rows.length + 1;
     const settled = settleAt.has(index);
+    const report = item.tool?.agent_id ? reports.get(item.tool.agent_id) : undefined;
     const cached = timelineItemCache.get(item);
-    if (cached && cached.sessionId === sessionId && cached.seq === startSeq && cached.settled === settled) {
+    if (cached && cached.sessionId === sessionId && cached.seq === startSeq && cached.settled === settled && cached.report === report) {
       for (const r of cached.rows) rows.push(r);
       return;
     }
@@ -160,8 +169,8 @@ export function toTimeline(items: readonly ChatItem[], sessionId: string, runnin
               (tool.task_summary.tools?.length
                 ? tool.task_summary.tools.map((x) => `${x.name}×${x.count}`).join(" · ")
                 : undefined),
-            preview: tool.task_summary.preview || tool.task_summary.summary || undefined,
-            state: tool.task_summary.state ?? {
+            preview: report?.preview || tool.task_summary.preview || tool.task_summary.summary || undefined,
+            state: report?.state ?? tool.task_summary.state ?? {
               label:
                 tool.task_summary.status === "running"
                   ? "执行中"
@@ -243,7 +252,7 @@ export function toTimeline(items: readonly ChatItem[], sessionId: string, runnin
       }
     }
 
-    timelineItemCache.set(item, { sessionId, seq: startSeq, settled, rows: built });
+    timelineItemCache.set(item, { sessionId, seq: startSeq, settled, report, rows: built });
     for (const r of built) rows.push(r);
   });
   return rows;

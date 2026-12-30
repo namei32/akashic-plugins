@@ -3,7 +3,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExterna
 import { createRoot } from "react-dom/client";
 import type { WebHostContextV1, WebUiDisposer } from "@akashic/web-ui-v1";
 import "./style.css";
-import { HerdrApi, machineImagePath } from "./api";
+import { HerdrApi, machineImagePath, workspaceRoot } from "./api";
 import { bindSpaceFactories, SpaceFactories, useSpaceFactories } from "./factories";
 import type { ConversationSurfaceState, SurfaceSuggestProvider } from "@akashic/conversation-ui-v1";
 import type { SpaceHeaderActionItem } from "@akashic/space-ui-v1";
@@ -214,7 +214,7 @@ function HerdrSpaceApp({
   const { ChatSpaceShell, SpaceHeaderActions } = useSpaceFactories();
   const [fleet, setFleet] = useState<FleetSnapshot | null>(null);
   const [active, setActive] = useState<ActivePaneRef | null>(null);
-  const [transcript, setTranscript] = useState<{ key: string; items: ChatItem[] } | null>(null);
+  const [transcript, setTranscript] = useState<{ key: string; items: ChatItem[]; path: string | null } | null>(null);
   const [hasOlder, setHasOlder] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [approval, setApproval] = useState<BlockedApproval | null>(null);
@@ -532,7 +532,7 @@ function HerdrSpaceApp({
             pendingModel: res.pending_model !== undefined ? res.pending_model : paneCacheRef.current.get(key)?.pendingModel ?? null,
             pendingPermission: res.pending_permission !== undefined ? res.pending_permission : paneCacheRef.current.get(key)?.pendingPermission ?? null,
           });
-          return { key, items: next };
+          return { key, items: next, path: transcriptPathRef.current };
         });
       } else {
         const prevEntry = paneCacheRef.current.get(key);
@@ -570,7 +570,7 @@ function HerdrSpaceApp({
           startOffsetRef.current = cached.startOffset;
           endOffsetRef.current = cached.endOffset;
           transcriptPathRef.current = cached.transcriptPath;
-          setTranscript({ key, items: cached.items });
+          setTranscript({ key, items: cached.items, path: cached.transcriptPath });
           setHasOlder(cached.hasOlder);
           setPaneStatus(cached.status);
           setApproval(cached.approval);
@@ -1090,6 +1090,27 @@ function HerdrSpaceApp({
       ? selection.model
       : "";
 
+  const [forking, setForking] = useState(false);
+  const sourcePath = transcript?.key === selectedKey ? transcript.path : null;
+  const forkInNewPane = useCallback(async () => {
+    if (forking) return;
+    if (!active || !sourcePath) throw new Error("请等当前 Codex 对话加载后再分叉。");
+    if (approval || paneStatus === "working" || paneStatus === "blocked") {
+      throw new Error("请等 Codex 空闲并处理完终端提示再分叉。");
+    }
+    setForking(true);
+    setActionErr("");
+    try {
+      const res = await api.forkCodex(active.machineId, active.paneId, sourcePath);
+      await loadFleet(true);
+      if (activeKeyRef.current === selectedKey && transcriptPathRef.current === sourcePath) {
+        setActive({ machineId: res.machine_id, workspaceId: res.workspace_id, paneId: res.pane_id });
+      }
+    } finally {
+      setForking(false);
+    }
+  }, [active, api, approval, forking, loadFleet, paneStatus, selectedKey, sourcePath]);
+
   const handleSend: ConversationSurfaceState["send"] = async (text, files) => {
     setSending((count) => count + 1);
     setActionErr("");
@@ -1100,8 +1121,24 @@ function HerdrSpaceApp({
       knownIds: new Set(items.filter((row) => row.kind === "user").map((row) => row.id)),
       item: { id: localId, kind: "user", text: body, time: new Date().toISOString() },
     };
-    setPendingInputs((queue) => [...queue, pending]);
+    // 界面和 TUI 操作都不应生成一条永远不会被真实 user 消息接替的气泡。
+    const command = modelRunner === "codex" && ["/fork-new", "/fork", "/resume", "/agents"].includes(body);
+    if (!command) setPendingInputs((queue) => [...queue, pending]);
     try {
+      if (command) {
+        if (files.length) throw new Error("请单独发送会话命令，不要附带图片。");
+        if (body === "/fork-new") {
+          await forkInNewPane();
+          return undefined;
+        }
+        if (!active) throw new Error("请先打开已有的 Codex 会话。");
+        if (approval || paneStatus === "working" || paneStatus === "blocked") {
+          throw new Error("请等 Codex 空闲并处理完终端提示再发送此命令。");
+        }
+        await api.sendPrompt(active.machineId, active.paneId, body);
+        if (activeKeyRef.current === selectedKey && body !== "/fork") openWorkbenchTab("terminal");
+        return undefined;
+      }
       const machineId = active?.machineId ?? selection.machineId;
       if (!active && selection.model && !chosenModel) {
         throw new Error("目标机器的可用模型已变化，请重新选择模型。");
@@ -1268,11 +1305,50 @@ function HerdrSpaceApp({
   const machineIdForAttachment = machine?.id ?? "";
   const activePaneKeyForAttachment = active ? `${active.machineId}/${active.paneId}` : "";
   const imageMachine = active?.machineId;
-  const markdownImages = useMemo<ConversationSurfaceState["markdownImages"]>(() => imageMachine ? {
-    resolve: machineImagePath,
-    load: (path) => api.loadImageUrl(imageMachine, path),
-    open: openLightbox,
-  } : undefined, [api, imageMachine, openLightbox]);
+  const imageSession = activeMeta && transcript?.key === selectedKey ? `${activePaneKeyForAttachment}/${transcript.path ?? ""}` : "";
+  const imageCwd = (activeMeta?.session.cwd ?? "").replace(/\/+$/u, "");
+  const imageProject = (activeMeta?.project.cwd ?? "").replace(/\/+$/u, "");
+  // 同一份转写内复用缩略图和放大预览；切窗格、分叉或恢复会话时取消旧请求并释放图片。
+  const markdownImages = useMemo(() => {
+    if (!imageMachine || !imageSession) return undefined;
+    const urls = new Set<string>();
+    const previews = new Map<string, Promise<string>>();
+    const controller = new AbortController();
+    const { signal } = controller;
+    return {
+      resolve: (source: string) => machineImagePath(source, imageCwd, imageProject),
+      load(path: string) {
+        const root = workspaceRoot(path, imageCwd, imageProject);
+        if (!root) return api.loadImageUrl(imageMachine, path);
+        const existing = previews.get(path);
+        if (existing) return existing;
+        const task = api.fetchWorkspaceImageBlob(imageMachine, root, path.slice(root.length + 1), signal)
+          .then((blob) => {
+            signal.throwIfAborted();
+            const url = URL.createObjectURL(blob);
+            urls.add(url);
+            return url;
+          })
+          .catch((error) => {
+            previews.delete(path);
+            throw error;
+          });
+        previews.set(path, task);
+        return task;
+      },
+      open: openLightbox,
+      dispose() {
+        controller.abort();
+        for (const url of urls) URL.revokeObjectURL(url);
+        previews.clear();
+        urls.clear();
+      },
+    };
+  }, [api, imageMachine, imageSession, imageCwd, imageProject, openLightbox]);
+  useEffect(() => () => {
+    markdownImages?.dispose();
+    closeLightbox();
+  }, [markdownImages, closeLightbox]);
   const renderAttachment = useCallback<NonNullable<ConversationSurfaceState["renderAttachment"]>>(
     ({ artifact_id, filename }) => {
       if (artifact_id.startsWith("herdr-visual:")) {
@@ -1317,6 +1393,21 @@ function HerdrSpaceApp({
     (compact: boolean, railCollapsed: boolean): ReactNode => {
       const items: SpaceHeaderActionItem[] = active
         ? [
+            ...(modelRunner === "codex" ? [{
+              id: "fork-new",
+              label: forking ? "正在分叉…" : "分叉到新窗格",
+              hint: forking ? "正在分叉…" : "分叉到新窗格 · 保留原会话，共享文件，默认只读",
+              active: forking,
+              icon: (
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+                  <circle cx="6" cy="5" r="2.5" /><circle cx="18" cy="5" r="2.5" /><circle cx="6" cy="19" r="2.5" />
+                  <path d="M6 7.5v9M18 7.5C18 15 6 10 6 16.5" />
+                </svg>
+              ),
+              onSelect: () => void forkInNewPane().catch((e) => {
+                if (activeKeyRef.current === selectedKey) setActionErr(e instanceof Error ? e.message : String(e));
+              }),
+            }] : []),
             {
               id: "find",
               label: "在对话中查找",
@@ -1404,6 +1495,10 @@ function HerdrSpaceApp({
       activeMeta?.project,
       designAttention,
       findOpen,
+      forkInNewPane,
+      forking,
+      modelRunner,
+      selectedKey,
       handleStartNew,
       hideDesktopWorkbenchToggle,
       openWorkbenchTab,

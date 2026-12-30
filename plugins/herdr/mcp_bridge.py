@@ -318,6 +318,12 @@ def _handle_rpc(req: dict) -> dict | None:
                 "protocolVersion": proto,
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": "akashic-herdr", "version": "1.0.0"},
+                "instructions": (
+                    "在 Herdr 中交付实验图、截图等静态图片时，确认文件存在后直接在回复正文中写 "
+                    "![图片说明](figures/result.png)，用实际的工作目录相对路径或工作区内绝对路径，"
+                    "空格写成 %20。不同版本请用不同文件名，优先使用 PNG、JPEG 或 WebP，每张不超过 12 MiB。"
+                    "不要只给路径、放进代码块或为了预览复制到公共目录。"
+                ),
             }
         )
     if method == "ping":

@@ -131,6 +131,18 @@ async def register_operations(ctx: Context, service: HerdrService) -> None:
             ),
         ),
         OperationSpec(
+            operation_id="herdr.session.fork", path=("herdr", "session", "fork"),
+            summary="将已核对的 Codex 会话分叉到只读新窗格，保留源窗格，文件仍共享",
+            options=(m_opt, p_opt, OptionSpec("expected_path", "同窗格 herdr chat 返回的 transcript_path", required=True)),
+            mirrors=("http:herdr:POST /api/dashboard/herdr/fork",),
+            handler=_wrap(
+                lambda d: f"已创建分叉窗格 {d.get('pane_id')}",
+                lambda r: service.fork_codex(
+                    _opt_str(r, "machine_id", "local"), _opt_str(r, "pane_id"), _opt_str(r, "expected_path"),
+                ),
+            ),
+        ),
+        OperationSpec(
             operation_id="herdr.session.close", path=("herdr", "session", "close"), summary="关闭指定 Agent 会话窗格",
             options=(m_opt, p_opt),
             mirrors=("http:herdr:DELETE /api/dashboard/herdr/sessions",),

@@ -272,6 +272,16 @@ def register(app: FastAPI, context: DashboardContext) -> None:
         except Exception as exc:
             raise _http_error(exc) from exc
 
+    @app.post("/api/dashboard/herdr/fork")
+    async def fork_codex(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            return await svc().fork_codex(
+                str(payload.get("machine_id") or "local"), str(payload.get("pane_id") or ""),
+                str(payload.get("expected_path") or ""),
+            )
+        except Exception as exc:
+            raise _http_error(exc) from exc
+
     @app.post("/api/dashboard/herdr/sessions")
     async def create_session(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         try:
