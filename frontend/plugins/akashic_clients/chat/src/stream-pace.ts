@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { webTurnTrace } from "./web-turn-trace";
+import { useLayoutEffect, useRef, useState } from "react";
 import { useReducedMotion } from "motion/react";
 
 // 到达节奏不稳（中转站成批转发、服务端事件循环停顿）时，按观测到的到达间隔把积压均匀放出：
@@ -36,7 +37,12 @@ export class StreamPacer {
 
   // 记录新的权威全文；返回此刻应显示的长度。
   update(text: string, now: number): number {
-    if (!text.startsWith(this.target.slice(0, this.shown))) this.reset();
+    // 已显示的前缀被改写时直接换稿，不能先退回空白帧再从头放字。
+    if (!text.startsWith(this.target.slice(0, this.shown))) {
+      this.target = text;
+      this.gapMs = this.rate = 0;
+      return this.flush();
+    }
     if (text.length > this.target.length) {
       // 1. 首次到达没有间隔样本，先按短间隔估计；间隔变长立即跟上（下一批多半同样慢），变短按指数平均回落。
       const gap = this.lastArrival ? Math.min(PACE.maxLatencyMs, now - this.lastArrival) : PACE.firstGapMs;
@@ -75,21 +81,15 @@ export class StreamPacer {
     return { shown: this.shown, settled: this.shown >= this.target.length };
   }
 
+  get backlog(): number {
+    return this.target.length - this.shown;
+  }
+
   flush(): number {
+    this.lastTick = this.lastArrival = 0;
     this.shown = this.target.length;
     this.budget = 0;
     return this.shown;
-  }
-
-  // 文本被替换（换了一次尝试）：清空后按新文本从头放。
-  private reset(): void {
-    this.target = "";
-    this.shown = 0;
-    this.budget = 0;
-    this.gapMs = 0;
-    this.rate = 0;
-    this.lastArrival = 0;
-    this.lastTick = 0;
   }
 }
 
@@ -100,26 +100,48 @@ function surrogateSafe(text: string, end: number): number {
 }
 
 /** 流式时返回按节奏放出的前缀；结束时一次把剩余全部刷出。 */
-export function usePacedText(text: string, active: boolean): string {
+export function usePacedText(text: string, active: boolean, turnId?: string): string {
   const reducedMotion = useReducedMotion();
   const pacing = active && !reducedMotion;
   const [pacer] = useState(() => new StreamPacer(text));
   const [shown, setShown] = useState(text.length);
-  // 必要 effect：放字跟随显示帧（requestAnimationFrame），只在新文本到达后挂一个帧循环。
-  useEffect(() => {
+  const frame = useRef<number | null>(null);
+  // 隐藏时 rAF 可无限期挂起。回来直接显示最新快照，后台间隔不参与下一批的字速估计。
+  useLayoutEffect(() => {
+    const stop = () => {
+      if (frame.current !== null) cancelAnimationFrame(frame.current);
+      frame.current = null;
+      if (turnId) webTurnTrace.pace(turnId, 0, false);
+    };
+    const visibility = () => {
+      stop();
+      const length = pacer.flush();
+      if (!document.hidden) setShown(length);
+    };
+    if (pacing) document.addEventListener("visibilitychange", visibility);
+    return () => {
+      document.removeEventListener("visibilitychange", visibility);
+      stop();
+    };
+  }, [pacer, pacing, turnId]);
+
+  // 到达只更新目标，不能在每个增量提交时取消仍在排队的显示帧。
+  useLayoutEffect(() => {
     pacer.update(text, performance.now());
-    if (!pacing) {
+    if (!pacing || document.hidden) {
       pacer.flush();
       return;
     }
-    let frame = 0;
+    if (turnId) webTurnTrace.pace(turnId, pacer.backlog, false);
+    if (frame.current !== null) return;
     const step = (now: number) => {
+      const before = pacer.backlog;
       const next = pacer.tick(now);
+      if (turnId) webTurnTrace.pace(turnId, pacer.backlog, pacer.backlog < before);
       setShown(next.shown);
-      frame = next.settled ? 0 : requestAnimationFrame(step);
+      frame.current = next.settled ? null : requestAnimationFrame(step);
     };
-    frame = requestAnimationFrame(step);
-    return () => cancelAnimationFrame(frame);
-  }, [pacer, text, pacing]);
+    frame.current = requestAnimationFrame(step);
+  }, [pacer, text, pacing, turnId]);
   return pacing ? text.slice(0, Math.min(shown, text.length)) : text;
 }

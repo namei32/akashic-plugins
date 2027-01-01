@@ -2,6 +2,18 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import type { ConversationTabView } from "@akashic/conversation-tools-v2";
 import type { WebHostContextV1 } from "@akashic/web-ui-v1";
 import { renderMarkdownProse } from "@akashic/plugin-kit/markdown-prose";
+import {
+  ackFailures,
+  classifyRunFailure,
+  classifySubagentFailure,
+  collectFailures,
+  readAckedKeys,
+  runFailureKey,
+  subagentFailureKey,
+  subscribeFailureAck,
+  unackFailure,
+  type FailureStateKind,
+} from "./failure-state";
 import "./workbench.css";
 
 export interface TreeSubagent {
@@ -18,6 +30,8 @@ export interface TreeSubagent {
   status: string;
   active: boolean;
   error?: string;
+  fail_seq?: number;
+  finished_at?: string;
 }
 
 export interface TreeExternalRun {
@@ -89,11 +103,17 @@ const CONTROL_LABELS: Record<string, string> = {
 const API_BASE = "/api/dashboard/subagent";
 const VISIBLE_TOOL_TAIL = 3;
 
-function statusTone(status: string, active?: boolean): "live" | "completed" | "cancelled" | "error" {
+function statusTone(status: string, active?: boolean, failState?: FailureStateKind | null): "live" | "completed" | "cancelled" | "error" {
   if (active || status === "running" || status === "accepted") return "live";
-  if (status === "failed") return "error";
+  if (status === "failed") return failState === "active" || failState === undefined ? "error" : "cancelled";
   if (status === "cancelled" || status === "interrupted") return "cancelled";
   return "completed";
+}
+
+function statusDisplayLabel(status: string, failState?: FailureStateKind | null): string {
+  if (failState === "superseded") return "已重跑";
+  if (failState === "acked") return "已阅";
+  return STATUS_LABELS[status] ?? status;
 }
 
 function summarizeToolCall(part: ChildMessagePart): { tool: string; summary: string; rawJson: string } {
@@ -382,6 +402,48 @@ function ToolCallRail({ entries, live }: { entries: ToolEntry[]; live: boolean }
   );
 }
 
+// 切换会话、收起工作台或隐藏页面时撤销旧读取。发送和停止后可主动替换在途快照。
+function useVisiblePoll(read: (signal: AbortSignal) => Promise<void>, interval: number | null, initialDelay = 0) {
+  const refresh = useRef<() => Promise<void>>(undefined);
+  useEffect(() => {
+    if (interval === null) return;
+    let timer = 0;
+    let request: AbortController | undefined;
+    function stop() {
+      window.clearTimeout(timer);
+      request?.abort();
+      request = undefined;
+    }
+    async function run() {
+      stop();
+      if (document.hidden) return;
+      const current = new AbortController();
+      request = current;
+      timer = window.setTimeout(() => current.abort(), 15_000);
+      try {
+        await read(current.signal);
+      } finally {
+        // 超时的读取仍要续排；切会话、隐藏或卸载已经替换了 request。
+        if (request === current) {
+          request = undefined;
+          window.clearTimeout(timer);
+          if (interval && !document.hidden) timer = window.setTimeout(run, interval);
+        }
+      }
+    }
+    refresh.current = run;
+    document.addEventListener("visibilitychange", run);
+    if (!initialDelay) void run();
+    else if (!document.hidden) timer = window.setTimeout(run, initialDelay);
+    return () => {
+      refresh.current = undefined;
+      document.removeEventListener("visibilitychange", run);
+      stop();
+    };
+  }, [read, interval, initialDelay]);
+  return useCallback(() => refresh.current?.(), []);
+}
+
 export function SubagentWorkbench({ ctx, view }: { ctx: WebHostContextV1; view: ConversationTabView }) {
   const [sessionId, setSessionId] = useState<string | null>(view.session);
   const [active, setActive] = useState<boolean>(view.active);
@@ -400,21 +462,24 @@ export function SubagentWorkbench({ ctx, view }: { ctx: WebHostContextV1; view: 
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [promptExpanded, setPromptExpanded] = useState(false);
   const [activitiesExpanded, setActivitiesExpanded] = useState(false);
+  const [ackedKeys, setAckedKeys] = useState<Set<string>>(() => readAckedKeys(view.session));
+
+  useEffect(() => {
+    setAckedKeys(readAckedKeys(sessionId));
+    return subscribeFailureAck(sessionId, () => setAckedKeys(readAckedKeys(sessionId)));
+  }, [sessionId]);
 
   const selectedRef = useRef<Selection | null>(null);
   const lastSeqRef = useRef(-1);
   const streamRef = useRef<HTMLDivElement | null>(null);
   const switcherRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
-  const treeReqSeq = useRef(0);
-  const msgReqSeq = useRef(0);
   const selectionGenRef = useRef(0);
   const oldestExhaustedRef = useRef(false);
   const stickBottomRef = useRef(true);
   const prevTailKeyRef = useRef("");
 
   const selectChild = useCallback((next: Selection | null) => {
-    msgReqSeq.current += 1;
     selectionGenRef.current += 1;
     oldestExhaustedRef.current = false;
     stickBottomRef.current = true;
@@ -434,7 +499,7 @@ export function SubagentWorkbench({ ctx, view }: { ctx: WebHostContextV1; view: 
 
   useEffect(() => {
     const offSession = view.onSessionChange((next) => {
-      treeReqSeq.current += 1;
+      view.setIndicator(null);
       setSessionId(next);
       setSubagents([]);
       setRuns([]);
@@ -475,20 +540,15 @@ export function SubagentWorkbench({ ctx, view }: { ctx: WebHostContextV1; view: 
     };
   }, [switcherOpen]);
 
-  const refreshTree = useCallback(async () => {
-    const seq = ++treeReqSeq.current;
-    if (!sessionId) {
-      setSubagents([]);
-      setRuns([]);
-      view.setIndicator(null);
-      return;
-    }
+  const readTree = useCallback(async (signal: AbortSignal) => {
+    if (!sessionId) return;
     try {
       const data = await apiJson<{ subagents?: TreeSubagent[]; runs?: TreeExternalRun[] }>(
         ctx,
         `${API_BASE}/tree?session=${encodeURIComponent(sessionId)}`,
+        { signal },
       );
-      if (seq !== treeReqSeq.current) return;
+      if (signal.aborted || view.session !== sessionId) return;
       const nextSub = Array.isArray(data.subagents) ? data.subagents : [];
       const nextRuns = Array.isArray(data.runs) ? data.runs : [];
       setSubagents(nextSub);
@@ -502,14 +562,13 @@ export function SubagentWorkbench({ ctx, view }: { ctx: WebHostContextV1; view: 
         else if (nextRuns.length > 0) selectChild({ kind: "external", id: nextRuns[0].id });
       }
     } catch (err) {
-      if (seq !== treeReqSeq.current) return;
+      if (signal.aborted || view.session !== sessionId) return;
       setLoadError(err instanceof Error ? err.message : "读取子任务列表失败");
     }
   }, [ctx, selectChild, sessionId, view]);
 
-  const refreshMessages = useCallback(async () => {
+  const readMessages = useCallback(async (signal: AbortSignal) => {
     if (!sessionId || !selected || selected.kind !== "subagent") return;
-    const seq = ++msgReqSeq.current;
     const afterSeq = lastSeqRef.current;
     const query = afterSeq >= 0 ? `after_seq=${afterSeq}&limit=200` : "limit=100";
     try {
@@ -523,8 +582,9 @@ export function SubagentWorkbench({ ctx, view }: { ctx: WebHostContextV1; view: 
       }>(
         ctx,
         `${API_BASE}/messages?session=${encodeURIComponent(sessionId)}&job_id=${encodeURIComponent(selected.id)}&${query}`,
+        { signal },
       );
-      if (seq !== msgReqSeq.current) return;
+      if (signal.aborted || selectedRef.current !== selected) return;
       const latest = Array.isArray(data.messages) ? data.messages : [];
       if (latest.length) lastSeqRef.current = Math.max(lastSeqRef.current, latest[latest.length - 1].seq);
       if (afterSeq < 0) {
@@ -536,7 +596,7 @@ export function SubagentWorkbench({ ctx, view }: { ctx: WebHostContextV1; view: 
       setLoadError("");
       setChildMeta({ status: data.status, active: data.active, cwd: data.cwd, model_id: data.model_id });
     } catch (err) {
-      if (seq !== msgReqSeq.current) return;
+      if (signal.aborted || selectedRef.current !== selected) return;
       setLoadError(err instanceof Error ? err.message : "读取子任务消息失败");
     }
   }, [ctx, sessionId, selected]);
@@ -563,28 +623,12 @@ export function SubagentWorkbench({ ctx, view }: { ctx: WebHostContextV1; view: 
     }
   };
 
-  useEffect(() => {
-    void refreshTree();
-    const timer = window.setInterval(() => {
-      if (active || document.visibilityState === "visible") {
-        void refreshTree();
-      }
-    }, active ? 1500 : 4000);
-    return () => window.clearInterval(timer);
-  }, [active, refreshTree]);
-
+  // 后台标签只维护运行徽标，切会话时让首屏先加载。
+  const refreshTree = useVisiblePoll(readTree, !sessionId ? null : active ? 1500 : 60_000, active ? 0 : 1500);
   const currentSub = selected?.kind === "subagent" ? subagents.find((s) => s.job_id === selected.id) : undefined;
   const childLive = Boolean(currentSub?.active || childMeta?.active);
-
-  useEffect(() => {
-    if (!active || !selected || selected.kind !== "subagent") return;
-    void refreshMessages();
-    if (!childLive) return;
-    const timer = window.setInterval(() => {
-      void refreshMessages();
-    }, 1200);
-    return () => window.clearInterval(timer);
-  }, [active, childLive, selected, refreshMessages]);
+  const refreshMessages = useVisiblePoll(readMessages,
+    active && selected?.kind === "subagent" ? (childLive ? 1200 : 0) : null);
 
   const currentRun = selected?.kind === "external" ? runs.find((r) => r.id === selected.id) : undefined;
   const runActivities = useMemo(
@@ -680,17 +724,36 @@ export function SubagentWorkbench({ ctx, view }: { ctx: WebHostContextV1; view: 
   }
 
   const totalTasks = subagents.length + runs.length;
-  const activeIndex = currentSub
-    ? subagents.findIndex((item) => item.job_id === currentSub.job_id)
-    : currentRun
-      ? subagents.length + runs.findIndex((run) => run.id === currentRun.id)
-      : -1;
   const activeLabel = currentSub?.label ?? currentRun?.label ?? "选择子任务";
   const activeStatus = currentSub
     ? (childMeta?.status ?? currentSub.status)
     : currentRun?.status ?? "";
-  const activeTone = statusTone(activeStatus, currentSub?.active);
-  const statusLabel = STATUS_LABELS[activeStatus] ?? activeStatus;
+  const activeFailState = currentSub
+    ? classifySubagentFailure({ ...currentSub, status: activeStatus }, subagents, ackedKeys)
+    : currentRun
+      ? classifyRunFailure(currentRun, ackedKeys)
+      : null;
+  const activeFailKey = currentSub
+    ? subagentFailureKey({ ...currentSub, status: activeStatus })
+    : currentRun
+      ? runFailureKey(currentRun)
+      : "";
+  const activeTone = statusTone(activeStatus, currentSub?.active, activeFailState);
+  const statusLabel = statusDisplayLabel(activeStatus, activeFailState);
+  const activeFailures = collectFailures(subagents, runs, ackedKeys).filter((f) => f.state === "active");
+  const sortedSubagents = [
+    ...subagents.filter((item) => classifySubagentFailure(item, subagents, ackedKeys) === "active"),
+    ...subagents.filter((item) => classifySubagentFailure(item, subagents, ackedKeys) !== "active"),
+  ];
+  const sortedRuns = [
+    ...runs.filter((run) => classifyRunFailure(run, ackedKeys) === "active"),
+    ...runs.filter((run) => classifyRunFailure(run, ackedKeys) !== "active"),
+  ];
+  const activeIndex = currentSub
+    ? sortedSubagents.findIndex((item) => item.job_id === currentSub.job_id)
+    : currentRun
+      ? sortedSubagents.length + sortedRuns.findIndex((run) => run.id === currentRun.id)
+      : -1;
   const activeModel = childMeta?.model_id || currentSub?.model_id || "";
   const activeCwd = childMeta?.cwd || currentSub?.cwd || "";
 
@@ -724,16 +787,30 @@ export function SubagentWorkbench({ ctx, view }: { ctx: WebHostContextV1; view: 
 
           {switcherOpen && totalTasks > 1 ? (
             <div className="subagent-wb__popover" role="group" aria-label="子任务列表">
+              {activeFailures.length > 0 ? (
+                <div className="subagent-wb__popover-head">
+                  <span>{activeFailures.length} 个待处理失败</span>
+                  <button
+                    type="button"
+                    className="subagent-wb__ack-btn"
+                    onClick={() => ackFailures(sessionId, activeFailures.map((f) => f.key))}
+                  >
+                    全部标为已阅
+                  </button>
+                </div>
+              ) : null}
               {/* 弹出的是一组切换按钮，不是带方向键与面板的标签页：当前项用 aria-current 标明。 */}
-              {subagents.map((item) => {
+              {sortedSubagents.map((item) => {
                 const activeTab = selected?.kind === "subagent" && selected.id === item.job_id;
-                const tone = statusTone(item.status, item.active);
+                const failState = classifySubagentFailure(item, subagents, ackedKeys);
+                const tone = statusTone(item.status, item.active, failState);
+                const muted = failState === "superseded" || failState === "acked";
                 return (
                   <button
                     key={`sub:${item.job_id}`}
                     type="button"
                     aria-current={activeTab ? "true" : undefined}
-                    className={`subagent-wb__pill${activeTab ? " is-selected" : ""}`}
+                    className={`subagent-wb__pill${activeTab ? " is-selected" : ""}${muted ? " is-muted" : ""}`}
                     onClick={() => selectChild({ kind: "subagent", id: item.job_id })}
                   >
                     <span className={`subagent-wb__dot is-${tone}`} aria-hidden="true" />
@@ -742,27 +819,33 @@ export function SubagentWorkbench({ ctx, view }: { ctx: WebHostContextV1; view: 
                       {item.depth > 1 ? <span className="subagent-wb__chip">L{item.depth}</span> : null}
                       {item.fork ? <span className="subagent-wb__chip">fork</span> : null}
                       {item.isolation === "worktree" ? <span className="subagent-wb__chip">worktree</span> : null}
-                      <span className="subagent-wb__chip">{STATUS_LABELS[item.status] ?? item.status}</span>
+                      <span className={`subagent-wb__chip${failState === "active" ? " is-error" : ""}`}>
+                        {statusDisplayLabel(item.status, failState)}
+                      </span>
                     </span>
                   </button>
                 );
               })}
-              {runs.map((run) => {
+              {sortedRuns.map((run) => {
                 const activeTab = selected?.kind === "external" && selected.id === run.id;
-                const tone = statusTone(run.status, false);
+                const failState = classifyRunFailure(run, ackedKeys);
+                const tone = statusTone(run.status, false, failState);
+                const muted = failState === "acked";
                 return (
                   <button
                     key={`ext:${run.id}`}
                     type="button"
                     aria-current={activeTab ? "true" : undefined}
-                    className={`subagent-wb__pill${activeTab ? " is-selected" : ""}`}
+                    className={`subagent-wb__pill${activeTab ? " is-selected" : ""}${muted ? " is-muted" : ""}`}
                     onClick={() => selectChild({ kind: "external", id: run.id })}
                   >
                     <span className={`subagent-wb__dot is-${tone}`} aria-hidden="true" />
                     <span className="subagent-wb__pill-label">{run.label}</span>
                     <span className="subagent-wb__pill-tags">
                       <span className="subagent-wb__chip">{run.runner} · 只读</span>
-                      <span className="subagent-wb__chip">{STATUS_LABELS[run.status] ?? run.status}</span>
+                      <span className={`subagent-wb__chip${failState === "active" ? " is-error" : ""}`}>
+                        {statusDisplayLabel(run.status, failState)}
+                      </span>
                     </span>
                   </button>
                 );
@@ -782,6 +865,15 @@ export function SubagentWorkbench({ ctx, view }: { ctx: WebHostContextV1; view: 
             <span className="subagent-wb__status-meta">
               {statusLabel} · {currentRun.runner} · 只读
             </span>
+          ) : null}
+          {activeFailState === "active" ? (
+            <button type="button" className="subagent-wb__ack-btn" onClick={() => ackFailures(sessionId, [activeFailKey])}>
+              知道了
+            </button>
+          ) : activeFailState === "acked" ? (
+            <button type="button" className="subagent-wb__ack-btn" onClick={() => unackFailure(sessionId, activeFailKey)}>
+              恢复提醒
+            </button>
           ) : null}
           {isRunning ? (
             <button type="button" className="subagent-wb__stop" disabled={stopping} onClick={() => void handleStop()}>

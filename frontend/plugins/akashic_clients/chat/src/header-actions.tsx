@@ -1,8 +1,9 @@
+import { createPortal } from "react-dom";
 import { MoreHorizontal } from "lucide-react";
 import { useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { hostLink } from "./chat-host";
-import { chatLayout, subscribeChatLayout } from "./chat-layout";
+import { chatLayout, chatPortalRoot, subscribeChatLayout } from "./chat-layout";
 import { activateShellRailAction, useShellRailActions } from "./shell-rail-actions";
 
 // Codex 16×16 原生像素网格放大镜，保持软角与轻细线重。
@@ -78,7 +79,7 @@ export function HeaderActions({ onFind, newChat }: { onFind?: () => void; newCha
     icon: <HostIcon svg={item.iconSvg} />, run: () => activateShellRailAction(item.id) }));
   if (!compact) {
     return <>{actions.map((action) => <button key={action.id} type="button" className="conversation-heading__action"
-      data-header-action={action.id} data-attention={action.attention || undefined}
+      data-perf={action.id === "workbench" ? "chat.workbench.toggle" : undefined} data-header-action={action.id} data-attention={action.attention || undefined}
       aria-pressed={action.active !== undefined ? action.active : undefined} aria-label={action.hint}
       data-tip={action.hint} aria-keyshortcuts={action.keys} onClick={action.run}>{action.icon}</button>)}
       <MoreMenu groups={[more]} />{newChat}</>;
@@ -89,17 +90,25 @@ export function HeaderActions({ onFind, newChat }: { onFind?: () => void; newCha
 // 「⋯」菜单：分组之间画分隔线；菜单项要拿焦点的动作在菜单关闭、焦点约束解除之后才执行。
 function MoreMenu({ groups }: { groups: readonly (readonly HeadingAction[])[] }) {
   const [open, setOpen] = useState(false);
+  const dismiss = useRef(false);
   const pending = useRef<(() => void) | null>(null);
   const filled = groups.filter((group) => group.length);
   if (!filled.length) return null;
-  return <DropdownMenu open={open} onOpenChange={setOpen}>
+  return <DropdownMenu modal={false} open={open} onOpenChange={next => { dismiss.current = false; setOpen(next); }}>
     <DropdownMenuTrigger asChild>
       <button type="button" className="conversation-heading__action conversation-heading__more" aria-label="更多操作" data-tip="更多操作"
         data-attention={filled.some((group) => group.some((action) => action.attention)) || undefined}>
         <MoreHorizontal size={20} strokeWidth={1.75} aria-hidden="true" />
       </button>
     </DropdownMenuTrigger>
-    <DropdownMenuContent align="end" className="conversation-heading__menu" onCloseAutoFocus={(event) => {
+    {open && createPortal(<div className="conversation-heading__dismiss" aria-hidden="true"
+      onPointerDown={event => { event.preventDefault(); dismiss.current = true; }}
+      onPointerCancel={() => { dismiss.current = false; }}
+      onClick={() => { if (dismiss.current) setOpen(false); }} />, chatPortalRoot())}
+    <DropdownMenuContent align="end" className="conversation-heading__menu" onPointerDownOutside={event => {
+      // 触屏还会合成一次 click，接住它后再撤掉遮层。
+      if (event.target instanceof Element && event.target.matches(".conversation-heading__dismiss")) event.preventDefault();
+    }} onCloseAutoFocus={(event) => {
       const run = pending.current;
       pending.current = null;
       if (!run) return;
@@ -108,7 +117,7 @@ function MoreMenu({ groups }: { groups: readonly (readonly HeadingAction[])[] })
     }}>
       {filled.map((group, index) => [
         index ? <DropdownMenuSeparator key={`separator:${index}`} /> : null,
-        ...group.map((action) => <DropdownMenuItem key={action.id} data-header-action={action.id}
+        ...group.map((action) => <DropdownMenuItem key={action.id} data-perf={action.id === "workbench" ? "chat.workbench.toggle" : undefined} data-header-action={action.id}
           data-attention={action.attention || undefined} onSelect={() => { pending.current = action.run; }}>
           {action.icon}<span>{action.label}</span>
         </DropdownMenuItem>),

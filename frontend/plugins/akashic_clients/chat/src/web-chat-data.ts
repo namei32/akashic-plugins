@@ -100,19 +100,24 @@ export async function fetchChatJson<T>(
   // 预热响应的正文读取不受 signal 约束：读完再核一次，中止后的结果不交给调用方。
   signal?.throwIfAborted();
   measure?.(text.length);
+  return parseChatJson<T>(text, response);
+}
+
+function parseChatJson<T>(text: string, response: Pick<Response, "ok" | "status">,
+  failure = `请求失败（${response.status}）`): T {
   let payload: unknown = null;
   if (text) {
     try {
       payload = JSON.parse(text);
     } catch {
-      if (!response.ok) throw new ChatRequestError(response.status, `请求失败（${response.status}）`);
+      if (!response.ok) throw new ChatRequestError(response.status, failure);
       throw new Error("服务器返回了无效 JSON");
     }
   }
   if (!response.ok) {
     const body = recordValue(payload);
     const detail = typeof body?.detail === "string" ? body.detail : typeof body?.message === "string" ? body.message : "";
-    throw new ChatRequestError(response.status, detail || `请求失败（${response.status}）`);
+    throw new ChatRequestError(response.status, detail || failure);
   }
   if (payload === null) throw new Error("服务器返回空响应");
   return payload as T;
@@ -134,44 +139,6 @@ export function writeSessionsSnapshot(rows: readonly SessionRow[]): void {
     ? { ...row, first_message_content: row.first_message_content.slice(0, 160) } : row);
   try { localStorage.setItem(SESSIONS_SNAPSHOT_KEY, JSON.stringify(trimmed)); }
   catch { /* 存储不可用时下次照常等网络 */ }
-}
-
-// 当前会话最近读到的尾页原文记在本机，只留一份：重新打开页面先显示它，同时照常读最新尾页。
-const TAIL_SNAPSHOT_KEY = "akashic.chat.session-tail.v1";
-const TAIL_SNAPSHOT_MAX_CHARS = 512 * 1024;
-
-export function readTailSnapshot(): { sessionId: string; payload: unknown } | null {
-  try {
-    const value: unknown = JSON.parse(localStorage.getItem(TAIL_SNAPSHOT_KEY) ?? "null");
-    const record = recordValue(value);
-    return record && typeof record.sessionId === "string" ? { sessionId: record.sessionId, payload: record.payload } : null;
-  } catch { return null; }
-}
-
-export function writeTailSnapshot(sessionId: string, payload: unknown): void {
-  try {
-    const text = JSON.stringify({ sessionId, payload });
-    if (text.length <= TAIL_SNAPSHOT_MAX_CHARS) localStorage.setItem(TAIL_SNAPSHOT_KEY, text);
-    else localStorage.removeItem(TAIL_SNAPSHOT_KEY);
-  } catch { /* 存储不可用时下次照常等网络 */ }
-}
-
-// 实时追加只在用户提问处裁掉旧轮次，避免重开时退回半截工具记录。过大的快照仍由写入上限淘汰。
-export function appendTailSnapshot(sessionId: string, rows: readonly unknown[], throughSeq: number): void {
-  const snapshot = readTailSnapshot();
-  const body = recordValue(snapshot?.payload);
-  if (!snapshot || snapshot.sessionId !== sessionId || !body || !Array.isArray(body.items)) return;
-  const seq = (row: unknown) => Number(recordValue(row)?.seq);
-  const merged = [...body.items, ...rows.filter((row) => seq(row) > Number(body.through_seq))];
-  let start = Math.max(0, merged.length - 50);
-  while (start > 0) {
-    const row = recordValue(merged[start]);
-    if (row?.actor === "user" && recordValue(row.body)?.kind === "input") break;
-    start -= 1;
-  }
-  const items = merged.slice(start);
-  const hasMore = body.has_more === true || items.length < merged.length;
-  writeTailSnapshot(sessionId, { ...body, items, through_seq: throughSeq, has_more: hasMore, before_seq: hasMore ? seq(items[0]) : null });
 }
 
 export function sessionPage(payload: unknown): {
@@ -341,18 +308,25 @@ export async function renameChatSession(sessionKey: string, title: string): Prom
 const uploadedFiles = new WeakMap<ComposerFile, UploadedFile>();
 
 /** 最多并行上传三个附件；失败停止新上传，回执按原附件顺序返回。 */
-export async function uploadFiles(files: ComposerFile[], signal: AbortSignal): Promise<UploadedFile[]> {
+export async function uploadFiles(files: ComposerFile[], signal: AbortSignal, onProgress: (percent: number) => void): Promise<UploadedFile[]> {
   // 1. 本次失败只中止本批在途读取，不撤销已经落盘的附件。
   const batch = new AbortController();
   const activeSignal = AbortSignal.any([signal, batch.signal]);
   const result = Array.from<UploadedFile>({ length: files.length });
+  const total = files.reduce((sum, file) => sum + (file.sizeBytes ?? 0), 0);
+  const loaded = files.map(() => 0);
+  function progress(index: number, bytes: number) {
+    loaded[index] = bytes;
+    if (total && !activeSignal.aborted) onProgress(Math.floor(100 * loaded.reduce((a, b) => a + b) / total));
+  }
   let next = 0;
   let failure: { error: unknown } | undefined;
   const uploadNext = async () => {
     while (next < files.length && !activeSignal.aborted) {
       const index = next++;
       try {
-        result[index] = await uploadFile(files[index], activeSignal);
+        result[index] = await uploadFile(files[index], activeSignal, (bytes) => progress(index, bytes));
+        progress(index, files[index].sizeBytes ?? 0);
       } catch (error) {
         if (!failure) {
           failure = { error };
@@ -370,9 +344,43 @@ export async function uploadFiles(files: ComposerFile[], signal: AbortSignal): P
 }
 
 /** 只有收到并校验成功回执后，才记住这份草稿附件的服务端身份。 */
-async function uploadFile(file: ComposerFile, signal: AbortSignal): Promise<UploadedFile> {
+async function uploadFile(file: ComposerFile & { source?: File }, signal: AbortSignal, progress: (bytes: number) => void): Promise<UploadedFile> {
   const cached = uploadedFiles.get(file);
   if (cached) return cached;
+  const label = file.filename || "未命名";
+  // 直接发送选择器交出的 File，避免把大视频从预览 URL 又完整读一遍。
+  const blob = file.source ?? await readUploadSource(file, signal);
+  const filename = file.filename || "upload.bin";
+  const endpoint = `/api/chat/uploads?filename=${encodeURIComponent(filename)}`;
+  const uploaded = await new Promise<UploadedFile>((resolve, reject) => {
+    signal.throwIfAborted();
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", endpoint);
+    const abort = () => xhr.abort();
+    signal.addEventListener("abort", abort, { once: true });
+    xhr.onloadend = () => signal.removeEventListener("abort", abort);
+    xhr.upload.onprogress = (event) => progress(event.loaded);
+    xhr.onabort = () => reject(signal.reason);
+    xhr.onerror = () => reject(new Error(`附件 ${label} 上传中断，请检查网络`));
+    xhr.onload = () => {
+      try {
+        const status = xhr.status;
+        const payload = parseChatJson<unknown>(xhr.responseText, { status, ok: status >= 200 && status < 300 },
+          status === 413 ? "超过服务器或网关上限，请裁剪或压缩后重新选择" : undefined);
+        resolve(uploadedFileResponse(payload));
+      } catch (error) {
+        if (error instanceof ChatRequestError) {
+          reject(new ChatRequestError(error.status, `附件 ${label} 上传失败，${error.message}`));
+        } else reject(error);
+      }
+    };
+    xhr.send(blob);
+  });
+  uploadedFiles.set(file, uploaded);
+  return uploaded;
+}
+
+async function readUploadSource(file: ComposerFile, signal: AbortSignal): Promise<Blob> {
   const label = file.filename || "未命名";
   if (!file.url) throw new Error(`附件 ${label} 缺少内容 URL`);
   let sourceResponse: Response;
@@ -383,16 +391,7 @@ async function uploadFile(file: ComposerFile, signal: AbortSignal): Promise<Uplo
     throw new Error(`无法读取附件 ${label}，请移除后重新选择`, { cause: error });
   }
   if (!sourceResponse.ok) throw new Error(`读取附件失败: ${sourceResponse.status}`);
-  const blob = await sourceResponse.blob();
-  const filename = file.filename || "upload.bin";
-  const payload = await fetchChatJson<unknown>(`/api/chat/uploads?filename=${encodeURIComponent(filename)}`, {
-    method: "POST",
-    body: blob,
-    signal,
-  });
-  const uploaded = uploadedFileResponse(payload);
-  uploadedFiles.set(file, uploaded);
-  return uploaded;
+  return sourceResponse.blob();
 }
 
 function responseItems(payload: unknown, endpoint: string): Record<string, unknown>[] {

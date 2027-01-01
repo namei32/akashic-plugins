@@ -4,7 +4,7 @@ import { HistoryRow, showHistoryMessage, useHistoryRows } from "./history-row";
 import { registerFindNavigation } from "./thread-find";
 import { copyText } from "./copy-text";
 import { timelineDeliversAttachment, timelineVisibleMessages, timelineFailureRetries, timelineToolResults, timelineReplyGroups, timelineAnchorIndexes, timelineInputStarts, timelineSourceKey, timelineSourceRefreshTokens, needsBeforeReasoningFallback, isPartOnlyMessage, type ReplyActivity } from "./message-timeline";
-import { userInput, timelineReply, timelineReplyText, timelineText, type TimelineMessage, type TimelineReply } from "./message-timeline";
+import { userInput, toolPreview, timelineReply, timelineReplyText, timelineText, type TimelineMessage, type TimelineReply } from "./message-timeline";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { type StickToBottomContext, useStickToBottomContext } from "use-stick-to-bottom";
 
@@ -15,12 +15,11 @@ import { PluginUiSlot } from "./plugin-ui-runtime";
 import type { ChatMessage } from "./chat-message";
 import { ChatMessageView, TimelineMessageView } from "./message-view";
 import { Disclosure } from "./tool-result-view";
-import { StreamProjectionStore } from "./stream-projection";
+import { sameActivitySources, StreamProjectionStore } from "./stream-projection";
 import type { ChatStatus } from "./web-chat-status";
 import { chatLayout, useCompactChat } from "./chat-layout";
 import { webTurnTrace } from "./web-turn-trace";
 
-const EAGER_MESSAGES = 120;
 const LIVE_TAIL_MESSAGES = 12;
 const FIND_CONTEXT_MESSAGES = 40;
 
@@ -44,9 +43,7 @@ function ProjectedChatMessageView({
   );
   const message = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
   useLayoutEffect(() => {
-    const kinds = webTurnTrace.markReactCommit(message.id);
-    if (kinds.length === 0) return;
-    window.requestAnimationFrame(() => webTurnTrace.markNextFrame(message.id, kinds));
+    webTurnTrace.committed(message.id);
   }, [message]);
   return <ChatMessageView {...props} message={message} />;
 }
@@ -350,6 +347,7 @@ interface TimelineProps {
   /** 引擎放弃撞到步数上限的轮次后，用户看不到任何可点的出口；这个动作补齐它。 */
   onAbandon: () => Promise<void>;
   standalone?: boolean;
+  hasHistoryBoundary?: boolean;
   renderAttachment?: React.ComponentProps<typeof TimelineMessageView>["renderAttachment"];
   onCopied: (id: string) => void;
   onError: (error: unknown) => void;
@@ -358,12 +356,18 @@ interface TimelineProps {
 /** 贴底状态随滚动变化。消息列表只依赖稳定的滚动容器和停止跟随动作。 */
 export function DesktopTimelineMessages(props: TimelineProps) {
   const { stopScroll, scrollRef } = useStickToBottomContext();
-  // Standalone surfaces have no HistoryBoundary to track row spacing.
+  useLayoutEffect(() => {
+    if (props.standalone) return;
+    for (const row of props.messages.slice(-LIVE_TAIL_MESSAGES)) {
+      if (row.body.kind === "output") webTurnTrace.committed(row.id);
+    }
+  }, [props.messages, props.standalone]);
+  // Only unpaged standalone surfaces need their own spacing observer.
   useEffect(() => {
-    if (!props.standalone) return;
+    if (!props.standalone || props.hasHistoryBoundary) return;
     const content = scrollRef.current?.querySelector(".conversation-content");
     return content ? watchRowSpacing(content).disconnect : undefined;
-  }, [props.standalone, scrollRef]);
+  }, [props.standalone, props.hasHistoryBoundary, scrollRef]);
   return <TimelineRows {...props} stopScroll={stopScroll} scrollRef={scrollRef} />;
 }
 
@@ -456,17 +460,18 @@ const TimelineRows = React.memo(function TimelineRows({
     return !("display" in part) && part.kind === "text" && part.value.length <= 160 && !part.value.includes("\n");
   });
   const eagerCount = compact && !lightPage ? 4 : LIVE_TAIL_MESSAGES;
-  const settledFrom = visibleMessages.length - (standalone ? EAGER_MESSAGES : eagerCount);
+  const settledFrom = visibleMessages.length - eagerCount;
   const findIndex = findMessageId ? anchorIndexes.get(findMessageId) : undefined;
   return <>{visibleMessages.map((message, index) => {
     const partOnly = isPartOnlyMessage(message);
     // 给查找命中的上下文先排好版，避免居中后占位高度改变，命中跑出屏幕。
     const nearFind = findIndex !== undefined && Math.abs(index - findIndex) <= FIND_CONTEXT_MESSAGES;
     const isolated = index < settledFrom && !nearFind;
-    const eager = standalone || !isolated;
+    const eager = !isolated;
     return <React.Fragment key={message.id}>
       {dayBreaks.has(message.id) ? <DaySeparator label={dayBreaks.get(message.id)!} /> : null}
       <HistoryRow watch={watch} message={message} partOnly={partOnly} isolated={isolated} eager={eager}
+        historical={index < visibleMessages.length - 1}
         copied={copiedMessageId === message.id} messageElementsRef={messageElementsRef}>
         {() => <>
           <TimelineMessageView message={message} turnStartedAt={turnStarts.get(message.id)} hideBody={groups.hiddenBodies.has(message.id) || groups.moved.has(message.id)} processMessages={groups.completed.get(message.id)} turnOpen={groups.unsettled.has(message.id)}
@@ -490,7 +495,7 @@ const TimelineRows = React.memo(function TimelineRows({
             onReply={!standalone && actionsEnabled && (message.body.kind === "input" || message.body.kind === "output") ? () => onReply(timelineReply(message)) : undefined}
             onEdit={!standalone && userInput(message) && timelineText(message) ? () => onEditInput(timelineText(message)) : undefined}
             hideMoreMenu={Boolean(standalone)}
-            onCopy={timelineText(message) ? () => { void copyText(timelineReplyText(messages, message)).then(() => onCopied(message.id)).catch(onError); } : undefined} /> : null}
+            onCopy={!toolPreview(message) && timelineText(message) ? () => { void copyText(timelineReplyText(messages, message)).then(() => onCopied(message.id)).catch(onError); } : undefined} /> : null}
           {!standalone && userInput(message) && !hostedInputs.has(message.id) ? <div className="message-row agent-row">
             <div className="agent-content">{recallSlot(message)}</div>
           </div> : null}
@@ -517,15 +522,7 @@ const TimelineRows = React.memo(function TimelineRows({
     && previous.onAbandon === next.onAbandon
     && previous.onCopied === next.onCopied
     && previous.onError === next.onError
-    && previous.activities.length === next.activities.length
-    && previous.activities.every((activity, index) => {
-      const other = next.activities[index];
-      return activity.handle === other.handle
-        && activity.session_id === other.session_id
-        && activity.source === other.source
-        && activity.active === other.active
-        && activity.preview?.message_id === other.preview?.message_id;
-    });
+    && sameActivitySources(previous.activities, next.activities);
 });
 
 /** 引擎自己的放弃：撞到步数上限时由 react 写入，与用户点「放弃」同一种控制、不同原因。 */

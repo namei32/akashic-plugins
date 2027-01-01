@@ -1,3 +1,4 @@
+import { webTurnTrace } from "./web-turn-trace";
 import type { ChatHostLink } from "@akashic/conversation-ui-v1";
 export type { ChatHostLink, ChatHandle } from "@akashic/conversation-ui-v1";
 // 聊天与所在宿主之间的接口：conversation_ui 在外壳页面里挂载聊天时实现（ADR 0126）；夹具页面给空实现。
@@ -16,8 +17,9 @@ export function inChat(target: EventTarget | null): boolean {
   return !(target instanceof Node) || target === document.body || keyScope.contains(target);
 }
 
-// 外壳换页（display:none）与工作台铺满（visibility:hidden）都保留聊天挂载；visibility 会继承，读根节点即可。
+// 外壳换页与工作台铺满都保留聊天挂载。先检查祖先是否跳过了整列布局。
 function shown(scope: HTMLElement): boolean {
+  if (scope.checkVisibility) return scope.checkVisibility({ visibilityProperty: true });
   return scope.isConnected && scope.getClientRects().length > 0 && getComputedStyle(scope).visibility !== "hidden";
 }
 
@@ -41,5 +43,31 @@ export function setKeyScope(scope: HTMLElement | null): () => void {
 // 同一文档只有一个聊天；后连上的宿主取代前一个，断开时只撤自己。
 export function connectHost(next: ChatHostLink): () => void {
   link = next;
-  return () => { if (link === next) link = null; };
+  webTurnTrace.connect(next.telemetry);
+  const visibility = () => webTurnTrace.visibility();
+  document.addEventListener("visibilitychange", visibility);
+  // 纯界面动作统一从捕获阶段量到下一帧。异步的发送和切会话由控制器结算。
+  const click = (event: MouseEvent) => {
+    if (link !== next || !(event.target instanceof Element)) return;
+    const action = event.target.closest<HTMLElement>("[data-perf]")?.dataset.perf;
+    if (action && ["chat.nav.toggle", "chat.tool.toggle", "chat.attachment.open", "chat.space.switch", "chat.workbench.toggle"].includes(action)) {
+      measureClick(action);
+    }
+  };
+  document.addEventListener("click", click, true);
+  return () => {
+    document.removeEventListener("click", click, true);
+    document.removeEventListener("visibilitychange", visibility);
+    if (link === next) {
+      webTurnTrace.connect();
+      link = null;
+    }
+  };
+}
+
+export function measureClick(action: string) {
+  const op = link?.telemetry?.begin(action);
+  if (!op) return;
+  op.mark("click");
+  requestAnimationFrame(() => { op.mark("next_frame_est"); op.end(); });
 }

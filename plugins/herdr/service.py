@@ -12,6 +12,7 @@ import posixpath
 import re
 import secrets
 import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -28,6 +29,7 @@ from .adapters import (
     discover_commands,
     enrich_items_for_ui,
     extract_session_meta,
+    full_tool_output,
     is_generic_pane_title,
     load_agy_full_map,
     locate_local_transcript,
@@ -36,6 +38,10 @@ from .adapters import (
     parse_transcript_chunk,
     search_transcript_snippet,
 )
+from .turn_pages import (
+    Record, fold_rows, missing_calls, parse_display, prepare_detail, preview_rows, prune_completed, records,
+    seed_results, turn_page,
+)
 from .blocked import (
     agy_write_in_ready,
     build_answer_steps,
@@ -43,6 +49,7 @@ from .blocked import (
     detect_codex_question,
     detect_missed_blocker,
     has_empty_composer,
+    is_agy_working_screen,
     is_startup_waiting_screen,
     multiselect_keys,
     parse_blocked_screen,
@@ -103,6 +110,8 @@ class HerdrService:
         self.watches = WatchManager(data_root, self._wake)
         self._watchers: dict[str, tuple[asyncio.Event, asyncio.Task[None]]] = {}
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+        self._chat_tails: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._folded_pages: OrderedDict[tuple[str, str, int], list[dict[str, Any]]] = OrderedDict()
         self._pending_tools: dict[str, dict[str, dict[str, Any]]] = {}
         self._queued_prompts: dict[str, tuple[str, list[str] | None, str]] = {}
         self._transcript_cache: dict[tuple[str, str, str], str] = {}
@@ -235,12 +244,6 @@ class HerdrService:
     async def file_mtime(self, machine: str, path: str) -> int | None:
         return await self._client_for(machine).file_mtime(path)
 
-    @staticmethod
-    def _chat_stamp(data: bytes) -> str:
-        """用最后一行的尾段检查历史是否已被重写，无需在监听记录里保存正文。"""
-        tail = data[-129:-1].rsplit(b"\n", 1)[-1]
-        return hashlib.sha256(tail).hexdigest()
-
     async def chat_cursor(self, pane: dict[str, Any]) -> ChatCursor | None:
         """冷窗格也找一次真实日志。没有可确认的游标时，保留通知但不猜测结果范围。"""
         try:
@@ -249,11 +252,9 @@ class HerdrService:
                 if not path:
                     return None
                 client = self._client_for(pane["machine_id"])
-                sample = await client.read_file_tail(path, max_bytes=16 * 1024)
-                if not sample["data"] and sample["size"]:
-                    sample = await client.read_file_tail(path, max_bytes=512 * 1024)
-                if sample["exists"] and (sample["data"] or not sample["size"]):
-                    return ChatCursor(hashlib.sha256(path.encode()).hexdigest(), sample["end_offset"], self._chat_stamp(sample["data"]))
+                sample = await client.chat_block(path, limit=0)
+                if sample["exists"] and (sample["end_offset"] or not sample["size"]):
+                    return ChatCursor(hashlib.sha256(path.encode()).hexdigest(), sample["end_offset"], "v2:" + sample["cursor"])
         except (OSError, HerdrError, TimeoutError):
             logger.debug("无法确定监听的对话范围", exc_info=True)
         return None
@@ -285,6 +286,7 @@ class HerdrService:
         self._remote_meta_cache.pop(q_key, None)
         for key in [k for k in self._pending_tools if k.startswith(q_key + ":")]:
             self._pending_tools.pop(key, None)
+            self._chat_tails.pop(key, None)
 
     def _cleanup_machine_state(self, machine_id: str) -> None:
         task = self._remote_meta_tasks.pop(machine_id, None)
@@ -726,6 +728,12 @@ class HerdrService:
                         )
                 elif is_startup_waiting_screen(vis_text):
                     sess["launch_pending"] = True
+                elif (
+                    w and not queued and sess.get("agent") == "agy"
+                    and sess["agent_status"] in ("idle", "done") and is_agy_working_screen(vis_text)
+                ):
+                    # 同一快照先纠正误报，再决定是否封存对话和推进稳定计时。审批优先。
+                    sess["agent_status"] = "working"
                 elif queued:
                     visible = classify_visible_screen(vis_text)
                     if visible == "working":
@@ -1050,6 +1058,7 @@ class HerdrService:
         prefix = f"{machine_id}/"
         for key in [k for k in self._pending_tools if k.startswith(prefix)]:
             self._pending_tools.pop(key, None)
+            self._chat_tails.pop(key, None)
         for key in [k for k in self._queued_prompts if k.startswith(prefix)]:
             self._queued_prompts.pop(key, None)
         for key in [k for k in self._pane_locks if k.startswith(prefix)]:
@@ -1924,6 +1933,12 @@ class HerdrService:
         before: int = -1,
         limit: int = 60,
         watch: AgentWatch | None = None,
+        compact: bool = False,
+        tool_read: bool = False,
+        cursor: str = "",
+        expand: int = 0,
+        detail: tuple[int, int, str] | None = None,
+        through: int = 0,
     ) -> dict[str, Any]:
         if machine_id not in self._snapshots:
             await self.refresh_machine(machine_id, broadcast=False)
@@ -1951,19 +1966,20 @@ class HerdrService:
         next_offset = max(0, from_offset)
         has_older = False
         file_size = 0
-        reset_stream = False
+        next_cursor = ""
         q_key = f"{machine_id}/{pane_id}"
-        settings = {} if watch or mode == "preview" else self._pane_settings.setdefault(q_key, {})
+        settings = {} if watch or tool_read or mode == "preview" else self._pane_settings.setdefault(q_key, {})
 
-        async def _parse_data(data_bytes: bytes, pending_map: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+        async def _parse_data(data_bytes: bytes, pending_map: dict[str, dict[str, Any]],
+                              lines: list[Record] | None = None) -> list[dict[str, Any]]:
             stream = pending_map.get("__agy_last_step__", {})
             waiting = stream.get("waiting")
-            if not data_bytes and not waiting:
+            if not data_bytes and not lines and not waiting:
                 return []
             local_path_obj = None if isinstance(client, RemoteHerdrClient) else (Path(transcript_path) if transcript_path else None)
             full_map_override: dict[int, dict[str, Any]] | None = None
             if agent.lower() == "agy" and transcript_path:
-                trunc_steps = agy_truncated_steps(data_bytes)
+                trunc_steps = await asyncio.to_thread(agy_truncated_steps, data_bytes)
                 if waiting:
                     # 副本在紧凑日志之后落盘。仅在副本变化时补查，避免每次 WS 心跳扫描全文件。
                     full_path = posixpath.join(posixpath.dirname(transcript_path), "transcript_full.jsonl")
@@ -1978,59 +1994,101 @@ class HerdrService:
                     full_map_override = await client.read_agy_full_lines(transcript_path, trunc_steps)
                 elif trunc_steps:
                     full_map_override = await asyncio.to_thread(load_agy_full_map, Path(transcript_path), set(trunc_steps))
-            parsed = parse_transcript_chunk(
-                agent,
-                data_bytes,
-                pending_map,
-                local_path_obj,
-                # 向上翻页时旧轮次只能改变展示窗口，不能回写当前模型与推理强度。
-                settings=settings if before < 0 else None,
-                full_map_override=full_map_override,
-            )
+            current = settings if before < 0 and not detail else None
+            if lines is not None:
+                parsed = await asyncio.to_thread(parse_display, agent, lines, pending_map, current, full_map_override, compact)
+            else:
+                parsed = await asyncio.to_thread(parse_transcript_chunk, agent, data_bytes, pending_map,
+                                                 local_path_obj, current, full_map_override)
             return enrich_items_for_ui(parsed)
 
+        cached_tail: dict[str, Any] | None = None
         if transcript_path:
-            key = f"{machine_id}/{pane_id}:{transcript_path}"
+            key = f"{machine_id}/{pane_id}:{transcript_path}" + (":gui" if compact else ":agent" if tool_read else "")
             use_tail = mode in ("tail", "preview") or before >= 0
-            if use_tail:
-                # 尾部优先自适应倍增读取（参考 Alma ET.readBefore）：122MB 长会话毫秒级只读尾窗！
-                target_before = before if before >= 0 else -1
-                win = max(256 * 1024, min(2 * 1024 * 1024, limit * 12 * 1024))
-                chosen_sl: dict[str, Any] = {}
-                chosen_items: list[dict[str, Any]] = []
-                temp_pending: dict[str, dict[str, Any]] = {}
-                for _ in range(4):
-                    temp_pending = {}
-                    sl = await client.read_file_tail(transcript_path, before_offset=target_before, max_bytes=win)
+            if compact and cursor and through and (detail or before >= 0):
+                sample = await client.chat_block(transcript_path, offset=through, limit=0)
+                if cursor != sample.get("cursor"):
+                    raise HerdrError("conflict", "会话记录已变化")
+            if detail:
+                call, last, item_id = detail
+                parts: list[bytes] = []
+                for position in dict.fromkeys((call, last)):
+                    sl = await client.read_file_slice(transcript_path, offset=position, limit=1)
+                    parts.append(sl["data"])
+                token = full_tool_output.set(True)
+                try:
+                    detail_pending: dict[str, dict[str, Any]] = {}
+                    rows = await _parse_data(parts[0], detail_pending)
+                    if len(parts) == 2:
+                        await asyncio.to_thread(prepare_detail, agent, detail_pending, item_id, *parts)
+                        rows = await _parse_data(parts[1], detail_pending)
+                finally:
+                    full_tool_output.reset(token)
+                for row in rows:
+                    if row["id"] == item_id and row.get("tool", {}).get("done"):
+                        return {"items": [row]}
+                raise HerdrError("conflict", "工具记录已变化")
+            if compact and expand and before > 0 and cursor:
+                probe = await client.chat_block(transcript_path, offset=before, limit=0)
+                if probe.get("cursor") != cursor:
+                    raise HerdrError("conflict", "会话记录已变化")
+                cached = self._folded_pages.get((key, cursor, limit))
+                if cached:
+                    return {"items": fold_rows(cached, before, limit, cursor, expand), "cursor": cursor}
+            cached_tail = self._chat_tails.get(key) if compact and mode == "tail" and before < 0 else None
+            if cached_tail and cached_tail["limit"] == limit:
+                probe = await client.chat_block(transcript_path, offset=cached_tail["end"], limit=0)
+                if probe.get("cursor") != cached_tail["cursor"] or probe["size"] != cached_tail["end"]:
+                    cached_tail = None
+            else:
+                cached_tail = None
+            if cached_tail:
+                start_offset = cached_tail["start"]
+                has_older = start_offset > 0
+                next_offset = file_size = cached_tail["end"]
+                next_cursor = cached_tail["cursor"]
+                items = cached_tail["items"]
+                self._chat_tails.move_to_end(key)
+            elif use_tail:
+                preview = mode == "preview" and not watch
+                floor = from_offset if watch else 0
+                try:
+                    align = bool(watch.first_prompt) if watch else not (preview or tool_read)
+                    sl = await turn_page(client, transcript_path, agent, before, limit, align=align, floor=floor)
+                except HerdrError as exc:
                     if watch:
-                        if not sl["exists"] or sl["end_offset"] != before:
-                            raise HerdrError("result_unavailable", "委托对应的历史已缺失")
-                        if sl["start_offset"] <= from_offset:
-                            sl["data"] = sl["data"][from_offset - sl["start_offset"]:]
-                            sl["start_offset"] = from_offset
-                            sl["has_older"] = False
-                    chosen_sl = sl
-                    chosen_items = await _parse_data(sl.get("data") or b"", temp_pending)
-                    if mode == "preview" or len(chosen_items) >= limit or not sl.get("has_older") or win >= 8 * 1024 * 1024:
-                        break
-                    win = min(8 * 1024 * 1024, win * 4)
-                file_size = int(chosen_sl.get("size") or 0)
-                start_offset = int(chosen_sl.get("start_offset") or 0)
-                next_offset = int(chosen_sl.get("end_offset") or 0)
-                has_older = bool(chosen_sl.get("has_older"))
-                items = chosen_items
-                if mode == "preview":
-                    # 工具输出可能盖住本轮问题。只补用户输入，不改实时工具、会话设置或排队操作。
+                        raise HerdrError("result_unavailable", "委托对应的历史已缺失") from exc
+                    raise
+                start_offset = sl["start_offset"]
+                next_offset = sl["end_offset"]
+                file_size = sl["size"]
+                next_cursor = sl.get("cursor", "")
+                has_older = sl["has_older"]
+                if watch and (not sl["exists"] or next_offset < floor or (
+                    watch.chat_stamp != "v2:" + next_cursor and watch.chat_stamp != sl.get("stamp")
+                )):
+                    raise HerdrError("result_unavailable", "委托记录已变化，请检查现场")
+                temp_pending: dict[str, dict[str, Any]] = {}
+                seed_results(temp_pending, sl["unresolved"])
+                lines = sl["records"]
+                data = b"".join(line for _, _, line in lines) if agent == "agy" else b""
+                items = await _parse_data(data, temp_pending, lines)
+                if preview or tool_read or watch:
+                    # A late result belongs at the call in the GUI, but is
+                    # recent evidence when the agent asks for the last N items.
+                    items.sort(key=lambda row: row.get("_end", 0))
+                if preview:
                     if has_older and agent in ("codex", "agy", "claude") and not any(i["kind"] == "user" for i in items):
-                        raw = await client.task_inputs(transcript_path, agent, next_offset)
+                        raw = await client.task_inputs(transcript_path, agent, start_offset)
                         inputs = parse_transcript_chunk(agent, raw, {}, full_map_override={})
                         task = next((i for i in reversed(inputs) if i["kind"] == "user"), None)
                         if task:
                             items.insert(0, task)
                     return {"items": items, "settings": settings}
                 if watch:
-                    if before > from_offset and self._chat_stamp(chosen_sl["data"]) != watch.chat_stamp:
-                        raise HerdrError("result_unavailable", "委托记录已变化或超出读取范围，请检查现场")
+                    if not items and has_older:
+                        raise HerdrError("result_unavailable", "封存范围内未找到可显示内容")
                     if watch.first_prompt:
                         # Codex 可能到第一条消息才创建日志。找不到原指令时不能回传其他轮次。
                         for i in range(len(items) - 1, -1, -1):
@@ -2046,43 +2104,95 @@ class HerdrService:
                         else:
                             raise HerdrError("result_unavailable", "无法定位本轮首条指令，请检查现场")
                     return {"items": items, "offset": next_offset, "has_older": has_older}
-                if mode == "tail" and agent.lower() == "codex" and start_offset == 0:
-                    items[:0] = await self._codex_fork_context(client, transcript_path, chosen_sl.get("data") or b"")
+                if mode == "tail" and agent == "codex" and start_offset == 0 and lines:
+                    items[:0] = await self._codex_fork_context(client, transcript_path, lines[0][2])
                 if before < 0:
-                    # 首次尾读完成后把 pending_tools 对齐到文件末尾供后续增量 WS 使用
+                    prune_completed(temp_pending)
+                    temp_pending["__cursor__"] = {"value": next_cursor}
                     self._pending_tools[key] = temp_pending
                     if "__agy_last_step__" in temp_pending:
                         temp_pending["__agy_last_step__"]["offset"] = next_offset
             else:
-                if from_offset <= 0:
-                    self._pending_tools[key] = {}
-                pending = self._pending_tools.setdefault(key, {})
-                sl = await client.read_file_slice(transcript_path, offset=from_offset, limit=1024 * 1024)
-                file_size = int(sl.get("size") or 0)
-                if from_offset > file_size:
-                    self._pending_tools[key] = {}
-                    pending = self._pending_tools[key]
-                    sl = await client.read_file_slice(transcript_path, offset=0, limit=1024 * 1024)
-                    file_size = int(sl.get("size") or 0)
-                    reset_stream = True
-                start_offset = 0 if reset_stream else max(0, from_offset)
-                next_offset = int(sl.get("offset") or 0)
-                has_older = False
-                items = await _parse_data(sl.get("data") or b"", pending)
-                # 从新终端的选择器 fork 时，WS 早于日志存在，首次非空读取走 since 而非 tail。
-                if agent.lower() == "codex" and start_offset == 0:
-                    items[:0] = await self._codex_fork_context(client, transcript_path, sl.get("data") or b"")
+                sl = await client.chat_block(transcript_path, offset=from_offset)
+                next_cursor = sl.get("cursor", "")
+                if sl.get("misaligned") or from_offset > sl["size"] or (cursor and cursor != sl.get("previous")):
+                    settings.clear()
+                    fresh = await self.get_chat(machine_id, pane_id, mode="tail", limit=limit,
+                                                compact=compact, tool_read=tool_read)
+                    fresh["reset"] = True
+                    return fresh
+                file_size = sl["size"]
+                next_offset = sl["offset"]
+                # A FIFO has one owner. A concurrent reader recovers at its
+                # own cursor. Defer recovery until a record needs a prior call.
+                pending = self._pending_tools.get(key, {})
+                delta = records(sl)
+                if delta:
+                    pending = self._pending_tools.pop(key, {}) if from_offset else {}
+                    cold = from_offset and pending.get("__cursor__", {}).get("value") != sl.get("previous")
+                    if cold:
+                        pending = {}
+                    missing = await asyncio.to_thread(missing_calls, agent, delta, pending)
+                    # Agy has a FIFO instead of explicit ids. CommandExecution
+                    # can also refer to an earlier Bash process by command.
+                    context = cold and (agent == "agy" or b'"CommandExecution"' in sl["data"]
+                                        or b"<task-notification>" in sl["data"] or b'"wait"' in sl["data"])
+                    if from_offset and (missing or context):
+                        prior = await turn_page(client, transcript_path, agent, from_offset, 1,
+                                                align=bool(context) and agent != "codex", wanted=missing)
+                        if prior.get("cursor") != sl.get("previous"):
+                            raise HerdrError("conflict", "会话记录已变化")
+                        restored: dict[str, dict[str, Any]] = {}
+                        lines = prior["records"]
+                        data = b"".join(line for _, _, line in lines) if agent == "agy" else b""
+                        await _parse_data(data, restored, lines)
+                        pending = {**restored, **pending}
+                    if missing:
+                        seed_results(pending, await asyncio.to_thread(missing_calls, agent, delta, pending))
+                items = await _parse_data(sl["data"], pending, delta)
+                # 新终端首次有内容时可能先收到增量帧。只从子线程首条记录取分叉信息。
+                if agent == "codex" and not from_offset and delta:
+                    items[:0] = await self._codex_fork_context(client, transcript_path, delta[0][2])
+                if sl["data"] or not from_offset:
+                    prune_completed(pending)
+                    pending["__cursor__"] = {"value": next_cursor}
+                    self._pending_tools[key] = pending
                 if (stream := pending.get("__agy_last_step__")) is not None:
                     if stream.pop("rewound", False) and stream.get("offset") == from_offset:
                         # 旧分支可能比新分支长。整页替换让下游移除已经撤回的回答。
                         settings.clear()
-                        fresh = await self.get_chat(machine_id, pane_id, mode="tail", limit=limit)
+                        fresh = await self.get_chat(machine_id, pane_id, mode="tail", limit=limit, compact=compact, tool_read=tool_read)
                         fresh["reset"] = True
                         return fresh
                     stream["offset"] = next_offset
 
         if mode == "preview":
             return {"items": [], "settings": {}}
+
+        if not items and has_older:
+            items = [{"kind": "notice", "id": f"gap:{start_offset}", "text": "此段没有可显示的消息"}]
+        if not compact and not tool_read:
+            items = [{k: v for k, v in item.items() if not k.startswith("_")} for item in items]
+        if compact and transcript_path and not cached_tail:
+            items = preview_rows(items)
+            if mode == "tail":
+                folded = fold_rows(items, next_offset, limit, next_cursor, expand)
+                if any("steps" in row for row in folded) and len(items) <= 4096:
+                    cache_key = (key, next_cursor, limit)
+                    self._folded_pages[cache_key] = items
+                    self._folded_pages.move_to_end(cache_key)
+                    if len(self._folded_pages) > 4:
+                        self._folded_pages.popitem(last=False)
+                items = folded
+                # Cache only small immutable projections. Status and pending actions
+                # are still resolved live. Agy may gain a late full transcript.
+                if before < 0 and agent != "agy" and next_cursor and len(items) <= 128 and next_offset == file_size:
+                    if len(json.dumps(items, ensure_ascii=False)) <= 128 * 1024:
+                        self._chat_tails[key] = {"items": items, "limit": limit, "end": next_offset,
+                                                 "start": start_offset, "cursor": next_cursor}
+                        self._chat_tails.move_to_end(key)
+                        if len(self._chat_tails) > 12:
+                            self._chat_tails.popitem(last=False)
 
         # 读接口不直接 pop 队列，仅在空闲时触发单实例锁内排空
         if status in ("idle", "done") and (
@@ -2124,12 +2234,13 @@ class HerdrService:
             "agent": agent,
             "status": status,
             "transcript_path": transcript_path,
+            "cursor": next_cursor,
             "offset": next_offset,
             "start_offset": start_offset,
             "end_offset": next_offset,
             "has_older": has_older,
             "size": file_size,
-            "reset": reset_stream,
+            "reset": False,
             "items": items,
             "approval": approval,
             "settings": dict(settings),
@@ -2411,14 +2522,25 @@ class HerdrService:
                     raise
             return {"ok": True}
 
-    async def close_session(self, machine_id: str, pane_id: str) -> dict[str, Any]:
+    async def proc_stats(self, machine_id: str) -> dict[str, Any]:
+        """采集目标机器的窗格进程占用与系统内存概况，失败时静默降级为空。"""
+        try:
+            async with asyncio.timeout(4.0):
+                res = await self._client_for(machine_id).proc_stats()
+                return res if isinstance(res, dict) else {}
+        except Exception:
+            logger.debug("Herdr proc_stats failed for %s", machine_id, exc_info=True)
+            return {}
+
+    async def close_session(self, machine_id: str, pane_id: str, *, refresh: bool = True) -> dict[str, Any]:
         q_key = f"{machine_id}/{pane_id}"
         lock = self._pane_locks.setdefault(q_key, asyncio.Lock())
         async with lock:
             client = self._client_for(machine_id)
             res = await client.call("pane.close", {"pane_id": pane_id}, timeout=8.0)
         self._cleanup_pane_state(q_key)
-        await self.refresh_machine(machine_id)
+        if refresh:
+            await self.refresh_machine(machine_id)
         return res
 
     async def list_dirs(self, machine_id: str, path: str = "") -> dict[str, Any]:

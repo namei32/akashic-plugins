@@ -209,6 +209,13 @@ export interface ChatToolPayload {
 }
 
 export interface ChatItem {
+  readonly history_gap?: boolean;
+  readonly orphan?: boolean;
+  readonly call_offset?: number;
+  readonly result_offset?: number;
+  readonly detail?: readonly [number, number];
+  readonly steps?: readonly [number, number, number, string];
+  readonly step_count?: number;
   readonly id: string;
   readonly agent_report?: {
     readonly id: string;
@@ -256,6 +263,7 @@ export interface SessionSettings {
 }
 
 export interface ChatResponse {
+  readonly cursor?: string;
   readonly pane: HerdrSessionMeta;
   readonly agent: string;
   readonly status: string;

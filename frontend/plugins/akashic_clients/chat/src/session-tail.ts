@@ -1,5 +1,6 @@
 import { userInput, type TimelineMessage } from "./message-timeline";
-import { chatHistoryPage, readTailSnapshot } from "./web-chat-data";
+import { chatHistoryPage } from "./web-chat-data";
+import { readTailSnapshot } from "./tail-storage";
 
 /** 回访会话时先展示的尾页快照；只做展示缓存，事实仍以服务端分页与实时帧为准。 */
 export interface SessionTail {
@@ -8,7 +9,7 @@ export interface SessionTail {
   beforeSeq: number | null;
   hasMore: boolean;
   deleted: boolean;
-  fetchedAt: number;
+  pendingSnapshot?: unknown;
   /** 桌面累计预读长度；窄屏只累计尾页和新增帧的传输字符数（不是堆大小）。 */
   historyCharacters: number;
 }
@@ -38,22 +39,22 @@ export function appendCompactTail(tail: SessionTail, rows: TimelineMessage[], th
   let start = Math.max(0, items.length - 50);
   while (start && !userInput(items[start])) start--;
   return {
-    ...tail, items: start ? items.slice(start) : items, throughSeq, fetchedAt: Date.now(),
+    ...tail, items: start ? items.slice(start) : items, throughSeq,
     beforeSeq: start ? items[start].seq : tail.beforeSeq, hasMore: start > 0 || tail.hasMore,
     historyCharacters: tail.historyCharacters + characters,
   };
 }
 
-// 本机快照放进尾页缓存但不算新鲜：激活会话时先显示，再照常读最新尾页替换。
-export function seedTailCache(): Map<string, SessionTail> {
-  const snapshot = readTailSnapshot();
-  if (!snapshot) return new Map();
+export async function storedTail(sessionId: string): Promise<SessionTail | null> {
+  const payload = await readTailSnapshot(sessionId);
+  if (!payload) return null;
   try {
-    const page = chatHistoryPage(snapshot.payload, "本机会话快照");
-    if (page.items.some((row) => row.session_id !== snapshot.sessionId)) return new Map();
-    return new Map([[snapshot.sessionId, { items: page.items, throughSeq: page.throughSeq, beforeSeq: page.beforeSeq,
-      hasMore: page.hasMore, deleted: page.deleted, fetchedAt: 0, historyCharacters: JSON.stringify(snapshot.payload).length }]]);
-  } catch { return new Map(); }
+    const page = chatHistoryPage(payload, "本机会话快照");
+    if (page.items.some((row) => row.session_id !== sessionId)
+      || (page.items.at(-1)?.seq ?? -1) > page.throughSeq) return null;
+    return { ...page, historyCharacters: JSON.stringify(payload).length };
+  } catch { return null; }
 }
-// 新鲜快照激活时不再重复拉尾页；超过窗口或实时跟随断档仍回到权威分页。
+
+// 回复状态缓存的复用时间窗口。
 export const SESSION_TAIL_FRESH_MS = 30_000;

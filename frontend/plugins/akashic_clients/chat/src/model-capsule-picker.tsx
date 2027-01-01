@@ -1,8 +1,9 @@
+import { afterLayout } from "./after-layout";
 export type { ChatModelRuntime, ModelCapsulePickerProps, ModelPickerBodyProps } from "@akashic/models-ui-v1";
 import type { ChatModelRuntime, ModelCapsulePickerProps, ModelPickerBodyProps } from "@akashic/models-ui-v1";
 /** 共享模型与思考强度胶囊选择器：供全装 Akashic Chat（models 插件）与 Herdr 共用同一实现与样式。 */
 import { AudioLines, Check, Eye, LayoutGrid, Search, Sparkles, Star } from "lucide-react";
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
 import "./model-capsule-picker.css";
 
 
@@ -84,6 +85,11 @@ function useFixedPanelStyle(open: boolean, triggerRef: RefObject<HTMLElement | n
     function place() {
       const trigger = triggerRef.current;
       if (!trigger) return;
+      // 窄屏抽屉完全由 CSS 定位，不需要测量按钮。
+      if (trigger.closest('[data-chat-width~="820"], [data-chat-short]')) {
+        setStyle({ "--chat-model-pop-origin": "center bottom" });
+        return;
+      }
       const rect = trigger.getBoundingClientRect();
       const spaceAbove = Math.max(0, rect.top - PANEL_GAP - PANEL_MARGIN);
       const spaceBelow = Math.max(0, window.innerHeight - rect.bottom - PANEL_GAP - PANEL_MARGIN);
@@ -154,17 +160,18 @@ interface ModelRowProps {
   active: boolean;
   favorite: boolean;
   showSource: boolean;
-  onActive: () => void;
-  onChoose: () => void;
-  onToggleFavorite: () => void;
+  optionKey: string;
+  onActive: (key: string) => void;
+  onChoose: (runtimeId: string) => void;
+  onToggleFavorite: (runtimeId: string) => void;
 }
 
-function ModelRow({ id, runtime, needle, selected, active, favorite, showSource, onActive, onChoose, onToggleFavorite }: ModelRowProps) {
+const ModelRow = memo(function ModelRow({ id, optionKey, runtime, needle, selected, active, favorite, showSource, onActive, onChoose, onToggleFavorite }: ModelRowProps) {
   return (
     <div id={id} role="option" aria-selected={selected} data-active={active || undefined}
       aria-description={favorite ? "已收藏" : undefined}
       className={`model-picker__row model-picker__option ${selected ? "is-selected" : ""}`}
-      onPointerMove={active ? undefined : onActive} onClick={onChoose}>
+      onPointerMove={active ? undefined : () => onActive(optionKey)} onClick={() => onChoose(runtime.id)}>
       <span className="model-picker__copy">
         <strong><Highlight text={runtime.model} needle={needle} /></strong>
         <span className="model-picker__meta">
@@ -178,7 +185,7 @@ function ModelRow({ id, runtime, needle, selected, active, favorite, showSource,
         aria-hidden="true"
         onClick={(event) => {
           event.stopPropagation();
-          onToggleFavorite();
+          onToggleFavorite(runtime.id);
         }}
       >
         <Star size={13} />
@@ -186,7 +193,7 @@ function ModelRow({ id, runtime, needle, selected, active, favorite, showSource,
       <Check size={14} className="model-picker__check" aria-hidden="true" />
     </div>
   );
-}
+});
 
 type PickerScope = { kind: "all" } | { kind: "favorites" } | { kind: "source"; id: string };
 
@@ -215,7 +222,7 @@ function pickerSources(runtimes: ChatModelRuntime[], selectedId: string): Picker
 
 function useFavorites(): [Set<string>, (runtimeId: string) => void] {
   const [favorites, setFavorites] = useState<string[]>(readFavorites);
-  const toggle = (runtimeId: string) => {
+  const toggle = useCallback((runtimeId: string) => {
     setFavorites((current) => {
       const next = current.includes(runtimeId) ? current.filter((id) => id !== runtimeId) : [...current, runtimeId];
       try {
@@ -225,7 +232,7 @@ function useFavorites(): [Set<string>, (runtimeId: string) => void] {
       }
       return next;
     });
-  };
+  }, []);
   return [useMemo(() => new Set(favorites), [favorites]), toggle];
 }
 
@@ -308,13 +315,17 @@ export function ModelPickerBody({ runtimes, selectedId, follow, onChoose }: Mode
   const active = view.options.some((option) => option.key === activeKey) ? activeKey : view.options[0]?.key ?? "";
   const optionId = (key: string) => `${baseId}-${key}`;
 
-  useEffect(() => {
-    const coarse = window.matchMedia("(pointer: coarse)").matches;
-    (coarse ? listRef.current : searchRef.current)?.focus({ preventScroll: true });
-  }, []);
   useLayoutEffect(() => {
-    if (active) document.getElementById(`${baseId}-${active}`)?.scrollIntoView({ block: "nearest" });
+    const list = listRef.current;
+    if (!list || !active) return;
+    return afterLayout(list, () => {
+      document.getElementById(`${baseId}-${active}`)?.scrollIntoView({ block: "nearest" });
+    });
   }, [active, baseId]);
+  useLayoutEffect(() => {
+    const target = window.matchMedia("(pointer: coarse)").matches ? listRef.current : searchRef.current;
+    return target ? afterLayout(target, () => target.focus({ preventScroll: true })) : undefined;
+  }, []);
 
   function onNavKey(event: React.KeyboardEvent<HTMLElement>) {
     const fromSearch = event.target === searchRef.current;
@@ -371,8 +382,8 @@ interface PickerListProps {
 function PickerList({ listRef, view, baseId, active, selectedId, follow, scope, favoriteSet, onActive, onChoose, onToggleFavorite }: PickerListProps) {
   const row = (key: string, runtime: ChatModelRuntime, showSource: boolean) => (
     <ModelRow key={key} id={`${baseId}-${key}`} runtime={runtime} needle={view.needle} selected={runtime.id === selectedId}
-      active={active === key} favorite={favoriteSet.has(runtime.id)} showSource={showSource} onActive={() => onActive(key)}
-      onChoose={() => onChoose(runtime.id)} onToggleFavorite={() => onToggleFavorite(runtime.id)} />
+      active={active === key} favorite={favoriteSet.has(runtime.id)} showSource={showSource} optionKey={key}
+      onActive={onActive} onChoose={onChoose} onToggleFavorite={onToggleFavorite} />
   );
   return (
     <div ref={listRef} className="model-picker__list" id={`${baseId}-list`} role="listbox" aria-label="可选模型" tabIndex={0}

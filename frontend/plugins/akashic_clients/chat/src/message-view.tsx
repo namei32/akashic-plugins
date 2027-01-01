@@ -1,3 +1,5 @@
+import { LoadToolResult } from "./tool-preview";
+import { webTurnTrace } from "./web-turn-trace";
 import { parse, postprocess, preprocess } from "micromark";
 import {
   historyTranscript,
@@ -9,6 +11,7 @@ import {
   timelineReply,
   timelineText,
   timelineTruncated,
+  toolPreview,
   type OwnerPart,
   type ReplyActivity,
   type TimelineAttachment,
@@ -124,7 +127,8 @@ function parseStreamingInlineSegments(
   return segments;
 }
 
-function StreamingInlineDraft({ content, streaming, knownImages, onError }: {
+function StreamingInlineDraft({ turnId, content, streaming, knownImages, onError }: {
+  turnId?: string;
   content: string;
   streaming: boolean;
   knownImages: ReadonlyMap<string, TimelineAttachment>;
@@ -136,14 +140,14 @@ function StreamingInlineDraft({ content, streaming, knownImages, onError }: {
   );
   if (!segments.length) return null;
   if (segments.length === 1 && segments[0].kind === "text") {
-    return <PacedMessageBody content={segments[0].content} streaming={streaming} onError={onError} />;
+    return <PacedMessageBody turnId={turnId} content={segments[0].content} streaming={streaming} onError={onError} />;
   }
   const lastTextIdx = segments.reduce((acc, seg, idx) => (seg.kind === "text" ? idx : acc), -1);
   return (
     <>
       {segments.map((seg, idx) =>
         seg.kind === "text" ? (
-          <PacedMessageBody key={seg.key} content={seg.content} streaming={streaming && idx === lastTextIdx} onError={onError} />
+          <PacedMessageBody turnId={turnId} key={seg.key} content={seg.content} streaming={streaming && idx === lastTextIdx} onError={onError} />
         ) : seg.kind === "image" ? (
           <InlineMessageImage key={seg.key} attachment={seg.attachment} alt={seg.alt} />
         ) : (
@@ -175,6 +179,9 @@ export function ReplyActivityView({ activity, committed, onError, onStop, proces
   const flow = useMemo(() => timelineFlow(processMessages, undefined, toolResults, activity.active),
     [processMessages, toolResults, activity.active]);
   const text = draft?.text ?? "";
+  useLayoutEffect(() => {
+    if (draft && !standalone) webTurnTrace.committed(draft.message_id);
+  }, [draft, standalone]);
   // 重试中的整次尝试都显示一行进度；退避等待仍由状态卡负责。
   const statusText = draft?.compaction_status || draft?.retry_status;
   const attemptLine = activity.active && draft?.attempt && !statusText
@@ -203,7 +210,7 @@ export function ReplyActivityView({ activity, committed, onError, onStop, proces
         } : undefined} />
       {activity.active && statusText ? <RetryStatus text={statusText} attempt={draft?.attempt} onStop={onStop} /> : null}
       {activity.active && !statusText && !text && !draft?.thinking && !flow.length ? <ThinkingPlaceholder /> : null}
-      {text ? <StreamingInlineDraft content={text} streaming={Boolean(draft?.text) && activity.active}
+      {text ? <StreamingInlineDraft turnId={draft?.message_id} content={text} streaming={Boolean(draft?.text) && activity.active}
         knownImages={inlineImages ?? collectInlineImageHandles([...toolResults.values()])} onError={onError} />
         : activity.active ? <RichMarkdownWarmup /> : null}
     </div>
@@ -456,7 +463,7 @@ function CollapsedToolGroup({ count, durationMs, findText, children }: {
       <div ref={rowRef} className={`tool-step-sticky${sticky ? " is-open" : ""}`}>
         <button
           type="button"
-          className="tool-step-summary tool-group-summary"
+          data-perf="chat.tool.toggle" className="tool-step-summary tool-group-summary"
           aria-expanded={open}
           onPointerEnter={prefetch}
           onFocus={prefetch}
@@ -665,7 +672,7 @@ function TurnProcessSummary({ items, durationMs, lead, children }: {
     <div className={`turn-process${sticky ? " is-open" : ""}`}>
       <div ref={rowRef} className={`tool-step-sticky${sticky ? " is-open" : ""}`}>
         {lead ? <div className="turn-process-lead">{lead}</div> : null}
-        <button type="button" className="tool-step-summary turn-process-summary" aria-expanded={open}
+        <button type="button" data-perf="chat.tool.toggle" className="tool-step-summary turn-process-summary" aria-expanded={open}
           onPointerEnter={prefetch} onFocus={prefetch}
           onClick={(event) => { reveal(event); toggle(); }}>
           <span className="tool-step-heading">
@@ -1036,7 +1043,7 @@ function UnpairedResult({ message, label, children }: { message: TimelineMessage
       <ChevronDown className={`timeline-details__chevron${open ? " open" : ""}`} size={14} aria-hidden="true" />
       <span>工具结果 · {label}</span><FindRegionCount count={matches} />
     </button>
-    <Disclosure open={open}>{open ? children : null}</Disclosure>
+    <Disclosure open={open}>{open ? toolPreview(message) ? <LoadToolResult preview={message} /> : children : null}</Disclosure>
   </div>;
 }
 
@@ -1143,7 +1150,7 @@ const ToolStep = memo(function ToolStep({
   const { open, sticky, rowRef, toggle, setOpen } = useStickyDisclosure();
   const [mounted, setMounted] = useState(false);
   const prefetch = () => setMounted(true);
-  const showDetails = mounted || open || sticky;
+  const showDetails = open || (mounted && !block.preview);
   const findText = useCallback(() => toolDetailFindText(block), [block]);
   const matches = useFindRegion(rowRef, open, findText, (next) => { setMounted(true); setOpen(next); });
   // 成功是默认结果，不再逐行写"完成"；运行中与失败常驻，耗时只在悬停时出现。
@@ -1167,7 +1174,7 @@ const ToolStep = memo(function ToolStep({
         {hasDetails ? (
           <div ref={rowRef} className={`tool-step-sticky${sticky ? " is-open" : ""}`}>
             <button
-              className="tool-step-summary"
+              data-perf="chat.tool.toggle" className="tool-step-summary"
               type="button"
               aria-expanded={open}
               onPointerEnter={prefetch}

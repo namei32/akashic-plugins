@@ -68,6 +68,7 @@ const computer = new ComputerLifecycle({
     if (failure) throw failure;
     // 重启后旧一代可能还有迟到的事件；只转发当前这一代的。
     const owner = new ComputerDriver({
+      sessionCookiePath: "/data/state/session-cookies.json",
       anonymousIdleMs: duration("COMPUTER_ANONYMOUS_IDLE_MS", 600000),
       sessionIdleMs: duration("COMPUTER_SESSION_IDLE_MS", 600000),
       maxSpaceConcurrency: Number(process.env.COMPUTER_SPACE_CONCURRENCY) || 4,
@@ -109,7 +110,7 @@ const computer = new ComputerLifecycle({
     if (driver === owner) forgetDriver();
   },
   async abandon() {
-    // 3. 只由人工重启调用：正常收尾失败或超时时强制结束 driver 的子进程。
+    // 3. 从 failed 恢复时调用：正常收尾失败或超时时强制结束 driver 的子进程。
     const owner = driver;
     try {
       await owner?.abandon();
