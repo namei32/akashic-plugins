@@ -16,12 +16,14 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.requests import ClientDisconnect
+from starlette.types import Receive, Scope, Send
 
 from core.common.file_io import run_file_io
 
 from .chat_service import ChatService
 from .client_diagnostics import register_client_diagnostics
-from .services import ChatRequestError
+from .services import ArtifactReadLeasePort, ChatRequestError
 from .static import current_chat_build, current_runtime_commit, register_basic_page, register_chat_assets
 from plugins.ui.contract import PluginUiSlot, PromptShutdownServer, accepts_gzip_header
 from .navigation import NavigationPreferences, PinUpdate
@@ -42,7 +44,7 @@ from .services import (
     SessionAdminPort,
 )
 from .services import ArtifactStorePort as ChannelAttachmentArtifactStore
-from .web_chat import MAX_UPLOAD_BYTES, WebChatChannel
+from .web_chat import WebChatChannel, upload_limit, upload_limit_error
 
 
 _BYTE_RANGE_RE = re.compile(r"^bytes=(\d{0,18})-(\d{0,18})$", re.IGNORECASE)
@@ -186,6 +188,30 @@ def _attachment_disposition(filename: str) -> str:
     return f'attachment; filename="{safe}"'
 
 
+class _ArtifactResponse(StreamingResponse):
+    """响应持有租约，即使在首块发出前断连也能归还。"""
+
+    def __init__(self, lease: ArtifactReadLeasePort, start: int, end: int, **kwargs: Any) -> None:
+        self._lease = lease
+
+        async def chunks() -> AsyncGenerator[bytes, None]:
+            offset = start
+            while offset <= end:
+                chunk = await lease.read_chunk(offset=offset, max_bytes=min(1024 * 1024, end + 1 - offset))
+                if not chunk:
+                    raise OSError("附件提前结束")
+                offset += len(chunk)
+                yield chunk
+
+        super().__init__(chunks(), **kwargs)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._lease.aclose()
+
+
 def create_chat_app(
     *,
     workspace: Path,
@@ -218,7 +244,10 @@ def create_chat_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
-        yield
+        try:
+            yield
+        finally:
+            await diagnostics.close()
 
     app = FastAPI(title="Akashic Chat API", lifespan=lifespan)
     app.state.workspace = workspace
@@ -293,7 +322,7 @@ def create_chat_app(
     static_dir = Path(__file__).resolve().parent / "static/chat"
     register_chat_assets(app, static_dir)
     register_basic_page(app)
-    register_client_diagnostics(app, workspace)
+    diagnostics = register_client_diagnostics(app, workspace)
 
     async def current_assistant_name() -> str:
         if web_ui_provider is None:
@@ -627,6 +656,7 @@ def create_chat_app(
         before_seq: int | None = Query(default=None, ge=0),
         through_seq: int | None = Query(default=None, ge=-1),
         after_seq: int | None = Query(default=None, ge=-1),
+        compact_tools: bool = Query(False, description="折叠大型工具回执，按消息 ID 读取全文"),
         align_turns: bool = Query(False, description="按用户提问补齐页面，超长轮次由游标续读"),
     ) -> Response:
         payload = await service.list_messages(
@@ -636,8 +666,13 @@ def create_chat_app(
             through_seq=through_seq,
             after_seq=after_seq,
             align_turns=align_turns,
+            compact_tools=compact_tools,
         )
         return await _json_response(request, payload)
+
+    @app.get("/api/chat/sessions/{session_key:path}/message")
+    async def get_message(session_key: str, request: Request, message_id: str = Query(min_length=1)) -> Response:
+        return await _json_response(request, await service.get_message(session_key, message_id))
 
     # 会话内查找：服务端按完整历史匹配正文，返回命中消息的位置与摘要，前端据此预览并跳转。
     # 空查询只建好索引（打开查找框时预热，长会话首建约半秒，输入完成前就绪）。
@@ -665,22 +700,34 @@ def create_chat_app(
         request: Request,
         filename: str = Query(default="upload.bin"),
     ) -> dict[str, object]:
+        content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        audio_webm = filename.lower().endswith(".webm") and content_type == "audio/webm"
         declared_length = request.headers.get("content-length")
         if declared_length is not None:
             try:
                 declared = int(declared_length)
                 if declared < 0:
                     raise ValueError("负数")
-                if declared > MAX_UPLOAD_BYTES:
-                    raise HTTPException(status_code=413, detail="上传内容超过 50MB 限制")
+                limit = upload_limit(Path(filename).name, audio_webm=audio_webm)
+                if declared > limit:
+                    raise HTTPException(status_code=413, detail=upload_limit_error(limit))
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail="Content-Length 非法") from exc
-        return await service.save_upload(request.stream(), filename)
+        try:
+            return await service.save_upload(request.stream(), filename, audio_webm=audio_webm)
+        except ClientDisconnect as error:
+            raise HTTPException(status_code=499, detail="上传已取消") from error
 
     @app.get("/api/chat/artifacts/{artifact_id}")
     async def read_artifact(artifact_id: str, request: Request) -> Response:
-        artifact = await service.read_artifact(artifact_id)
-        data, media_type, filename = artifact.data, artifact.media_type, artifact.filename
+        store = channel.artifact_store
+        if store is None:
+            raise HTTPException(status_code=404, detail="附件不存在")
+        try:
+            artifact = channel.resolve_artifact(artifact_id)
+        except (RuntimeError, ValueError) as error:
+            raise HTTPException(status_code=404, detail="附件不存在") from error
+        media_type, filename = artifact.media_type, artifact.filename
         headers: dict[str, str] = {"Accept-Ranges": "bytes"}
         if filename:
             safe_filename = Path(filename).name.replace('"', "").replace("\r", "").replace("\n", "")
@@ -705,7 +752,8 @@ def create_chat_app(
                 headers={"Accept-Ranges": "bytes", "Cache-Control": headers["Cache-Control"], "ETag": etag},
             )
         content_type = media_type or "application/octet-stream"
-        total = len(data)
+        total = artifact.size_bytes
+        start, end, status = 0, total - 1, 200
         range_header = request.headers.get("range")
         if range_header and _if_range_allows_range(request.headers.get("if-range"), etag):
             parsed = _parse_single_byte_range(range_header, total)
@@ -721,20 +769,14 @@ def create_chat_app(
                 )
             if parsed is not None:
                 start, end = parsed
-                chunk = data[start : end + 1]
+                status = 206
                 headers["Content-Range"] = f"bytes {start}-{end}/{total}"
-                headers["Content-Length"] = str(len(chunk))
-                return Response(
-                    content=chunk,
-                    status_code=206,
-                    media_type=content_type,
-                    headers=headers,
-                )
-        return Response(
-            content=data,
-            media_type=content_type,
-            headers=headers,
-        )
+        headers["Content-Length"] = str(end - start + 1)
+        try:
+            lease = await store.acquire(artifact)
+        except (OSError, RuntimeError, ValueError) as error:
+            raise HTTPException(status_code=404, detail="附件不存在") from error
+        return _ArtifactResponse(lease, start, end, status_code=status, media_type=content_type, headers=headers)
 
     @app.post("/api/chat/downloads")
     async def create_ephemeral_download(

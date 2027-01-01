@@ -61,9 +61,17 @@ function codeHighlightPool(): WorkerPoolManager | undefined {
 
 // 代码区上 4px、下 12px：44px 块头的标题下方已有留白，代码首行与标题、末行与块底边的距离都约 12–15px（与块头左缩进同一节奏）。
 // 流式 pre 与高亮占位按同一几何写（message-view.css），换手时块高不变。
+// A plain file without line numbers has no second column to align. A subgrid
+// otherwise resolves hundreds of row tracks again on each highlight or resize.
+// Keep the library's scroll host, padding and natural width of the longest line.
+const singleColumnCode = "pre[data-file][data-disable-line-numbers][data-overflow=scroll] [data-code]";
 export const CODE_BLOCK_OPTIONS: CodeBlockOptions = {
   overflow: "scroll",
-  unsafeCSS: `[data-line] { padding-inline: 16px; } [data-code] { padding-block: 4px 12px; } ${readableTokenCSS}`,
+  unsafeCSS: `
+    ${singleColumnCode} { display: block; }
+    ${singleColumnCode} > [data-gutter] { display: none; }
+    ${singleColumnCode} > [data-content] { display: block; min-width: max-content; }
+    [data-line] { padding-inline: 16px; } [data-code] { padding-block: 4px 12px; } ${readableTokenCSS}`,
   // 第一个代码块渲染时才建池：markstream 每次渲染代码块都展开这份选项，getter 在那一刻求值，没有代码的会话不起 Worker。
   get workerManager() { return codeHighlightPool(); },
 };
@@ -199,7 +207,11 @@ let shadowFocusRing: CSSStyleSheet | null = null;
 function adoptFocusRing(root: ShadowRoot): void {
   shadowFocusRing ??= (() => {
     const sheet = new CSSStyleSheet();
-    sheet.replaceSync("[data-scroll-stop]:focus-visible { outline: 2px solid var(--ak-rule-focus); outline-offset: -2px; }");
+    sheet.replaceSync(`
+      [data-scroll-stop]:focus-visible { outline: 2px solid var(--ak-rule-focus); outline-offset: -2px; }
+      ::highlight(thread-find) { background-color: light-dark(oklch(0.9 0.12 95 / 0.7), oklch(0.62 0.12 85 / 0.45)); color: inherit; }
+      ::highlight(thread-find-active) { background-color: light-dark(oklch(0.78 0.16 62), oklch(0.75 0.16 62)); color: oklch(0.2 0 0); }
+    `);
     return sheet;
   })();
   if (!root.adoptedStyleSheets.includes(shadowFocusRing)) root.adoptedStyleSheets = [...root.adoptedStyleSheets, shadowFocusRing];
@@ -389,9 +401,16 @@ function ClosedCode(props: NodeComponentProps<CodeData>) {
   const key = `${isDark ? "dark" : "light"}\u0000${node.language}\u0000${node.code.replace(/\n+$/, "")}`;
   const compact = useCompactChat();
   const [ready, setReady] = useState(() => !compact && codeSnapshots.has(key));
+  const carryCopyFocus = useRef(false);
   const ref = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
-    if (ready) return;
+    if (ready) {
+      if (carryCopyFocus.current && document.activeElement === document.body) {
+        ref.current?.querySelector<HTMLElement>(".code-action-btn")?.focus({ preventScroll: true });
+      }
+      carryCopyFocus.current = false;
+      return;
+    }
     const host = ref.current!;
     const observer = highlightObserver ??= new IntersectionObserver(entries => {
       for (const entry of entries) {
@@ -417,6 +436,7 @@ function ClosedCode(props: NodeComponentProps<CodeData>) {
         return;
       }
       cancel();
+      carryCopyFocus.current = document.activeElement === host.querySelector(".code-action-btn");
       setReady(true);
     }
     nearbyHighlights.set(host, (near) => {
@@ -428,19 +448,19 @@ function ClosedCode(props: NodeComponentProps<CodeData>) {
     });
     observer.observe(host);
     // 窄屏只保留近视口观察；离屏仍有完整源码，滚近后复用同一高亮池。
-    if (!streaming && !compact) {
+    // 最新回复落定后仍逐帧补齐高亮。更早的回复保留等高可复制的源码，靠近视口再挂载高亮树。
+    if (!streaming && !compact && !host.closest("[data-history-reply]")) {
       pendingHighlights.add(show);
       if (!highlightFrame) highlightFrame = requestAnimationFrame(flushHighlights);
     }
     return cancel;
   }, [ready, streaming, compact]);
-  return ready ? <HighlightedCode {...props} snapshotKey={key} />
+  return ready ? <HighlightedCode {...props} snapshotKey={key} hostRef={ref} />
     : <StreamingCode node={node} hostRef={ref} />;
 }
 
-function HighlightedCode(props: NodeComponentProps<CodeData> & { snapshotKey: string }) {
-  const { node, ctx, isDark } = props;
-  const ref = useRef<HTMLDivElement>(null);
+function HighlightedCode(props: NodeComponentProps<CodeData> & { snapshotKey: string; hostRef: RefObject<HTMLDivElement | null> }) {
+  const { node, ctx, isDark, hostRef: ref } = props;
   // 围栏正文自带结尾换行，高亮层会把它渲染成一整行空白。
   const settled = node.code.endsWith("\n") ? { ...node, code: node.code.replace(/\n+$/, "") } : node;
   useCodeOverflowEdges(ref, props.snapshotKey, Boolean(ctx?.renderCodeBlocksAsPre));

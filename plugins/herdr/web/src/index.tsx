@@ -5,7 +5,7 @@ import type { WebHostContextV1, WebUiDisposer } from "@akashic/web-ui-v1";
 import "./style.css";
 import { HerdrApi, machineImagePath, workspaceRoot } from "./api";
 import { bindSpaceFactories, SpaceFactories, useSpaceFactories } from "./factories";
-import type { ConversationSurfaceState, SurfaceSuggestProvider } from "@akashic/conversation-ui-v1";
+import type { ConversationSurfaceState, HistoryRequest, SurfaceSuggestProvider } from "@akashic/conversation-ui-v1";
 import type { SpaceHeaderActionItem } from "@akashic/space-ui-v1";
 import { ApprovalCard, ChangedFilesBar, HerdrImage, HerdrVisualCard, PendingModelBanner, PendingPermissionBanner } from "./chat-view";
 import { extractChangedFiles, extractTurnAnchors, toTimeline } from "./timeline";
@@ -107,6 +107,69 @@ class StatusBus {
   private current: SpaceStatus = {};
   private listeners = new Set<(s: SpaceStatus) => void>();
 
+  private inflight: Promise<void> | null = null;
+  private queued: { force: boolean; done: Promise<void> } | null = null;
+  private request?: AbortController;
+  private disposed = false;
+  onFleet?: (snap: FleetSnapshot) => void;
+
+  constructor(private api: HerdrApi) {}
+
+  // 徽标、空间和事件流共用一次读取。读取中的变更合并为一次追读，定时对账不排队。
+  poll = () => {
+    if (!this.inflight && !document.hidden) void this.refresh();
+  };
+
+  refresh = (force = false): Promise<void> => {
+    if (this.disposed || document.hidden) return Promise.resolve();
+    // 在途期间到达的调用只等待下一轮。再晚到的事件不能延长这批调用的等待时间。
+    if (this.queued) {
+      this.queued.force ||= force;
+      return this.queued.done;
+    }
+    if (this.inflight) {
+      const next = {
+        force,
+        done: this.inflight.then((): Promise<void> => {
+          this.queued = null;
+          return this.refresh(next.force);
+        }),
+      };
+      this.queued = next;
+      return next.done;
+    }
+    this.inflight = this.read(force).finally(() => { this.inflight = null; });
+    return this.inflight;
+  };
+
+  dispose() {
+    this.disposed = true;
+    this.request?.abort();
+    this.listeners.clear();
+  }
+
+  private async read(force: boolean) {
+    const request = new AbortController();
+    this.request = request;
+    const timeout = window.setTimeout(() => request.abort(), 15_000);
+    try {
+      const snap = await this.api.fleet(force, request.signal);
+      if (request.signal.aborted || document.hidden) return;
+      this.publish({
+        alert: snap.blocked_count > 0,
+        live: snap.working_count > 0,
+        summary: snap.blocked_count > 0 ? `${snap.blocked_count} 待确认`
+          : snap.working_count > 0 ? `${snap.working_count} 运行中` : undefined,
+      });
+      this.onFleet?.(snap);
+    } catch {
+      // 离线或超时维持现有视图，由下次事件/刷新恢复。
+    } finally {
+      window.clearTimeout(timeout);
+      this.request = undefined;
+    }
+  }
+
   publish(next: SpaceStatus) {
     if (
       next.alert === this.current.alert &&
@@ -161,6 +224,7 @@ function reconcileInputs(queue: PendingInput[], target: string, incoming: readon
 }
 
 interface PaneCacheEntry {
+  cursor?: string;
   items: ChatItem[];
   startOffset: number;
   endOffset: number;
@@ -173,13 +237,42 @@ interface PaneCacheEntry {
   pendingPermission?: string | null;
 }
 
+// When a call spans the hard history boundary its output arrives alone.
+// Once both halves are visible, retain the original call's identity and slot.
+function pairResults(items: ChatItem[]): ChatItem[] {
+  const calls = new Map<string, number>();
+  const paired = new Set<ChatItem>();
+  items.forEach((item, index) => {
+    const tool = item.tool;
+    if (!tool) return;
+    if (!item.orphan) {
+      calls.set(tool.id, index);
+      return;
+    }
+    const slot = calls.get(tool.id);
+    if (slot === undefined) return;
+    const call = items[slot];
+    if (!call.tool) return;
+    paired.add(item);
+    if (call.tool.done) return;
+    const detail = call.call_offset !== undefined && item.result_offset !== undefined
+      ? [call.call_offset, item.result_offset] as const : undefined;
+    items[slot] = { ...call, detail, tool: { ...call.tool, done: tool.done, result: tool.result, is_error: tool.is_error } };
+  });
+  return paired.size ? items.filter((item) => !paired.has(item)) : items;
+}
+
 function mergeChatItems(prev: ChatItem[], incoming: readonly ChatItem[], prepend = false): ChatItem[] {
   if (!incoming.length) return prev;
   if (prepend) {
     const seen = new Set(prev.map((x) => x.id));
-    const freshOlder = incoming.filter((x) => !seen.has(x.id));
+    const freshOlder = incoming.filter((x) => {
+      if (seen.has(x.id)) return false;
+      seen.add(x.id);
+      return true;
+    });
     if (!freshOlder.length) return prev;
-    return [...freshOlder, ...prev];
+    return pairResults([...freshOlder, ...(prev[0]?.history_gap ? prev.slice(1) : prev)]);
   }
   const next = [...prev];
   const indexById = new Map<string, number>();
@@ -193,7 +286,7 @@ function mergeChatItems(prev: ChatItem[], incoming: readonly ChatItem[], prepend
       next.push(item);
     }
   }
-  return next;
+  return incoming.some((item) => item.orphan) ? pairResults(next) : next;
 }
 
 function fleetSignature(snap: FleetSnapshot): string {
@@ -282,7 +375,9 @@ function HerdrSpaceApp({
 
   const paneCacheRef = useRef(new Map<string, PaneCacheEntry>());
   const commandsCacheRef = useRef(new Map<string, readonly CommandItem[]>());
+  const cursorRef = useRef("");
   const startOffsetRef = useRef(0);
+  const transcriptGeneration = useRef(0);
   const endOffsetRef = useRef(0);
   const transcriptPathRef = useRef<string | null>(null);
   const activeKeyRef = useRef("");
@@ -303,8 +398,6 @@ function HerdrSpaceApp({
     [spaces],
   );
   const isSpaceActive = useSyncExternalStore(subscribeSpaces, getIsSpaceActive, () => true);
-  const isSpaceActiveRef = useRef(isSpaceActive);
-  isSpaceActiveRef.current = isSpaceActive;
 
   const activeMeta = useMemo(() => {
     if (!active || !fleet) return null;
@@ -365,46 +458,34 @@ function HerdrSpaceApp({
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const loadFleet = useCallback(
-    async (refresh = false) => {
-      try {
-        const snap = await api.fleet(refresh);
-        statusBus.publish({
-          alert: snap.blocked_count > 0,
-          live: snap.working_count > 0,
-          summary:
-            snap.blocked_count > 0
-              ? `${snap.blocked_count} 待确认`
-              : snap.working_count > 0
-                ? `${snap.working_count} 运行中`
-                : undefined,
-        });
-        const sig = fleetSignature(snap);
-        if (sig !== fleetSigRef.current) {
-          fleetSigRef.current = sig;
-          setFleet(snap);
-        }
-        setSelection((prev) => {
-          const m = snap.machines.find((x) => x.id === prev.machineId) ?? snap.machines[0];
-          if (!m) return prev;
-          const p = m.projects.find((x) => x.workspace_id === prev.workspaceId) ?? m.projects[0];
-          const nextWorkspaceId = p?.workspace_id ?? "";
-          const nextCwd = p?.cwd ?? prev.cwd;
-          if (prev.machineId === m.id && prev.workspaceId === nextWorkspaceId && prev.cwd === nextCwd) {
-            return prev;
-          }
-          return {
-            ...selectMachine(prev, m.id),
-            workspaceId: nextWorkspaceId,
-            cwd: nextCwd,
-          };
-        });
-      } catch {
-        // 离线时维持现有视图，由下次事件/刷新恢复
+  const loadFleet = statusBus.refresh;
+  useEffect(() => {
+    if (!isSpaceActive) return;
+    statusBus.onFleet = (snap) => {
+      const sig = fleetSignature(snap);
+      if (sig !== fleetSigRef.current) {
+        fleetSigRef.current = sig;
+        setFleet(snap);
       }
-    },
-    [api, statusBus],
-  );
+      setSelection((prev) => {
+        const m = snap.machines.find((x) => x.id === prev.machineId) ?? snap.machines[0];
+        if (!m) return prev;
+        const p = m.projects.find((x) => x.workspace_id === prev.workspaceId) ?? m.projects[0];
+        const nextWorkspaceId = p?.workspace_id ?? "";
+        const nextCwd = p?.cwd ?? prev.cwd;
+        if (prev.machineId === m.id && prev.workspaceId === nextWorkspaceId && prev.cwd === nextCwd) {
+          return prev;
+        }
+        return {
+          ...selectMachine(prev, m.id),
+          workspaceId: nextWorkspaceId,
+          cwd: nextCwd,
+        };
+      });
+    };
+    if (!document.hidden) void loadFleet(!fleetSigRef.current);
+    return () => { statusBus.onFleet = undefined; };
+  }, [isSpaceActive, loadFleet, statusBus]);
 
   // 为在线机器上的 Git 项目静默探测 PR / CI 状态徽标（后端 60s 缓存）。
   useEffect(() => {
@@ -433,6 +514,7 @@ function HerdrSpaceApp({
 
   const applyChatDelta = useCallback(
     (key: string, res: {
+      cursor?: string;
       items?: readonly ChatItem[];
       offset?: number;
       start_offset?: number;
@@ -449,11 +531,15 @@ function HerdrSpaceApp({
       const pathSwitched = Boolean(
         res.transcript_path && transcriptPathRef.current && res.transcript_path !== transcriptPathRef.current,
       );
-      if (res.transcript_path) transcriptPathRef.current = res.transcript_path;
+      if (mode === "older" && (pathSwitched || res.end_offset !== startOffsetRef.current)) throw new Error("历史游标已失效");
+      if (mode === "since" && !res.reset && res.start_offset !== undefined && res.start_offset !== endOffsetRef.current) return;
+      if (mode !== "older") cursorRef.current = res.cursor ?? "";
+      if (res.transcript_path || res.reset) transcriptPathRef.current = res.transcript_path ?? null;
       const nextEnd = res.end_offset ?? res.offset ?? endOffsetRef.current;
       const nextStart = res.start_offset ?? startOffsetRef.current;
 
       if (mode === "tail" || res.reset || pathSwitched) {
+        transcriptGeneration.current++;
         startOffsetRef.current = res.start_offset ?? 0;
         endOffsetRef.current = nextEnd;
         setHasOlder(Boolean(res.has_older));
@@ -464,6 +550,39 @@ function HerdrSpaceApp({
         endOffsetRef.current = Math.max(endOffsetRef.current, nextEnd);
       }
 
+      // An all-filtered window must not keep the shared intersection
+      // observer draining gigabytes of history without user interaction.
+      const page = res.items ?? [];
+      const incoming: readonly ChatItem[] = res.has_older && page.every((item) => item.kind === "notice" && !item.steps)
+        ? [{ id: "history:" + nextStart, kind: "notice", text: "继续加载更早的消息", history_gap: true }, ...page]
+        : page;
+      if (incoming.length) {
+        setPendingInputs((queue) => reconcileInputs(queue, "herdr:" + key, incoming, mode === "older"));
+      }
+      const shouldReplace = mode === "tail" || Boolean(res.reset) || pathSwitched;
+      const previous = paneCacheRef.current.get(key);
+      const next = shouldReplace ? mergeChatItems([], incoming)
+        : mergeChatItems(previous?.items ?? [], incoming, mode === "older");
+      const state = mode === "older" ? {} : res;
+      paneCacheRef.current.delete(key);
+      paneCacheRef.current.set(key, {
+        cursor: cursorRef.current,
+        items: next,
+        startOffset: startOffsetRef.current,
+        endOffset: endOffsetRef.current,
+        hasOlder: mode === "since" && !shouldReplace ? previous?.hasOlder ?? false : Boolean(res.has_older),
+        transcriptPath: transcriptPathRef.current,
+        status: state.status ?? previous?.status ?? "idle",
+        approval: state.approval !== undefined ? state.approval : previous?.approval ?? null,
+        settings: state.settings ?? previous?.settings,
+        pendingModel: state.pending_model !== undefined ? state.pending_model : previous?.pendingModel,
+        pendingPermission: state.pending_permission !== undefined ? state.pending_permission : previous?.pendingPermission,
+      });
+      if (paneCacheRef.current.size > 12) paneCacheRef.current.delete(paneCacheRef.current.keys().next().value!);
+      if (next !== previous?.items || transcriptPathRef.current !== previous?.transcriptPath) {
+        setTranscript({ key, items: next, path: transcriptPathRef.current });
+      }
+      if (mode === "older") return;
       if (res.status !== undefined) {
         setPaneStatus((prev) => (prev === res.status ? prev : res.status!));
         if (res.status !== "working") setStopping(false);
@@ -506,49 +625,6 @@ function HerdrSpaceApp({
         });
       }
       setReadState("ready");
-
-      const incoming = res.items ?? [];
-      if (incoming.length) {
-        setPendingInputs((queue) => reconcileInputs(queue, "herdr:" + key, incoming, mode === "older"));
-      }
-      const shouldReplace = mode === "tail" || Boolean(res.reset) || pathSwitched;
-      if (shouldReplace || incoming.length > 0) {
-        setTranscript((current) => {
-          const prev = current?.key === key ? current.items : [];
-          const next = shouldReplace
-            ? [...incoming]
-            : mode === "older"
-              ? mergeChatItems(prev, incoming, true)
-              : mergeChatItems(prev, incoming, false);
-          paneCacheRef.current.set(key, {
-            items: next,
-            startOffset: startOffsetRef.current,
-            endOffset: endOffsetRef.current,
-            hasOlder: mode === "since" ? paneCacheRef.current.get(key)?.hasOlder ?? false : Boolean(res.has_older),
-            transcriptPath: transcriptPathRef.current,
-            status: res.status ?? paneCacheRef.current.get(key)?.status ?? "idle",
-            approval: res.approval !== undefined ? res.approval : paneCacheRef.current.get(key)?.approval ?? null,
-            settings: res.settings ?? paneCacheRef.current.get(key)?.settings,
-            pendingModel: res.pending_model !== undefined ? res.pending_model : paneCacheRef.current.get(key)?.pendingModel ?? null,
-            pendingPermission: res.pending_permission !== undefined ? res.pending_permission : paneCacheRef.current.get(key)?.pendingPermission ?? null,
-          });
-          return { key, items: next, path: transcriptPathRef.current };
-        });
-      } else {
-        const prevEntry = paneCacheRef.current.get(key);
-        if (prevEntry) {
-          paneCacheRef.current.set(key, {
-            ...prevEntry,
-            startOffset: startOffsetRef.current,
-            endOffset: endOffsetRef.current,
-            status: res.status ?? prevEntry.status,
-            approval: res.approval !== undefined ? res.approval : prevEntry.approval,
-            settings: res.settings ?? prevEntry.settings,
-            pendingModel: res.pending_model !== undefined ? res.pending_model : prevEntry.pendingModel,
-            pendingPermission: res.pending_permission !== undefined ? res.pending_permission : prevEntry.pendingPermission,
-          });
-        }
-      }
     },
     [],
   );
@@ -563,6 +639,8 @@ function HerdrSpaceApp({
 
       if (reset) {
         paneClosedRef.current = false;
+        setLoadingOlder(false);
+        cursorRef.current = cached?.cursor ?? "";
         setActionErr("");
         setStopping(false);
         if (cached && cached.items.length > 0) {
@@ -592,10 +670,10 @@ function HerdrSpaceApp({
       }
 
       try {
-        const useTail = reset && !(cached && cached.items.length > 0);
+        const useTail = !paneCacheRef.current.has(key) || (reset && !cached?.items.length);
         const res = useTail
           ? await api.chatTail(target.machineId, target.paneId, 60)
-          : await api.chat(target.machineId, target.paneId, endOffsetRef.current);
+          : await api.chat(target.machineId, target.paneId, endOffsetRef.current, cursorRef.current);
         if (activeKeyRef.current !== key || pollGenRef.current !== gen) return;
 
         const pathSwitched =
@@ -614,6 +692,10 @@ function HerdrSpaceApp({
         if (activeKeyRef.current !== key || pollGenRef.current !== gen) return;
         if (!cached) setReadState("unavailable");
         const status = (err as { status?: number })?.status;
+        if (status === 413) {
+          paneClosedRef.current = true;
+          setActionErr("单条会话记录超过 16 MiB，请在终端查看。");
+        }
         if (status === 404) {
           paneClosedRef.current = true;
           setApproval(null);
@@ -628,28 +710,29 @@ function HerdrSpaceApp({
     [api, applyChatDelta],
   );
 
-  const handleLoadOlder = useCallback(async () => {
+  const handleLoadOlder = useCallback(async (request?: HistoryRequest) => {
     const target = activeRef.current;
     if (!target || loadingOlder || !hasOlder || startOffsetRef.current <= 0) return;
     const key = `${target.machineId}/${target.paneId}`;
+    const gen = pollGenRef.current;
+    const before = startOffsetRef.current;
+    const transcript = transcriptGeneration.current;
     setLoadingOlder(true);
     try {
-      const res = await api.chatOlder(target.machineId, target.paneId, startOffsetRef.current, 60);
-      if (activeKeyRef.current !== key) return;
+      const res = await api.chatOlder(target.machineId, target.paneId, before, endOffsetRef.current, cursorRef.current, undefined, request?.signal);
+      await request?.waitForCommit();
+      if (request?.signal.aborted || activeKeyRef.current !== key || gen !== pollGenRef.current
+        || transcript !== transcriptGeneration.current || before !== startOffsetRef.current) return;
+      if (res.start_offset === undefined || res.start_offset >= before) throw new Error("历史游标没有前进");
       applyChatDelta(key, res, "older");
-    } catch {
-      // 向上分页失败保持当前窗口不跳动
     } finally {
-      setLoadingOlder(false);
+      if (gen === pollGenRef.current) setLoadingOlder(false);
     }
   }, [api, applyChatDelta, hasOlder, loadingOlder]);
 
+  // 全局 Fleet 事件 WebSocket（180ms 合并防抖，切离空间时关闭）。
   useEffect(() => {
-    void loadFleet(true);
-  }, [loadFleet]);
-
-  // 全局 Fleet 事件 WebSocket（180ms 合并防抖，切离空间时静默跳过避免后台空转）。
-  useEffect(() => {
+    if (!isSpaceActive) return;
     let closed = false;
     let ws: WebSocket | null = null;
     let timer = 0;
@@ -658,14 +741,18 @@ function HerdrSpaceApp({
       if (fleetDebounce) return;
       fleetDebounce = window.setTimeout(() => {
         fleetDebounce = 0;
-        if (closed || !isSpaceActiveRef.current) return;
+        if (closed || document.hidden) return;
         void loadFleet(false);
       }, 180);
     };
-    const connect = () => {
+    const connect = (reconnecting = false) => {
       if (closed) return;
       try {
         ws = new WebSocket(api.eventsUrl());
+        // 首次进入空间已有首读，重连时补齐断线期间错过的变更。
+        ws.onopen = () => {
+          if (reconnecting && !closed && !document.hidden) void loadFleet(false);
+        };
         ws.onmessage = (ev) => {
           try {
             const msg = JSON.parse(String(ev.data)) as { type?: string };
@@ -673,17 +760,17 @@ function HerdrSpaceApp({
           } catch {
             return;
           }
-          if (!isSpaceActiveRef.current) return;
+          if (closed || document.hidden) return;
           scheduleFleet();
           if (activeRef.current && !paneClosedRef.current && !wsConnectedRef.current) {
             void pollChat(activeRef.current, false);
           }
         };
         ws.onclose = () => {
-          if (!closed) timer = window.setTimeout(connect, 2500);
+          if (!closed) timer = window.setTimeout(() => connect(true), 2500);
         };
       } catch {
-        if (!closed) timer = window.setTimeout(connect, 3000);
+        if (!closed) timer = window.setTimeout(() => connect(true), 3000);
       }
     };
     connect();
@@ -693,17 +780,7 @@ function HerdrSpaceApp({
       window.clearTimeout(fleetDebounce);
       ws?.close();
     };
-  }, [api, loadFleet, pollChat]);
-
-  // 切回 Herdr 空间时静默刷新一次 fleet 快照，补齐隐藏期间的状态变化。
-  const wasActiveRef = useRef(isSpaceActive);
-  useEffect(() => {
-    const prev = wasActiveRef.current;
-    wasActiveRef.current = isSpaceActive;
-    if (!prev && isSpaceActive) {
-      void loadFleet(false);
-    }
-  }, [isSpaceActive, loadFleet]);
+  }, [api, isSpaceActive, loadFleet, pollChat]);
 
   const activeSessionKey = active ? `${active.machineId}/${active.paneId}` : "";
   const workbenchLayout = useMemo<WorkbenchLayout>(() => {
@@ -731,10 +808,20 @@ function HerdrSpaceApp({
 
     const connectChatWs = () => {
       if (disposed || paneClosedRef.current) return;
+      // An initial HTTP failure has no high-water mark. Retry the aligned tail
+      // before subscribing, otherwise offset zero replays the entire file.
+      if (!paneCacheRef.current.has(key)) {
+        reconnectTimer = window.setTimeout(() => {
+          if (document.hidden) connectChatWs();
+          else void pollChat(active).then(connectChatWs);
+        }, 2000);
+        return;
+      }
       try {
-        const url = api.chatWsUrl(active.machineId, active.paneId, endOffsetRef.current);
+        const url = api.chatWsUrl(active.machineId, active.paneId, endOffsetRef.current, cursorRef.current);
         chatWs = new WebSocket(url);
         chatWs.onopen = () => {
+          if (disposed) return;
           wsConnectedRef.current = true;
         };
         chatWs.onmessage = (ev) => {
@@ -742,6 +829,7 @@ function HerdrSpaceApp({
           try {
             const msg = JSON.parse(String(ev.data)) as {
               type?: string;
+              message?: string;
               items?: readonly ChatItem[];
               offset?: number;
               end_offset?: number;
@@ -756,6 +844,7 @@ function HerdrSpaceApp({
             if (msg.type === "ping") return;
             if (msg.type === "closed") {
               paneClosedRef.current = true;
+              setActionErr(msg.message || "该窗格已关闭，已停止同步。");
               setApproval(null);
               return;
             }
@@ -767,6 +856,7 @@ function HerdrSpaceApp({
           }
         };
         chatWs.onclose = () => {
+          if (disposed) return;
           wsConnectedRef.current = false;
           if (!disposed && !paneClosedRef.current) {
             reconnectTimer = window.setTimeout(connectChatWs, 2000);
@@ -782,13 +872,14 @@ function HerdrSpaceApp({
     });
 
     const fallbackInterval = window.setInterval(() => {
-      if (!wsConnectedRef.current && !paneClosedRef.current) {
+      if (!document.hidden && !wsConnectedRef.current && !paneClosedRef.current && paneCacheRef.current.has(key)) {
         void pollChat(active, false);
       }
     }, 3500);
 
     return () => {
       disposed = true;
+      ++pollGenRef.current;
       wsConnectedRef.current = false;
       window.clearTimeout(reconnectTimer);
       window.clearInterval(fallbackInterval);
@@ -1349,8 +1440,37 @@ function HerdrSpaceApp({
     markdownImages?.dispose();
     closeLightbox();
   }, [markdownImages, closeLightbox]);
+  const loadDetail = useCallback(async (id: string) => {
+    const target = activeRef.current;
+    const key = activeKeyRef.current;
+    const gen = pollGenRef.current;
+    const row = paneCacheRef.current.get(key)?.items.find((item) => item.id === id);
+    if (!target || !row || (!row.detail && !row.steps)) return;
+    const incoming = await api.chatDetail(target.machineId, target.paneId, row, endOffsetRef.current, cursorRef.current);
+    const entry = paneCacheRef.current.get(key);
+    if (!entry || key !== activeKeyRef.current || gen !== pollGenRef.current) return;
+    const index = entry.items.indexOf(row);
+    if (index < 0) return;
+    const next = [...entry.items];
+    next.splice(index, 1, ...incoming);
+    entry.items = next;
+    setTranscript({ key, items: next, path: entry.transcriptPath });
+  }, [api]);
+  const loadToolResult = useCallback<NonNullable<ConversationSurfaceState["loadToolResult"]>>(
+    (row) => loadDetail(row.id.slice(surfaceId.length + 1, -":result".length)), [loadDetail, surfaceId],
+  );
   const renderAttachment = useCallback<NonNullable<ConversationSurfaceState["renderAttachment"]>>(
     ({ artifact_id, filename }) => {
+      if (artifact_id === "herdr-history") {
+        return <button type="button" className="herdr-steps" disabled={loadingOlder} onClick={() => {
+          void handleLoadOlder().catch(() => setActionErr("历史读取失败，请重试。"));
+        }}>{filename}</button>;
+      }
+      if (artifact_id.startsWith("herdr-steps:")) {
+        return <button type="button" className="herdr-steps" onClick={() => {
+          void loadDetail(artifact_id.slice("herdr-steps:".length)).catch(() => setActionErr("步骤读取失败，请重试。"));
+        }}>{filename}</button>;
+      }
       if (artifact_id.startsWith("herdr-visual:")) {
         const visualId = artifact_id.slice("herdr-visual:".length);
         const boundKey = activePaneKeyForAttachment;
@@ -1368,7 +1488,7 @@ function HerdrSpaceApp({
         <HerdrImage api={api} machineId={machineIdForAttachment} path={artifact_id} onOpen={(url) => openLightbox(url, false)} />
       ) : null;
     },
-    [activePaneKeyForAttachment, api, caps.visuals, handleVisualPrompt, machineIdForAttachment, openLightbox],
+    [activePaneKeyForAttachment, api, loadDetail, handleLoadOlder, loadingOlder, caps.visuals, handleVisualPrompt, machineIdForAttachment, openLightbox],
   );
 
   const emptyHero = useMemo(
@@ -1744,6 +1864,7 @@ function HerdrSpaceApp({
     !changing &&
     (active ? machineOnline && !(paneStatus === "blocked" && Boolean(approval)) && readState !== "unavailable" : canStart);
 
+  const manualHistory = items[0]?.history_gap;
   const surfaceState = useMemo<ConversationSurfaceState>(
     () => ({
       id: surfaceId,
@@ -1756,7 +1877,7 @@ function HerdrSpaceApp({
       stop: active && paneStatus === "working" ? handleStop : undefined,
       hasOlder: Boolean(active && hasOlder),
       loadingOlder,
-      onLoadOlder: active ? handleLoadOlder : undefined,
+      onLoadOlder: active && !manualHistory ? handleLoadOlder : undefined,
       turns: active ? turnAnchors : undefined,
       findOpen: Boolean(active && findOpen),
       onCloseFind: handleCloseFind,
@@ -1766,6 +1887,8 @@ function HerdrSpaceApp({
       sendProblem: surfaceSendProblem,
       error: actionErr || undefined,
       attachmentAccept: "image/*",
+      attachmentMaxBytes: 20 * 1024 * 1024,
+      loadToolResult,
       renderAttachment,
       markdownImages,
       title: sessionTitle,
@@ -1783,12 +1906,14 @@ function HerdrSpaceApp({
       findOpen,
       handleCloseFind,
       handleLoadOlder,
+      manualHistory,
       handleSteer,
       handleStop,
       hasOlder,
       isRunning,
       loadingOlder,
       paneStatus,
+      loadToolResult,
       renderAttachment,
       markdownImages,
       sessionTitle,
@@ -1932,29 +2057,18 @@ function HerdrSpaceApp({
 
 export function activate(ctx: WebHostContextV1): WebUiDisposer {
   const api = new HerdrApi(ctx);
-  const statusBus = new StatusBus();
+  const statusBus = new StatusBus(api);
 
+  // 空间打开时由 WS 驱动；未打开时也为侧栏徽标保留低频对账。
   let statusTimer = 0;
-  const pollStatus = async () => {
-    if (typeof document !== "undefined" && document.hidden) return;
-    try {
-      const snap = await api.fleet(false);
-      statusBus.publish({
-        alert: snap.blocked_count > 0,
-        live: snap.working_count > 0,
-        summary:
-          snap.blocked_count > 0
-            ? `${snap.blocked_count} 待确认`
-            : snap.working_count > 0
-              ? `${snap.working_count} 运行中`
-              : undefined,
-      });
-    } catch {
-      // 忽略静默轮询失败
-    }
+  const onVisibility = () => {
+    window.clearInterval(statusTimer);
+    if (document.hidden) return;
+    void statusBus.refresh(false);
+    statusTimer = window.setInterval(statusBus.poll, 60_000);
   };
-  void pollStatus();
-  statusTimer = window.setInterval(() => void pollStatus(), 10_000);
+  document.addEventListener("visibilitychange", onVisibility);
+  onVisibility();
 
   const disposePage = ctx.ui.inject("shell.pages.v1", (mount) =>
     mount.register({
@@ -1990,8 +2104,10 @@ export function activate(ctx: WebHostContextV1): WebUiDisposer {
   );
 
   return () => {
+    document.removeEventListener("visibilitychange", onVisibility);
     window.clearInterval(statusTimer);
     disposePage();
+    statusBus.dispose();
     api.dispose();
   };
 }

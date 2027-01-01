@@ -480,6 +480,7 @@ function frameDrag(write) {
 // 分隔条：拖动与方向键调整宽度并记住，支持 KDE 偏好磁吸与 320ms 悬停微调解锁，双击恢复默认比例。
 function connectSplitter(root, splitter, sizing) {
   let rtl, maximum, snapTarget;
+  let activePointer = null;
   const drag = frameDrag((width) => sizing.set(width, false, maximum));
   let dragStartX = 0;
   let dragStartWidth = 0;
@@ -494,18 +495,31 @@ function connectSplitter(root, splitter, sizing) {
     splitter.removeAttribute("data-snapped");
   };
   const stop = (event) => {
-    if (!root.classList.contains("is-resizing")) return;
-    drag.flush();
-    root.classList.remove("is-resizing");
+    if (activePointer === null || (event?.pointerId != null && event.pointerId !== activePointer)) return;
+    const id = activePointer;
+    activePointer = null;
+    window.removeEventListener("blur", stop);
+    splitter.classList.remove("is-resizing");
     clearSnap();
-    if (splitter.hasPointerCapture(event.pointerId)) splitter.releasePointerCapture(event.pointerId);
+    if (splitter.hasPointerCapture(id)) splitter.releasePointerCapture(id);
+    drag.flush();
+    // 窗口或分栏可能在拖动期间变化，按当前可用宽度限幅后再学习。
+    sizing.set(sizing.width(), true);
     const finalW = sizing.width();
-    sizing.set(finalW, true);
     if (Math.round(finalW) !== Math.round(dragStartWidth)) sizing.recordSample(finalW);
   };
   splitter.addEventListener("pointerdown", (event) => {
-    if (event.button !== 0) return;
+    if (event.button !== 0 || activePointer !== null) return;
     event.preventDefault();
+    try {
+      splitter.setPointerCapture(event.pointerId);
+    } catch {
+      // 指针已释放或分隔条已脱离文档，不能留下覆盖层。
+      return;
+    }
+    if (!splitter.hasPointerCapture(event.pointerId)) return;
+    activePointer = event.pointerId;
+    window.addEventListener("blur", stop);
     clearSnap();
     rtl = getComputedStyle(root).direction === "rtl";
     maximum = sizing.maximum();
@@ -513,11 +527,10 @@ function connectSplitter(root, splitter, sizing) {
     dragStartX = event.clientX;
     dragStartWidth = sizing.width();
     stillWidth = dragStartWidth;
-    root.classList.add("is-resizing");
-    splitter.setPointerCapture(event.pointerId);
+    splitter.classList.add("is-resizing");
   });
   splitter.addEventListener("pointermove", (event) => {
-    if (!root.classList.contains("is-resizing")) return;
+    if (event.pointerId !== activePointer) return;
     const unclamped = dragStartWidth + (dragStartX - event.clientX) * (rtl ? -1 : 1);
     const raw = Math.min(maximum, Math.max(MIN_PANEL_WIDTH, unclamped));
     // 解锁后从磁吸点按手的位移 1:1 跟随；位移取未钳制值，两端仍拖得到边界。
@@ -539,7 +552,7 @@ function connectSplitter(root, splitter, sizing) {
       stillWidth = raw;
       if (dwellTimer) window.clearTimeout(dwellTimer);
       dwellTimer = window.setTimeout(() => {
-        if (!root.classList.contains("is-resizing") || !holding) return;
+        if (activePointer === null || !holding) return;
         freeFrom = unclamped;
         holding = false;
         dwellTimer = 0;
@@ -549,6 +562,7 @@ function connectSplitter(root, splitter, sizing) {
   });
   splitter.addEventListener("pointerup", stop);
   splitter.addEventListener("pointercancel", stop);
+  splitter.addEventListener("lostpointercapture", stop);
   splitter.addEventListener("dblclick", () => { clearSnap(); sizing.reset(); });
   splitter.addEventListener("keydown", (event) => {
     const rtl = getComputedStyle(root).direction === "rtl";
@@ -561,6 +575,7 @@ function connectSplitter(root, splitter, sizing) {
     event.preventDefault();
     sizing.set(next, true);
   });
+  return stop;
 }
 
 // 上下分屏的分隔条：拖动与上下方向键调整上方一组的高度比例（20%–80%），双击回到一半；不记住。
@@ -969,8 +984,23 @@ function mountTools(root, chat, tools, entries) {
     for (const record of new Set([...records.singles(), ...allTabs()])) paintPanel(record);
   }
 
+  // 在自然布局后只滚动标签条。一次更新可能搬动两个组，不能在组间强排或滚动祖先。
+  const revealTabs = new ResizeObserver((entries) => {
+    revealTabs.disconnect();
+    if (!state.open) return;
+    for (const { target } of entries) {
+      const strip = target.parentElement;
+      if (!strip || !target.isConnected) continue;
+      const tab = target.getBoundingClientRect();
+      const box = strip.getBoundingClientRect();
+      if (tab.left < box.left) strip.scrollLeft += tab.left - box.left;
+      else if (tab.right > box.right) strip.scrollLeft += tab.right - box.right;
+    }
+  });
+
   // 1. 各组标签条按组内顺序排列，同一工具的多个实例按全局顺序编号；顺序没变时不动 DOM，免得夺走键盘焦点。
   function paintStrips() {
+    revealTabs.disconnect();
     const counts = new Map();
     chrome.groups.forEach((shell, index) => {
       const group = state.groups[index];
@@ -1007,7 +1037,7 @@ function mountTools(root, chat, tools, entries) {
       shell.root.classList.toggle("is-focused", state.groups.length > 1 && index === state.focus);
       if (group) {
         const active = activeOf(group);
-        if (active?.item.isConnected) active.item.scrollIntoView({ block: "nearest", inline: "nearest" });
+        if (state.open && active?.item.isConnected) revealTabs.observe(active.item);
       }
     });
     const liveClusterIds = new Set(state.groups.flatMap((group) => group.clusters.map((cluster) => cluster.id)));
@@ -1449,7 +1479,6 @@ function mountTools(root, chat, tools, entries) {
   }
 
   // 聊天模态层只影响 reveal 是否自动打开工作台，界面无需重画；不调 update()，
-  // 否则 paintStrips 的 scrollIntoView 会在抽屉关闭当帧强制整页同步布局（#2311）。
   function followChatOverlay(open) {
     state.chatOverlay = open === true;
   }
@@ -1549,7 +1578,7 @@ function mountTools(root, chat, tools, entries) {
     shell.root.addEventListener("pointerdown", () => focusGroup(index));
     connectDrag(shell, index);
   });
-  connectSplitter(root, chrome.splitter, sizing);
+  const stopSplitter = connectSplitter(root, chrome.splitter, sizing);
   connectDivider(chrome.panel, chrome.divider);
   chrome.split.addEventListener("click", toggleSplit);
   chrome.close.addEventListener("click", () => closePanel());
@@ -1588,6 +1617,8 @@ function mountTools(root, chat, tools, entries) {
     },
     dispose() {
       disposed = true;
+      revealTabs.disconnect();
+      stopSplitter();
       chat.handle.setHeaderActions([]);
       narrow.removeEventListener("change", onNarrow);
       root.removeEventListener("keydown", onKeydown);
@@ -1607,7 +1638,7 @@ function renderConversation(ctx, host, view, props) {
   root.appendChild(chatHost);
   host.replaceChildren(root);
   const spaces = props?.spaces;
-  const chat = connectChat((host, link) => mountChat(host, link, ctx.factories), chatHost, railActions, ctx.branding?.assistantName, spaces);
+  const chat = connectChat((host, link) => mountChat(host, { ...link, telemetry: ctx.telemetry }, ctx.factories), chatHost, railActions, ctx.branding?.assistantName, spaces);
   const stopSpaces = spaces?.subscribe
     ? spaces.subscribe(() => chat.handle.setSpaces?.(spaces.snapshot()))
     : () => {};

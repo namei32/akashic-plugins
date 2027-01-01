@@ -1,3 +1,5 @@
+import { ToolMessageContext } from "./tool-preview";
+import { hostLink } from "./chat-host";
 import type { DesktopChatController } from "./use-desktop-chat-controller";
 import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef } from "react";
 import { DesktopComposer, type ComposerApi } from "./desktop-composer";
@@ -63,7 +65,9 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
   // 查找跳到很早的位置时显示那一段窗口：实时尾部（进行中的回复、本地消息）留在时间线里，回到最新时再出现。
   const historyWindow = controller.historyWindow.window;
   const shownTimeline = historyWindow?.items ?? controller.timelineMessages;
-  const shownActivities = historyWindow ? NO_ACTIVITIES : controller.replyActivities;
+  const { replyFeed } = controller;
+  const replyActivities = replyFeed.sources;
+  const shownActivities = historyWindow ? NO_ACTIVITIES : replyActivities;
   // 没有实时回复时只让时间线自身派生一次，避免上层为一个空列表重复分组。
   const liveTimeline = shownActivities.length ? shownTimeline : null;
   const liveIndex = useMemo(() => liveTimeline && ({
@@ -77,7 +81,7 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
     refresh: timelineSourceRefreshTokens(liveTimeline, shownActivities, controller.timelineRefresh),
   }), [liveTimeline, shownActivities, controller.timelineRefresh]);
   const {
-    surface, sidebarSessions, activeSessionId, pendingSessionId, chatReady, messages, timelineMessages, replyActivities, replyAvailable, status,
+    surface, sidebarSessions, activeSessionId, pendingSessionId, chatReady, messages, timelineMessages, replyAvailable, status,
     streamStore, messageElementsRef, copiedMessageId, shellState, stopPending, liveToolToken,
     replyTarget, error, steers, steerMessage, withdrawSteer, reclaimSteers,
     canSend, sendProblem, draftKey,
@@ -212,24 +216,26 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
                   edgeId={shownTimeline[0]?.id} hasMore={shownHasMore}
                   loading={historyWindow ? historyWindow.loadingOlder : historyLoadingOlder}
                   onLoad={historyWindow ? controller.historyWindow.loadOlder : loadOlderMessages} />
-                <DesktopTimelineMessages messages={pagedTimeline} activities={shownActivities} replySynced={replyAvailable !== null} refresh={controller.timelineRefresh} actionsEnabled={timelineActionsEnabled}
-                  hasMore={shownHasMore} findMessageId={find.snapshot.hits[find.snapshot.active]?.messageId}
-                  messageElementsRef={messageElementsRef} copiedMessageId={copiedMessageId}
-                  onReply={replyTo} onEditInput={editInput} onRetry={retryTurn} onAbandon={abandonTurn} onCopied={handleCopiedMessage} onError={reportError} />
-                {historyWindow ? <HistoryBoundary direction="newer" edgeId={shownTimeline.at(-1)?.id}
-                  hasMore loading={historyWindow.loadingNewer} onLoad={controller.historyWindow.loadNewer} /> : <>
-                <DesktopConversationMessages
-                  messages={messages} status={status}
-                  carryDayKey={timelineMessages.length
-                    ? messageDayKey(timelineMessages[timelineMessages.length - 1].timestamp)
-                    : undefined}
-                  copiedMessageId={copiedMessageId} streamStore={streamStore}
-                  messageElementsRef={messageElementsRef}
-                  onCopied={handleCopiedMessage} onError={reportError}
-                />
-                {liveIndex && liveGroups && replyActivities.map((activity) => <ReplyActivityView key={activity.handle}
-                  activity={activity} {...liveIndex} refreshToken={liveGroups.refresh.get(timelineSourceKey(activity))}
-                  processMessages={liveGroups.active.get(activity.handle)} onError={reportError} onStop={stopTurn} />)}</>}
+                <ToolMessageContext.Provider value={controller.replaceToolMessage}>
+                  <DesktopTimelineMessages messages={pagedTimeline} activities={shownActivities} replySynced={replyAvailable !== null} refresh={controller.timelineRefresh} actionsEnabled={timelineActionsEnabled}
+                    hasMore={shownHasMore} findMessageId={find.snapshot.hits[find.snapshot.active]?.messageId}
+                    messageElementsRef={messageElementsRef} copiedMessageId={copiedMessageId}
+                    onReply={replyTo} onEditInput={editInput} onRetry={retryTurn} onAbandon={abandonTurn} onCopied={handleCopiedMessage} onError={reportError} />
+                  {historyWindow ? <HistoryBoundary direction="newer" edgeId={shownTimeline.at(-1)?.id}
+                    hasMore loading={historyWindow.loadingNewer} onLoad={controller.historyWindow.loadNewer} /> : <>
+                  <DesktopConversationMessages
+                    messages={messages} status={status}
+                    carryDayKey={timelineMessages.length
+                      ? messageDayKey(timelineMessages[timelineMessages.length - 1].timestamp)
+                      : undefined}
+                    copiedMessageId={copiedMessageId} streamStore={streamStore}
+                    messageElementsRef={messageElementsRef}
+                    onCopied={handleCopiedMessage} onError={reportError}
+                  />
+                  {liveIndex && liveGroups && <ReplyPreviews feed={replyFeed}>{items => items.map((activity) => <ReplyActivityView key={activity.handle}
+                    activity={activity} {...liveIndex} refreshToken={liveGroups.refresh.get(timelineSourceKey(activity))}
+                    processMessages={liveGroups.active.get(activity.handle)} onError={reportError} onStop={stopTurn} />)}</ReplyPreviews>}</>}
+                </ToolMessageContext.Provider>
               </MessageRendererErrorBoundary>
             )}
             {!historyWindow && status === "submitted" && !replyActivities.some((activity) => activity.active) ? <ThinkingPlaceholder /> : null}
@@ -239,7 +245,7 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
           {hasMessages ? <ThreadFind {...find} host={findHost} revision={`${timelineMessages.length}:${timelineMessages.at(-1)?.id ?? ""}`} /> : null}
           {hasMessages ? <MessageSelectionLayer sessionId={activeSessionId} /> : null}
           {hasMessages ? <MessageMenuHost /> : null}
-          <NarrowReadingChrome key={activeSessionId} />
+          <NarrowReadingChrome sessionId={activeSessionId} />
           <ToggleKeepsPlace />
           <ReadingReturnButton generating={isGeneratingChatStatus(status)} inHistory={!!historyWindow}
             onReturn={() => { find.session.setOpen(false); controller.historyWindow.close(); }} />
@@ -254,7 +260,9 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
         </Conversation>
 
         <div ref={composerWrapRef} className={`composer-wrap ${!conversationLayout ? "home" : ""}`}>
-          {status === "uploading" ? <p className="reply-unavailable" role="status">正在上传附件…</p> : null}
+          {status === "uploading" ? <p className="reply-unavailable" role="status">
+            {controller.uploadPercent >= 100 ? "正在保存附件…" : `正在上传附件 ${controller.uploadPercent}%`}
+          </p> : null}
           {activeSessionDeleted ? <p className="reply-unavailable" role="status">
             此会话已删除，内容只读保留。
             <button type="button" className="session-restore-button" disabled={restoringSessionIds.has(activeSessionId)}
@@ -268,7 +276,8 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
           <SteerCards items={steers} onWithdraw={withdrawToDraft} />
           {/* 状态签挂在输入卡左上方：零高锚点，出现与淡出都不改变输入区高度。 */}
           <div className="composer-status-anchor">
-            <ComposerStatsLine sessionId={activeSessionId} messages={timelineMessages} activities={replyActivities} connected={replyAvailable !== null} status={status} stopping={stopPending} />
+            <ReplyPreviews feed={replyFeed}>{items => <ComposerStatsLine sessionId={activeSessionId} messages={timelineMessages}
+              activities={items} connected={replyAvailable !== null} status={status} stopping={stopPending} />}</ReplyPreviews>
           </div>
           <DesktopComposer
             ref={composerApi}
@@ -309,6 +318,13 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
       </div>
     </main>
   );
+}
+
+function ReplyPreviews({ feed, children }: {
+  feed: DesktopChatController["replyFeed"];
+  children: (items: ReplyActivity[]) => React.ReactNode;
+}) {
+  return children(React.useSyncExternalStore(feed.subscribe, feed.read));
 }
 
 const NO_ACTIVITIES: ReplyActivity[] = [];
@@ -363,6 +379,7 @@ class MessageRendererErrorBoundary extends React.Component<
   }
 
   componentDidCatch(error: Error, info: React.ErrorInfo) {
+    hostLink()?.telemetry?.captureError(error, { action: "chat.message.render" });
     console.error("消息渲染器加载失败", error, info.componentStack);
   }
 

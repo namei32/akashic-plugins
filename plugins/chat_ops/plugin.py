@@ -94,7 +94,8 @@ def _session_read_specs(host: ChatSessionsHost) -> tuple[OperationSpec, ...]:
                      OptionSpec("before_seq", "读取此 seq 之前的较早消息", value_type="int"),
                      OptionSpec("through_seq", "固定读取上界 seq（-1 表示空）", value_type="int"),
                      OptionSpec("after_seq", "读取此 seq 之后的较新消息；不能与 before_seq 同用", value_type="int")),
-            mirrors=("http:akashic_clients:GET /api/chat/sessions/{session_key:path}/messages",),
+            mirrors=("http:akashic_clients:GET /api/chat/sessions/{session_key:path}/messages",
+                     "http:akashic_clients:GET /api/chat/sessions/{session_key:path}/message"),
         ),
         OperationSpec(
             operation_id="chat_ops.session.search", path=("session", "search"),
@@ -225,7 +226,7 @@ def _attachment_spec(host: ChatSessionsHost, files: Files) -> OperationSpec:
 
     return OperationSpec(
         operation_id="chat_ops.attachment.add", path=("attachment", "add"),
-        summary="把执行主机上的一个文件登记为可随消息发送的聊天附件（与界面上传同一登记，≤50MB）", handler=add,
+        summary="把执行主机上的一个文件登记为可随消息发送的聊天附件（MP4、MOV、M4V、WebM、OGV ≤256 MiB，其他 ≤50 MiB）", handler=add,
         options=(OptionSpec("path", "执行主机上的绝对路径", required=True),
                  OptionSpec("filename", "附件显示名；默认取路径文件名")),
         mirrors=("http:akashic_clients:POST /api/chat/uploads",),

@@ -31,6 +31,7 @@ ReverseHandler = Callable[[str, dict[str, Any]], Coroutine[Any, Any, dict[str, A
 
 REMOTE_BRIDGE_SCRIPT = (
     Path(__file__).with_name("foreground.py").read_text(encoding="utf-8")
+    + Path(__file__).with_name("proc_stats.py").read_text(encoding="utf-8")
     + Path(__file__).with_name("transcript_io.py").read_text(encoding="utf-8")
     + PROBE_SOURCE
 ) + r'''
@@ -1005,6 +1006,8 @@ def handle(req):
     if op == "foreground_profile":
         reply = rpc_once("pane.process_info", {"pane_id": p["pane_id"]}, timeout=4.0)
         return foreground_profile(p["agent"], reply["process_info"])
+    if op == "proc_stats":
+        return collect_proc_stats()
     if op == "session_metas":
         return {"metas": _collect_session_metas(p.get("items") or [])}
     if op == "locate_transcript":
@@ -1043,9 +1046,11 @@ def handle(req):
         except FileNotFoundError:
             pass
         return {"records": records}
-    if op in ("read_slice", "read_tail"):
+    if op in ("read_slice", "read_tail", "chat_block"):
         try:
-            if op == "read_slice":
+            if op == "chat_block":
+                page = read_chat_block(**p)
+            elif op == "read_slice":
                 page = read_records(p["path"], int(p["limit"]), offset=int(p["offset"]))
             else:
                 page = read_records(p["path"], int(p["max_bytes"]), before=int(p["before_offset"]))
@@ -1701,7 +1706,7 @@ def respond(req):
 start_sub_thread()
 start_mcp_socket_server()
 emit({"kind": "hello", "home": str(Path.home()), "mcp_socket": str(_mcp_sock_path())})
-_ASYNC_OPS = {"model_catalog", "task_inputs", "list_files", "browse_workspace", "read_workspace_file", "read_workspace_binary", "git_status", "git_diff", "sync_agent_assets"}
+_ASYNC_OPS = {"chat_block", "model_catalog", "task_inputs", "list_files", "browse_workspace", "read_workspace_file", "read_workspace_binary", "git_status", "git_diff", "sync_agent_assets"}
 _ASYNC_SEM = threading.BoundedSemaphore(16)
 
 def _run_async_req(req):
@@ -2117,6 +2122,9 @@ class RemoteHerdrClient:
     async def foreground_profile(self, pane_id: str, agent: str) -> dict[str, str]:
         return await self._request("foreground_profile", {"pane_id": pane_id, "agent": agent}, timeout=6.0)
 
+    async def proc_stats(self) -> dict[str, Any]:
+        return await self._request("proc_stats", {}, timeout=5.0)
+
     async def session_metas(self, items: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         if not items:
             return {}
@@ -2141,6 +2149,12 @@ class RemoteHerdrClient:
 
     async def file_mtime(self, path: str) -> int | None:
         return (await self._request("file_stat", {"path": path}, timeout=3.0)).get("mtime_ms")
+
+    async def chat_block(self, path: str, *, before: int = -1, offset: int | None = None,
+                         limit: int = 256 * 1024) -> dict[str, Any]:
+        res = await self._request("chat_block", {"path": path, "before": before, "offset": offset, "limit": limit}, timeout=20.0)
+        res["data"] = base64.b64decode(res.pop("b64"))
+        return res
 
     async def read_file_slice(self, path: str, offset: int = 0, limit: int = 512 * 1024) -> dict[str, Any]:
         res = await self._request("read_slice", {"path": path, "offset": offset, "limit": limit})

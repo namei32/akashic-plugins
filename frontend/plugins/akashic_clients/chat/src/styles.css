@@ -401,6 +401,8 @@ input {
   background: var(--ak-color-status-warning);
   content: "";
 }
+/* 只接住菜单外的第一下，避免点穿到底下的操作；不锁文档滚动或指针。 */
+.conversation-heading__dismiss { position: fixed; inset: 0; z-index: 49; }
 /* 「更多操作」只在紧凑外壳出现（宽屏平铺成图标钮），多半是手指点：菜单项与侧栏行菜单同为 44px。 */
 .conversation-heading__menu [role="menuitem"] { min-height: 44px; gap: 12px; padding-inline: 12px; }
 .conversation-heading__menu [data-attention] > span::after {
@@ -1414,7 +1416,7 @@ input {
   margin: 0;
   /* 提示里可能带外部文件名（超限附件），长名任意处断行，不被输入卡裁掉。 */
   overflow-wrap: anywhere;
-  padding: 4px 0 0;
+  padding: 4px 0;
   color: var(--chat-muted);
   font-size: 0.8125rem;
 }
@@ -1661,6 +1663,8 @@ input {
 }
 
 .conversation-content {
+  /* Dialog scroll-lock compensation belongs to the viewport, never the reading column. */
+  --removed-body-scroll-bar-size: initial;
   width: min(100%, var(--chat-column));
   margin: 0;
   margin-inline-start: max(0px, calc((100% - var(--chat-column)) / 4));
@@ -1674,6 +1678,14 @@ input {
     + var(--composer-dock-end)
   );
   padding-inline: var(--chat-dock-inset);
+}
+/* 输入卡断点变量在阅读列用于计算留白，正文和代码树不消费它们。 */
+.conversation-content > * {
+  --chat-dock-inset: initial;
+  --composer-compact-h: initial;
+  --composer-control-size: initial;
+  --composer-control-inset: initial;
+  --composer-dock-end: initial;
 }
 /* 高度增量只供阅读区留白和返回按钮使用；正文与输入卡不继承，避免长历史随输入卡重算样式。 */
 .conversation-content > *,
@@ -2174,6 +2186,13 @@ input {
   padding: 10px var(--composer-control-inset) var(--composer-control-inset);
 }
 
+/* 托盘和提示是表单的独立行。首帧即使仍处在紧凑态，也不能按单行高度裁切。 */
+.composer:has(> .composer-tray, > .composer-queue-refused) {
+  height: auto;
+  max-height: none;
+  transition: none;
+}
+
 .composer:focus-within {
   box-shadow: var(--ak-elevation-raised), var(--composer-lift-shadow-focus);
 }
@@ -2518,6 +2537,7 @@ form.composer:focus-within [data-slot="input-group"] {
 }
 
 .error-line {
+  overflow-wrap: anywhere;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2666,6 +2686,7 @@ form.composer:focus-within [data-slot="input-group"] {
     background-color: var(--chat-scrim);
     animation: none;
     opacity: 0;
+    /* The body stays locked through the exit transition. */
     pointer-events: auto;
     transition: opacity 200ms var(--ak-sys-motion-emphasized, cubic-bezier(0.05, 0.7, 0.1, 1));
   }
@@ -3101,7 +3122,10 @@ form.composer:focus-within [data-slot="input-group"] {
   .chat-main.is-reading .conversation-heading { translate: 0 -100%; }
   /* 标题栏在场时吸顶的工具/思考行停在它下面（优先取实测顶栏高度，兜底 57px），向下阅读它移出后贴回顶缘。 */
   .chat-main:not(.is-empty) { --heading-cover: var(--heading-measured-height, 57px); }
-  .chat-main.is-reading { --heading-cover: 0px; }
+  /* 只更新吸顶偏移，避免标题每次收放时让全部正文继承新值。 */
+  .chat-main.is-reading :is(.tool-step-sticky, .process-trigger-sticky, .code-block-header, .reading-code-stream-label) {
+    --heading-cover: 0px;
+  }
   .chat-main :is(.tool-step-sticky, .process-trigger-sticky) { /* motion-exempt: 窄屏阅读时顶栏收起，吸顶偏移跟着过渡；合成写法要逐个吸顶元素做 FLIP，ADR 0166 已知限制 */ transition: top var(--ak-sys-duration-short) var(--ak-sys-motion-standard); }
   .chat-main:not(.is-empty) .conversation-content { padding-block-start: max(calc(1.5rem + var(--heading-measured-height, 53px)), var(--find-clearance, 0px)); }
 
@@ -3124,7 +3148,8 @@ form.composer:focus-within [data-slot="input-group"] {
     gap: 6px;
   }
 
-  .chat-main .composer.is-expanded [data-slot="input-group"] > :not([data-slot="input-group-addon"]) {
+  /* 以具体子项结尾。裸 :not 会使每次 data-chat-width 改变都失效整棵消息树。 */
+  .chat-main .composer.is-expanded [data-slot="input-group"] > :is(.contents, .composer-reply, .composer-references, .composer-reference__notice) {
     width: 100%;
     min-width: 0;
   }
@@ -3322,7 +3347,7 @@ form.composer:focus-within [data-slot="input-group"] {
 
   /* 回到底部只留 36px 圆钮，少压正文；生成中的呼吸点挂在右上角。 */
   .reading-return[data-label] { width: 36px; padding: 0; }
-  .reading-return[data-label] span { display: none; }
+  .reading-return[data-label] .reading-return__label { display: none; }
   .reading-return__live { position: absolute; inset-block-start: 3px; inset-inline-end: 3px; }
 }
 

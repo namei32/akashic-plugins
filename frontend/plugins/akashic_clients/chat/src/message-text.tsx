@@ -71,8 +71,8 @@ export function RichMarkdownWarmup() {
 }
 
 /** 草稿正文按到达节奏放字，结束时由 usePacedText 一次刷出剩余。 */
-export function PacedMessageBody({ content, streaming, onError }: { content: string; streaming: boolean; onError?: (error: unknown) => void }) {
-  const paced = usePacedText(content, streaming);
+export function PacedMessageBody({ turnId, content, streaming, onError }: { turnId?: string; content: string; streaming: boolean; onError?: (error: unknown) => void }) {
+  const paced = usePacedText(content, streaming, turnId);
   return <MessageBody content={paced} streaming={streaming} paced deferRichContent onError={onError} />;
 }
 
@@ -209,8 +209,21 @@ function ThinkingTail({ content }: { content: string }) {
   useLayoutEffect(() => {
     const element = frame.current;
     const text = element?.firstElementChild;
-    if (element && text) element.classList.toggle("is-clipped", text.scrollWidth > element.clientWidth);
-  }, [line]);
+    if (!element || !text) return;
+    // 内层是不可收缩的单行 flex 项。直接消费布局结果，放字、字体和槽宽变化都不必同步强排。
+    let available = 0;
+    let used = 0;
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.target === element) available = Math.round(entry.contentRect.width);
+        else used = Math.round(entry.contentRect.width);
+      }
+      element.classList.toggle("is-clipped", used > available);
+    });
+    observer.observe(element);
+    observer.observe(text);
+    return () => observer.disconnect();
+  }, []);
   return <span ref={frame} className="process-trigger-summary is-tail"><span>{line}</span></span>;
 }
 
